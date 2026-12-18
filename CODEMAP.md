@@ -12,8 +12,9 @@ plant-ag-enet/
 │   ├── __main__.py                      # `python -m plant_ag_enet` entry point
 │   ├── config.py                        # Default DB path, external API URLs, rate limits, US state place IDs
 │   ├── taxonomy.py                      # Hierarchical SubstrateGroup -> SubstrateCode enum & iNat PhenologyStage map
-│   ├── cli.py                           # Argparse CLI (init-db, sync-species, ingest-inat, classify-*, enrich-*, compute-stats, run-pipeline, status, report, export)
+│   ├── cli.py                           # Argparse CLI (init-db, sync-species, ingest-inat, classify-*, enrich-*, compute-stats, run-pipeline, run-overnight, serve, status, report, export, MLX LoRA commands)
 │   ├── export.py                        # Allowlisted CSV / JSONL / Parquet exporter
+│   ├── web.py                           # Local read-only web explorer & JSON API (Species, Families/Genera, Observations)
 │   ├── db/
 │   │   ├── __init__.py
 │   │   └── schema.py                    # SQLite WAL schema, views (`v_observation_overview`), cursors, Database helper
@@ -24,7 +25,8 @@ plant-ag-enet/
 │   ├── substrate/
 │   │   ├── __init__.py
 │   │   ├── notes.py                     # Botanical/edaphic regex extractor over observer descriptions & tags
-│   │   ├── vision.py                    # Pluggable Vision LLM photo classifiers (Gemini, Anthropic, OpenAI, HeuristicStub)
+│   │   ├── vision.py                    # Pluggable Vision classifiers (Gemini, Anthropic, OpenAI, Apple Silicon MLX, HeuristicStub)
+│   │   ├── mlx_train.py                 # Stratified photo sampling, MLX-VLM SFT dataset prep, QLoRA trainer & evaluator
 │   │   └── gnatsgo_infer.py             # Deterministic gNATSGO/SSURGO soil -> SubstrateCode inference rules
 │   ├── enrich/
 │   │   ├── __init__.py

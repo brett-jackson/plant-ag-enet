@@ -86,14 +86,53 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider",
         type=str,
         default="auto",
-        choices=["auto", "gemini", "anthropic", "openai", "heuristic"],
-        help="Vision backend ('auto' picks available API key, else heuristic stub)",
+        choices=["auto", "gemini", "anthropic", "openai", "mlx", "heuristic"],
+        help="Vision backend ('mlx' runs local Qwen2.5-VL on Apple Silicon; 'auto' picks API key else stub)",
     )
     p_cp.add_argument("--model", type=str, default=None, help="Override provider model name")
+    p_cp.add_argument("--adapter-path", type=Path, default=None, help="Optional MLX LoRA adapter directory (for --provider mlx)")
     p_cp.add_argument("--limit", type=int, default=50, help="Max photos to classify in this batch")
     p_cp.add_argument("--all-photos", action="store_true", help="Classify every photo per observation, not just primary photo")
-    p_cp.add_argument("--delay", type=float, default=0.25, help="Delay between vision API calls (seconds)")
+    p_cp.add_argument("--delay", type=float, default=0.0, help="Delay between vision calls (seconds)")
     p_cp.add_argument("--reclassify", action="store_true", help="Reclassify photos that already have photo_vision rows")
+
+    # sample-training-photos
+    p_smp = sub.add_parser("sample-training-photos", help="Download a stratified iNat photo sample for teacher labeling & LoRA fine-tuning")
+    p_smp.add_argument("--count", type=int, default=200)
+    p_smp.add_argument("--output-dir", type=Path, default=Path("data/training"))
+    p_smp.add_argument("--seed", type=int, default=42)
+    p_smp.add_argument("--max-per-species", type=int, default=3)
+
+    # prepare-mlx-dataset
+    p_prep = sub.add_parser("prepare-mlx-dataset", help="Convert teacher_labels.jsonl into stratified train.jsonl/valid.jsonl for mlx-vlm")
+    p_prep.add_argument("--labels", type=Path, default=Path("data/training/teacher_labels.jsonl"))
+    p_prep.add_argument("--output-dir", type=Path, default=Path("data/training/mlx_dataset"))
+    p_prep.add_argument("--val-fraction", type=float, default=0.2)
+    p_prep.add_argument("--max-image-side", type=int, default=384, help="Downscale training copies to max N px per side (0 to disable)")
+    p_prep.add_argument("--seed", type=int, default=42)
+
+    # train-mlx-lora
+    p_tr = sub.add_parser("train-mlx-lora", help="QLoRA fine-tune Qwen2.5-VL locally on Apple Silicon via mlx-vlm")
+    p_tr.add_argument("--data-dir", type=Path, default=Path("data/training/mlx_dataset"))
+    p_tr.add_argument("--output-path", type=Path, default=Path("data/lora_substrate"))
+    p_tr.add_argument("--model", type=str, default="mlx-community/Qwen2.5-VL-3B-Instruct-4bit")
+    p_tr.add_argument("--epochs", type=int, default=2)
+    p_tr.add_argument("--iters", type=int, default=None, help="Optional fixed iteration count (overrides --epochs)")
+    p_tr.add_argument("--lora-rank", type=int, default=8)
+    p_tr.add_argument("--lora-alpha", type=float, default=16.0)
+    p_tr.add_argument("--learning-rate", type=float, default=2e-4)
+    p_tr.add_argument("--grad-accum", type=int, default=2)
+    p_tr.add_argument("--steps-per-eval", type=int, default=60)
+    p_tr.add_argument("--clear-cache-gb", type=float, default=4.0)
+    p_tr.add_argument("--max-memory-gb", type=float, default=14.5)
+
+    # eval-photos
+    p_ev = sub.add_parser("eval-photos", help="Evaluate a photo substrate classifier against valid.jsonl")
+    p_ev.add_argument("--valid-jsonl", type=Path, default=Path("data/training/mlx_dataset/valid.jsonl"))
+    p_ev.add_argument("--provider", type=str, default="mlx", choices=["mlx", "gemini", "anthropic", "openai", "heuristic"])
+    p_ev.add_argument("--model", type=str, default=None)
+    p_ev.add_argument("--adapter-path", type=Path, default=None)
+    p_ev.add_argument("--max-samples", type=int, default=None)
 
     # enrich-gnatsgo
     p_gn = sub.add_parser("enrich-gnatsgo", help="Enrich observations with NRCS gNATSGO/SSURGO soil properties")
@@ -181,6 +220,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("relation", choices=sorted(EXPORTABLE_RELATIONS))
     p_exp.add_argument("output", type=Path)
     p_exp.add_argument("--format", dest="fmt", choices=["csv", "jsonl", "parquet"], default=None)
+
+    # serve
+    p_srv = sub.add_parser("serve", help="Start a local web server to explore species, families/genera, and observations")
+    p_srv.add_argument("--host", type=str, default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8765)
 
     return parser
 
@@ -352,7 +396,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "classify-photos":
         db.init_db()
-        clf = get_photo_classifier(args.provider, model=args.model)
+        clf = get_photo_classifier(
+            args.provider,
+            model=args.model,
+            adapter_path=args.adapter_path,
+        )
         att, ok = classify_photos_batch(
             db,
             clf,
@@ -362,6 +410,81 @@ def main(argv: list[str] | None = None) -> int:
             reclassify=args.reclassify,
         )
         print(f"Photo substrate classification ({clf.model_name}): attempted {att}, stored {ok}.")
+        return 0
+
+    if args.command == "sample-training-photos":
+        from plant_ag_enet.substrate.mlx_train import sample_training_photos
+
+        db.init_db()
+        res = sample_training_photos(
+            db,
+            args.output_dir,
+            count=args.count,
+            seed=args.seed,
+            max_per_species=args.max_per_species,
+        )
+        print(
+            f"Sampled {res.downloaded}/{res.requested} photos (failed={res.failed}) -> "
+            f"{res.manifest_path}"
+        )
+        return 0
+
+    if args.command == "prepare-mlx-dataset":
+        from plant_ag_enet.substrate.mlx_train import prepare_mlx_dataset
+
+        res = prepare_mlx_dataset(
+            args.labels,
+            args.output_dir,
+            val_fraction=args.val_fraction,
+            max_image_side=args.max_image_side if args.max_image_side > 0 else None,
+            seed=args.seed,
+        )
+        print(
+            f"Prepared MLX dataset in {res.output_dir}: {res.train_count} train, "
+            f"{res.valid_count} valid ({res.total_valid} total). Classes: {res.class_counts}"
+        )
+        return 0
+
+    if args.command == "train-mlx-lora":
+        from plant_ag_enet.substrate.mlx_train import train_mlx_lora
+
+        out = train_mlx_lora(
+            args.data_dir,
+            args.output_path,
+            model=args.model,
+            epochs=args.epochs,
+            iters=args.iters,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            learning_rate=args.learning_rate,
+            grad_accum=args.grad_accum,
+            steps_per_eval=args.steps_per_eval,
+            clear_cache_gb=args.clear_cache_gb,
+            max_memory_gb=args.max_memory_gb,
+        )
+        print(f"Saved MLX LoRA adapter to {out}")
+        return 0
+
+    if args.command == "eval-photos":
+        from plant_ag_enet.substrate.mlx_train import evaluate_photo_classifier
+
+        clf = get_photo_classifier(
+            args.provider,
+            model=args.model,
+            adapter_path=args.adapter_path,
+        )
+        ev = evaluate_photo_classifier(
+            args.valid_jsonl,
+            clf,
+            max_samples=args.max_samples,
+        )
+        print(
+            f"Eval ({clf.model_name}, n={ev.n_samples}, {ev.elapsed_seconds}s, {ev.photos_per_second} img/s): "
+            f"exact_acc={ev.exact_accuracy:.1%}, group_acc={ev.group_accuracy:.1%}, "
+            f"UNKN_prec={ev.unkn_precision:.1%}, UNKN_rec={ev.unkn_recall:.1%}"
+        )
+        if ev.top_confusions:
+            print("Top confusions (true -> pred: count):", ev.top_confusions[:8])
         return 0
 
     if args.command == "enrich-gnatsgo":
@@ -532,6 +655,12 @@ def main(argv: list[str] | None = None) -> int:
         db.init_db()
         n = export_relation(db, args.relation, args.output, fmt=args.fmt)
         print(f"Exported {n:,} rows from '{args.relation}' to {args.output}")
+        return 0
+
+    if args.command == "serve":
+        from plant_ag_enet.web import serve_explorer
+
+        serve_explorer(db, host=args.host, port=args.port)
         return 0
 
     return 1

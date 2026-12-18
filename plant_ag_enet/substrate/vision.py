@@ -17,9 +17,11 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -33,6 +35,25 @@ from plant_ag_enet.taxonomy import (
     SubstrateCode,
     format_taxonomy_for_prompt,
     parse_substrate_code,
+)
+
+COMPACT_VISION_SYSTEM_PROMPT = (
+    "You classify the physical growing substrate visibly surrounding a plant's base in photos.\n"
+    "Choose one primary_code (and optional secondary_code or null) strictly from these 22 codes:\n"
+    "ROCK: CRAG (craggy rock/crevice/cliff/outcrop), TALU (talus/scree/boulders), "
+    "GRAV (gravel/pebbles/rocky wash), PAVE (flat bedrock slab/slickrock/glade)\n"
+    "SOIL: SAND (sandy soil/dunes/beach), LOAM (natural mesic dark/brown topsoil/meadow), "
+    "CLAY (heavy/cracked clay/alkali/badlands), SILT (fine alluvial/floodplain silt), "
+    "CALC (chalky/gypsum/limestone soil)\n"
+    "DIST: DIST (disturbed bare/graded/tilled dirt), ROAD (roadside/gravel shoulder/trail/ballast), "
+    "URBN (concrete/pavement/sidewalk crack/wall/lawn), BURN (charred/ash post-fire soil)\n"
+    "ORGN: DUFF (forest floor leaf/needle litter), WOOD (rotting log/stump/dead wood), "
+    "BARK (epiphytic on living tree bark/branch), MOSS (moss mat/bryophyte cushion), "
+    "PEAT (sphagnum bog/fen/peat)\n"
+    "WETL: MUDD (wet mud/muck/mudflat), WETB (streambank/creek margin/seep), "
+    "AQTQ (submerged/floating/emergent in water)\n"
+    "UNKN: UNKN (ground/substrate NOT visible in frame, e.g. tight floral/leaf close-up)\n"
+    "Return ONLY JSON: {\"primary_code\":\"CODE\",\"secondary_code\":null,\"confidence\":0.0,\"rationale\":\"short visual reason\"}"
 )
 
 VISION_SYSTEM_PROMPT = (
@@ -345,10 +366,103 @@ class HeuristicStubClassifier(BasePhotoSubstrateClassifier):
         )
 
 
+class MlxVisionClassifier(BasePhotoSubstrateClassifier):
+    """Local Apple Silicon Vision-Language classifier via `mlx-vlm` (supports LoRA adapters)."""
+
+    DEFAULT_MODEL = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
+
+    def __init__(
+        self,
+        model: str = DEFAULT_MODEL,
+        *,
+        adapter_path: str | Path | None = None,
+        max_tokens: int = 128,
+        temperature: float = 0.0,
+        resize_shape: tuple[int, int] = (448, 448),
+    ) -> None:
+        try:
+            from mlx_vlm import generate as mlx_generate  # type: ignore[import-not-found]
+            from mlx_vlm import load as mlx_load  # type: ignore[import-not-found]
+            from mlx_vlm.prompt_utils import (
+                apply_chat_template,  # type: ignore[import-not-found]
+            )
+        except ImportError as exc:
+            raise RuntimeError(
+                "MlxVisionClassifier requires `mlx-vlm` on Apple Silicon. "
+                "Install with: pip install 'plant-ag-enet[mlx]'"
+            ) from exc
+
+        self._mlx_generate = mlx_generate
+        self._apply_chat_template = apply_chat_template
+        self.model_id = model
+        self.adapter_path = str(adapter_path) if adapter_path else None
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.resize_shape = resize_shape
+        adapter_tag = f"+lora:{Path(self.adapter_path).name}" if self.adapter_path else ""
+        self.model_name = f"mlx:{model}{adapter_tag}"
+
+        self._model, self._processor = mlx_load(
+            self.model_id,
+            adapter_path=self.adapter_path,
+        )
+        self._config = getattr(self._model, "config", {})
+
+    def _resolve_image_path(self, photo_url_or_path: str) -> tuple[str, Path | None]:
+        if not photo_url_or_path.startswith(("http://", "https://")):
+            return (photo_url_or_path, None)
+        resp = requests.get(photo_url_or_path, headers={"User-Agent": USER_AGENT}, timeout=25)
+        resp.raise_for_status()
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+            tmp.write(resp.content)
+            p = Path(tmp.name)
+        return (str(p), p)
+
+    def classify_photo(
+        self,
+        photo_url: str,
+        *,
+        species_name: str | None = None,
+        observer_notes: str | None = None,
+    ) -> SubstrateClassification:
+        img_path, tmp_path = self._resolve_image_path(photo_url)
+        try:
+            user_text = "Classify the visible growing substrate in this plant photograph."
+            if species_name:
+                user_text += f" Species: {species_name}."
+
+            messages = [
+                {"role": "system", "content": COMPACT_VISION_SYSTEM_PROMPT},
+                {"role": "user", "content": user_text},
+            ]
+            prompt = self._apply_chat_template(
+                self._processor,
+                self._config,
+                messages,
+                num_images=1,
+            )
+            result = self._mlx_generate(
+                self._model,
+                self._processor,
+                prompt,
+                image=[img_path],
+                max_tokens=self.max_tokens,
+                temperature=self.temperature,
+                resize_shape=self.resize_shape,
+                verbose=False,
+            )
+            text = result.text if hasattr(result, "text") else str(result)
+            return parse_llm_json_response(text, self.model_name)
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
 def get_photo_classifier(
     provider: str = "auto",
     *,
     model: str | None = None,
+    adapter_path: str | Path | None = None,
 ) -> BasePhotoSubstrateClassifier:
     """Instantiate a photo substrate classifier by provider name.
 
@@ -372,6 +486,11 @@ def get_photo_classifier(
         return AnthropicVisionClassifier(model=model or "claude-haiku-4-5")
     if p == "openai":
         return OpenAIVisionClassifier(model=model or "gpt-4o-mini")
+    if p == "mlx":
+        return MlxVisionClassifier(
+            model=model or MlxVisionClassifier.DEFAULT_MODEL,
+            adapter_path=adapter_path,
+        )
     if p in ("heuristic", "stub"):
         return HeuristicStubClassifier()
     raise ValueError(f"Unsupported photo classifier provider: {provider}")

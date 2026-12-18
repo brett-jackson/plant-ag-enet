@@ -86,7 +86,10 @@ Re-running the same `ingest-inat` command automatically resumes from the stored 
 # Extract substrates from observer descriptions & tags
 plant-ag-enet classify-notes --limit 1000
 
-# Classify visible substrates in photos (auto-detects GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY)
+# Classify visible substrates in photos
+# Option A: Local Apple Silicon MLX (Qwen2.5-VL-3B-4bit, optionally with your LoRA adapter)
+plant-ag-enet classify-photos --provider mlx --adapter-path data/lora_substrate --limit 200
+# Option B: Cloud vision API (auto-detects GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY)
 export GEMINI_API_KEY="..."
 plant-ag-enet classify-photos --provider auto --limit 100
 
@@ -119,9 +122,12 @@ tail -f data/overnight.log
 kill -TERM "$(cat data/overnight.pid)"
 ```
 
-### 4. Inspect & export results
+### 4. Inspect, explore locally & export results
 
 ```bash
+# Start the local web explorer (Species, Families & Genera, Observations & Photos)
+plant-ag-enet serve --port 8787
+
 plant-ag-enet status
 plant-ag-enet report --top 15
 plant-ag-enet report --species "Quercus"
