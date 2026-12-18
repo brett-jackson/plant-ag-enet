@@ -1,0 +1,447 @@
+"""Command-line interface for plant-ag-enet."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from plant_ag_enet import __version__
+from plant_ag_enet.config import DEFAULT_DB_PATH, INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
+from plant_ag_enet.db.schema import Database
+from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
+from plant_ag_enet.enrich.rainfall import RainfallEnricher
+from plant_ag_enet.export import EXPORTABLE_RELATIONS, export_relation
+from plant_ag_enet.ingest.inat import INatIngestor
+from plant_ag_enet.ingest.usda_plants import resolve_inat_taxon_ids, sync_usda_plants
+from plant_ag_enet.stats.compute import compute_all_stats
+from plant_ag_enet.substrate.notes import classify_notes_batch
+from plant_ag_enet.substrate.vision import classify_photos_batch, get_photo_classifier
+from plant_ag_enet.taxonomy import SUBSTRATE_SPECS, SubstrateGroup
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="plant-ag-enet",
+        description=(
+            "US plant species database integrating batch iNaturalist observations, "
+            "hierarchical substrate classification, gNATSGO soils, and phenology-stratified rainfall stats."
+        ),
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help=f"Path to SQLite database (default: {DEFAULT_DB_PATH})",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init-db
+    sub.add_parser("init-db", help="Initialize the SQLite schema and seed substrate taxonomy")
+
+    # list-substrates
+    sub.add_parser("list-substrates", help="Display the hierarchical substrate enum taxonomy")
+
+    # sync-species
+    p_sp = sub.add_parser("sync-species", help="Sync all US plant species from USDA PLANTS Database")
+    p_sp.add_argument("--local-file", type=Path, default=None, help="Use a local plantlst.txt file")
+    p_sp.add_argument("--save-raw", type=Path, default=None, help="Save a local copy of plantlst.txt")
+    p_sp.add_argument("--include-genera", action="store_true", help="Also include genus-only USDA rows")
+    p_sp.add_argument(
+        "--resolve-inat-limit",
+        type=int,
+        default=0,
+        help="Optionally resolve iNat taxon_ids for up to N species right away",
+    )
+
+    # ingest-inat
+    p_in = sub.add_parser("ingest-inat", help="Ingest US plant observations from iNaturalist in resumable batches")
+    p_in.add_argument("--batch-size", type=int, default=200, help="Observations per API call (1-200)")
+    p_in.add_argument("--max-batches", type=int, default=1, help="Number of batches to fetch in this run")
+    p_in.add_argument("--place-id", type=int, default=INAT_US_PLACE_ID, help="iNat place_id (1 = United States)")
+    p_in.add_argument("--state", type=str, default=None, help="Optional 2-letter US state code (e.g. CO, CA)")
+    p_in.add_argument("--taxon-id", type=int, default=INAT_PLANTAE_TAXON_ID, help="iNat taxon_id (47126 = Plantae)")
+    p_in.add_argument("--species", type=str, default=None, help="Optional scientific name to scope ingestion")
+    p_in.add_argument("--quality-grade", type=str, default="research", choices=["research", "needs_id", "casual"])
+    p_in.add_argument("--d1", type=str, default=None, help="Start observed date (YYYY-MM-DD)")
+    p_in.add_argument("--d2", type=str, default=None, help="End observed date (YYYY-MM-DD)")
+    p_in.add_argument("--phenology-only", action="store_true", help="Only fetch observations with plant phenology annotations")
+    p_in.add_argument("--include-no-photos", action="store_true", help="Include observations without photos")
+    p_in.add_argument("--order", type=str, default="asc", choices=["asc", "desc"], help="Cursor direction (asc=id_above, desc=id_below)")
+    p_in.add_argument("--cursor-key", type=str, default=None, help="Custom resumable cursor name")
+    p_in.add_argument("--reset-cursor", action="store_true", help="Reset the cursor before fetching")
+
+    # classify-notes
+    p_cn = sub.add_parser("classify-notes", help="Extract substrate enums from observer notes and tags")
+    p_cn.add_argument("--limit", type=int, default=1000, help="Max observations to process")
+    p_cn.add_argument("--reclassify", action="store_true", help="Re-run even on previously classified notes")
+
+    # classify-photos
+    p_cp = sub.add_parser("classify-photos", help="Classify visible substrate in observation photos")
+    p_cp.add_argument(
+        "--provider",
+        type=str,
+        default="auto",
+        choices=["auto", "gemini", "anthropic", "openai", "heuristic"],
+        help="Vision backend ('auto' picks available API key, else heuristic stub)",
+    )
+    p_cp.add_argument("--model", type=str, default=None, help="Override provider model name")
+    p_cp.add_argument("--limit", type=int, default=50, help="Max photos to classify in this batch")
+    p_cp.add_argument("--all-photos", action="store_true", help="Classify every photo per observation, not just primary photo")
+    p_cp.add_argument("--delay", type=float, default=0.25, help="Delay between vision API calls (seconds)")
+    p_cp.add_argument("--reclassify", action="store_true", help="Reclassify photos that already have photo_vision rows")
+
+    # enrich-gnatsgo
+    p_gn = sub.add_parser("enrich-gnatsgo", help="Enrich observations with NRCS gNATSGO/SSURGO soil properties")
+    p_gn.add_argument("--limit", type=int, default=100, help="Max observations to enrich in this batch")
+    p_gn.add_argument("--include-obscured", action="store_true", help="Also query observations with obscured coordinates")
+    p_gn.add_argument("--no-infer-substrate", action="store_true", help="Skip inferring SubstrateCode from gNATSGO")
+
+    # enrich-rainfall
+    p_rf = sub.add_parser("enrich-rainfall", help="Enrich observations with preceding rainfall via Open-Meteo")
+    p_rf.add_argument("--limit", type=int, default=100, help="Max observations to enrich in this batch")
+    p_rf.add_argument("--lookback-days", type=int, default=365, help="Days of antecedent rainfall history to fetch")
+
+    # compute-stats
+    p_st = sub.add_parser("compute-stats", help="Compute species substrate/gNATSGO and rainfall-phenology stats")
+    p_st.add_argument("--include-obscured-gnatsgo", action="store_true", help="Include obscured-coord gNATSGO rows in species summaries")
+    p_st.add_argument("--min-observations", type=int, default=1, help="Minimum observations per species")
+
+    # run-pipeline
+    p_run = sub.add_parser("run-pipeline", help="Run an end-to-end batch: ingest -> notes -> photos -> gNATSGO -> rainfall -> stats")
+    p_run.add_argument("--batch-size", type=int, default=50)
+    p_run.add_argument("--max-batches", type=int, default=1)
+    p_run.add_argument("--state", type=str, default=None)
+    p_run.add_argument("--species", type=str, default=None)
+    p_run.add_argument("--phenology-only", action="store_true")
+    p_run.add_argument("--order", type=str, default="desc", choices=["asc", "desc"])
+    p_run.add_argument("--d1", type=str, default=None)
+    p_run.add_argument("--d2", type=str, default=None)
+    p_run.add_argument("--photo-provider", type=str, default="auto", choices=["auto", "gemini", "anthropic", "openai", "heuristic", "skip"])
+    p_run.add_argument("--enrich-limit", type=int, default=50)
+
+    # status
+    p_status = sub.add_parser("status", help="Show database counts, cursors, and substrate coverage")
+    p_status.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    # report
+    p_rep = sub.add_parser("report", help="Print substrate, gNATSGO, and rainfall-phenology stats for species")
+    p_rep.add_argument("--species", type=str, default=None, help="Filter by scientific name or USDA symbol")
+    p_rep.add_argument("--top", type=int, default=10, help="Show top N most-observed species")
+
+    # export
+    p_exp = sub.add_parser("export", help="Export a table or view to CSV, JSONL, or Parquet")
+    p_exp.add_argument("relation", choices=sorted(EXPORTABLE_RELATIONS))
+    p_exp.add_argument("output", type=Path)
+    p_exp.add_argument("--format", dest="fmt", choices=["csv", "jsonl", "parquet"], default=None)
+
+    return parser
+
+
+def _print_substrates() -> None:
+    by_group: dict[SubstrateGroup, list] = {g: [] for g in SubstrateGroup}
+    for spec in SUBSTRATE_SPECS.values():
+        by_group[spec.group].append(spec)
+    for grp, specs in by_group.items():
+        print(f"\n[{grp.value}]")
+        for s in specs:
+            print(f"  {s.code.value:4s}  {s.label:30s}  {s.description}")
+
+
+def _print_report(db: Database, species_filter: str | None, top: int) -> None:
+    with db.session() as conn:
+        if species_filter:
+            sub_rows = conn.execute(
+                """
+                SELECT * FROM species_substrate_stats
+                WHERE species_symbol = ? COLLATE NOCASE
+                   OR scientific_name LIKE ?
+                ORDER BY n_observations DESC
+                LIMIT ?
+                """,
+                (species_filter, f"%{species_filter}%", top),
+            ).fetchall()
+        else:
+            sub_rows = conn.execute(
+                """
+                SELECT * FROM species_substrate_stats
+                ORDER BY n_observations DESC, scientific_name ASC
+                LIMIT ?
+                """,
+                (top,),
+            ).fetchall()
+
+        if not sub_rows:
+            print("No species statistics computed yet. Run `plant-ag-enet compute-stats` first.")
+            return
+
+        for sp in sub_rows:
+            sym = sp["species_symbol"]
+            print("=" * 78)
+            cname = f" ({sp['common_name']})" if sp["common_name"] else ""
+            print(f"{sp['scientific_name']}{cname}  [USDA: {sym}]")
+            print(
+                f"  Observations: {sp['n_observations']} total "
+                f"({sp['n_exact_coord_obs']} exact coords, "
+                f"{sp['n_with_notes_substrate']} notes, "
+                f"{sp['n_with_photo_substrate']} photos, "
+                f"{sp['n_with_gnatsgo']} gNATSGO)"
+            )
+            print(
+                f"  Typical substrate: {sp['dominant_substrate_code'] or 'N/A'} "
+                f"(group={sp['dominant_substrate_group'] or 'N/A'}, "
+                f"specialist={sp['substrate_specialist_score']})"
+            )
+            print(
+                f"  By source: photo={sp['dominant_photo_code'] or '-'}, "
+                f"notes={sp['dominant_notes_code'] or '-'}, "
+                f"gNATSGO={sp['dominant_gnatsgo_code'] or '-'}"
+            )
+
+            g_sum = json.loads(sp["gnatsgo_summary_json"])
+            if g_sum.get("n_records"):
+                cont = g_sum.get("continuous", {})
+                cat = g_sum.get("categorical", {})
+                parts = []
+                if "texture_desc" in cat:
+                    parts.append(f"texture={cat['texture_desc']['modal']}")
+                if "drclassdcd" in cat:
+                    parts.append(f"drainage={cat['drclassdcd']['modal']}")
+                if "ph_h2o" in cont:
+                    parts.append(f"pH={cont['ph_h2o']['median']}")
+                if "sand_pct" in cont and "clay_pct" in cont:
+                    parts.append(
+                        f"sand/clay={cont['sand_pct']['mean']:.0f}%/{cont['clay_pct']['mean']:.0f}%"
+                    )
+                if "organic_matter_pct" in cont:
+                    parts.append(f"OM={cont['organic_matter_pct']['median']}%")
+                print(f"  gNATSGO (n={g_sum['n_records']}): " + ", ".join(parts))
+
+            rain_rows = conn.execute(
+                """
+                SELECT * FROM species_rainfall_phenology_stats
+                WHERE species_symbol = ?
+                ORDER BY CASE phenology_stage WHEN 'ALL' THEN 0 ELSE 1 END, n_observations DESC
+                """,
+                (sym,),
+            ).fetchall()
+            if rain_rows:
+                print("  Preceding rainfall by phenology:")
+                for r in rain_rows:
+                    p7 = f"{r['precip_7d_median_mm']:.1f}" if r["precip_7d_median_mm"] is not None else "-"
+                    p30 = f"{r['precip_30d_median_mm']:.1f}" if r["precip_30d_median_mm"] is not None else "-"
+                    p90 = f"{r['precip_90d_median_mm']:.1f}" if r["precip_90d_median_mm"] is not None else "-"
+                    p365 = f"{r['precip_365d_median_mm']:.1f}" if r["precip_365d_median_mm"] is not None else "-"
+                    dsr = f"{r['days_since_rain_1mm_median']:.0f}d" if r["days_since_rain_1mm_median"] is not None else "-"
+                    doy = f"DOY~{r['doy_median']:.0f}" if r["doy_median"] is not None else "DOY=-"
+                    print(
+                        f"    {r['phenology_stage']:18s} n={r['n_observations']:<4d} {doy:9s} "
+                        f"med_mm[7d={p7}, 30d={p30}, 90d={p90}, 365d={p365}] dry_spell={dsr}"
+                    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    db = Database(args.db)
+
+    if args.command == "init-db":
+        db.init_db()
+        print(f"Initialized database at {db.path} with {len(SUBSTRATE_SPECS)} substrate taxonomy codes.")
+        return 0
+
+    if args.command == "list-substrates":
+        _print_substrates()
+        return 0
+
+    if args.command == "sync-species":
+        res = sync_usda_plants(
+            db,
+            local_file=args.local_file,
+            save_copy_to=args.save_raw,
+            include_genera=args.include_genera,
+        )
+        print(
+            f"Synced USDA PLANTS ({res.source_path_or_url}): "
+            f"{res.accepted_count:,} accepted US taxa ({res.species_rank_count:,} species/hybrids), "
+            f"{res.synonym_count:,} synonyms."
+        )
+        if args.resolve_inat_limit > 0:
+            n_res = resolve_inat_taxon_ids(db, limit=args.resolve_inat_limit)
+            print(f"Resolved {n_res} iNaturalist taxon IDs.")
+        return 0
+
+    if args.command == "ingest-inat":
+        ingestor = INatIngestor(db)
+        res = ingestor.ingest_batches(
+            batch_size=args.batch_size,
+            max_batches=args.max_batches,
+            place_id=args.place_id,
+            state=args.state,
+            taxon_id=args.taxon_id,
+            species_name=args.species,
+            quality_grade=args.quality_grade,
+            d1=args.d1,
+            d2=args.d2,
+            phenology_only=args.phenology_only,
+            photos_only=not args.include_no_photos,
+            order=args.order,
+            cursor_key=args.cursor_key,
+            reset_cursor=args.reset_cursor,
+        )
+        print(
+            f"Cursor '{res.cursor_key}': {res.batches_run} batch(es), "
+            f"{res.observations_stored} observations, {res.photos_stored} photos, "
+            f"{res.phenology_stored} phenology annotations (last_inat_id={res.last_inat_id}, "
+            f"exhausted={res.exhausted})."
+        )
+        return 0
+
+    if args.command == "classify-notes":
+        db.init_db()
+        proc, cls = classify_notes_batch(db, limit=args.limit, reclassify=args.reclassify)
+        print(f"Notes substrate extraction: processed {proc} observations with notes, classified {cls}.")
+        return 0
+
+    if args.command == "classify-photos":
+        db.init_db()
+        clf = get_photo_classifier(args.provider, model=args.model)
+        att, ok = classify_photos_batch(
+            db,
+            clf,
+            limit=args.limit,
+            first_photo_only=not args.all_photos,
+            delay_s=args.delay,
+            reclassify=args.reclassify,
+        )
+        print(f"Photo substrate classification ({clf.model_name}): attempted {att}, stored {ok}.")
+        return 0
+
+    if args.command == "enrich-gnatsgo":
+        db.init_db()
+        enricher = GnatsgoEnricher(db)
+        res = enricher.enrich_batch(
+            limit=args.limit,
+            include_obscured=args.include_obscured,
+            infer_substrate=not args.no_infer_substrate,
+        )
+        print(
+            f"gNATSGO enrichment: processed {res.processed}, enriched {res.enriched}, "
+            f"cache_hits {res.cache_hits}, no_coverage {res.no_coverage}, errors {res.errors}."
+        )
+        return 0
+
+    if args.command == "enrich-rainfall":
+        db.init_db()
+        enricher = RainfallEnricher(db)
+        res = enricher.enrich_batch(limit=args.limit, lookback_days=args.lookback_days)
+        print(
+            f"Rainfall enrichment: processed {res.processed}, enriched {res.enriched}, "
+            f"api_calls {res.api_calls}, cache_hits {res.cache_hits}, errors {res.errors}."
+        )
+        return 0
+
+    if args.command == "compute-stats":
+        db.init_db()
+        res = compute_all_stats(
+            db,
+            include_obscured_gnatsgo=args.include_obscured_gnatsgo,
+            min_observations=args.min_observations,
+        )
+        print(
+            f"Computed stats: {res.species_substrate_rows} species substrate rows, "
+            f"{res.species_rainfall_phenology_rows} species×phenology rainfall rows."
+        )
+        return 0
+
+    if args.command == "run-pipeline":
+        db.init_db()
+        ing = INatIngestor(db).ingest_batches(
+            batch_size=args.batch_size,
+            max_batches=args.max_batches,
+            state=args.state,
+            species_name=args.species,
+            phenology_only=args.phenology_only,
+            order=args.order,
+            d1=args.d1,
+            d2=args.d2,
+        )
+        print(f"[1/5] iNat ingest: {ing.observations_stored} obs, {ing.photos_stored} photos, {ing.phenology_stored} phenology")
+        n_proc, n_cls = classify_notes_batch(db, limit=args.enrich_limit * 2)
+        print(f"[2/5] Notes substrate: {n_cls}/{n_proc} classified")
+        if args.photo_provider != "skip":
+            clf = get_photo_classifier(args.photo_provider)
+            p_att, p_ok = classify_photos_batch(db, clf, limit=args.enrich_limit)
+            print(f"[3/5] Photo substrate ({clf.model_name}): {p_ok}/{p_att} classified")
+        else:
+            print("[3/5] Photo substrate: skipped")
+        g_res = GnatsgoEnricher(db).enrich_batch(limit=args.enrich_limit)
+        print(f"[4/5] gNATSGO: {g_res.enriched}/{g_res.processed} enriched ({g_res.cache_hits} cached)")
+        r_res = RainfallEnricher(db).enrich_batch(limit=args.enrich_limit)
+        print(f"[5/5] Rainfall: {r_res.enriched}/{r_res.processed} enriched ({r_res.api_calls} API calls)")
+        s_res = compute_all_stats(db)
+        print(
+            f"[Done] Stats updated: {s_res.species_substrate_rows} species substrate rows, "
+            f"{s_res.species_rainfall_phenology_rows} rainfall×phenology rows."
+        )
+        return 0
+
+    if args.command == "status":
+        db.init_db()
+        summary = db.get_status_summary()
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(f"Database: {db.path}")
+            print(
+                f"  US Species catalog:     {summary['species']:,} accepted "
+                f"({summary['species_synonyms']:,} synonyms, {summary['species_with_inat_id']:,} linked to iNat)"
+            )
+            print(
+                f"  Observations:           {summary['observations']:,} "
+                f"across {summary['species_with_observations']:,} species "
+                f"({summary['observation_photos']:,} photos, {summary['observation_phenology']:,} phenology annotations)"
+            )
+            print(
+                f"  Substrates classified:  {summary['observation_substrates']:,} "
+                f"by source: {summary['substrates_by_source']}"
+            )
+            print(
+                f"  gNATSGO enrichment:     {summary['observation_gnatsgo']:,} obs "
+                f"({summary['gnatsgo_mapunits']:,} unique mapunits)"
+            )
+            print(
+                f"  Rainfall enrichment:    {summary['observation_rainfall']:,} obs "
+                f"({summary['weather_daily_cache']:,} cached grid-days)"
+            )
+            print(
+                f"  Species stats rows:     {summary['species_substrate_stats']:,} substrate, "
+                f"{summary['species_rainfall_phenology_stats']:,} rainfall×phenology"
+            )
+            if summary["top_substrates"]:
+                top_str = ", ".join(
+                    f"{r['substrate_code']}({r['substrate_group']})={r['cnt']}"
+                    for r in summary["top_substrates"][:6]
+                )
+                print(f"  Top substrates:         {top_str}")
+        return 0
+
+    if args.command == "report":
+        db.init_db()
+        _print_report(db, args.species, args.top)
+        return 0
+
+    if args.command == "export":
+        db.init_db()
+        n = export_relation(db, args.relation, args.output, fmt=args.fmt)
+        print(f"Exported {n:,} rows from '{args.relation}' to {args.output}")
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

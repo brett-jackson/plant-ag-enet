@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local databases & large downloaded/exported data
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.sqlite
+data/*.sqlite3
+data/*.csv
+data/*.jsonl
+data/*.parquet
+data/*.txt
+!data/.gitkeep
+
+# Secrets & local env
+.env
+.env.*
+
+# macOS / editors
+.DS_Store
+.vscode/
+*.code-workspace

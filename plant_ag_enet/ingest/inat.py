@@ -1,0 +1,542 @@
+"""Resumable batch harvester for US plant observations from the iNaturalist v1 API."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+
+import requests
+
+from plant_ag_enet.config import (
+    INAT_API_BASE,
+    INAT_MIN_INTERVAL_S,
+    INAT_PLANTAE_TAXON_ID,
+    INAT_US_PLACE_ID,
+    US_STATE_INAT_PLACE_IDS,
+    USER_AGENT,
+)
+from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.taxonomy import INAT_ALIVE_DEAD_MAP, INAT_PHENOLOGY_MAP
+
+_US_STATE_NAMES: dict[str, str] = {
+    "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR",
+    "california": "CA", "colorado": "CO", "connecticut": "CT", "delaware": "DE",
+    "florida": "FL", "georgia": "GA", "hawaii": "HI", "idaho": "ID",
+    "illinois": "IL", "indiana": "IN", "iowa": "IA", "kansas": "KS",
+    "kentucky": "KY", "louisiana": "LA", "maine": "ME", "maryland": "MD",
+    "massachusetts": "MA", "michigan": "MI", "minnesota": "MN", "mississippi": "MS",
+    "missouri": "MO", "montana": "MT", "nebraska": "NE", "nevada": "NV",
+    "new hampshire": "NH", "new jersey": "NJ", "new mexico": "NM", "new york": "NY",
+    "north carolina": "NC", "north dakota": "ND", "ohio": "OH", "oklahoma": "OK",
+    "oregon": "OR", "pennsylvania": "PA", "rhode island": "RI", "south carolina": "SC",
+    "south dakota": "SD", "tennessee": "TN", "texas": "TX", "utah": "UT",
+    "vermont": "VT", "virginia": "VA", "washington": "WA", "west virginia": "WV",
+    "wisconsin": "WI", "wyoming": "WY", "district of columbia": "DC",
+}
+_PLACE_ID_TO_STATE: dict[int, str] = {v: k for k, v in US_STATE_INAT_PLACE_IDS.items()}
+_STATE_ABBR_RE = re.compile(r",\s*([A-Z]{2})(?:,|\s+US|\s+USA|\s*$)")
+
+
+def _infer_state_code(place_ids: list[int] | None, place_guess: str | None) -> str | None:
+    if place_ids:
+        for pid in place_ids:
+            if pid in _PLACE_ID_TO_STATE:
+                return _PLACE_ID_TO_STATE[pid]
+    if place_guess:
+        m = _STATE_ABBR_RE.search(place_guess)
+        if m and m.group(1) in US_STATE_INAT_PLACE_IDS:
+            return m.group(1)
+        lower = place_guess.lower()
+        for name, code in _US_STATE_NAMES.items():
+            if name in lower:
+                return code
+    return None
+
+
+def _photo_size_urls(raw_url: str | None) -> tuple[str | None, str | None, str | None]:
+    if not raw_url:
+        return (None, None, None)
+    square = raw_url
+    medium = raw_url.replace("/square.", "/medium.")
+    large = raw_url.replace("/square.", "/large.")
+    return (square, medium, large)
+
+
+def _compute_doy(observed_on: str | None) -> int | None:
+    if not observed_on:
+        return None
+    try:
+        return date.fromisoformat(observed_on[:10]).timetuple().tm_yday
+    except ValueError:
+        return None
+
+
+@dataclass(slots=True)
+class IngestBatchResult:
+    cursor_key: str
+    batches_run: int
+    observations_fetched: int
+    observations_stored: int
+    photos_stored: int
+    phenology_stored: int
+    last_inat_id: int
+    exhausted: bool
+
+
+class INatIngestor:
+    """Gradual, resumable iNaturalist observation harvester."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        min_interval_s: float = INAT_MIN_INTERVAL_S,
+        timeout: int = 30,
+        max_retries: int = 3,
+    ) -> None:
+        self.db = db
+        self.min_interval_s = min_interval_s
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": USER_AGENT})
+        self._last_req_ts = 0.0
+
+    def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        url = f"{INAT_API_BASE}/{path.lstrip('/')}"
+        for attempt in range(self.max_retries):
+            elapsed = time.monotonic() - self._last_req_ts
+            if elapsed < self.min_interval_s:
+                time.sleep(self.min_interval_s - elapsed)
+            self._last_req_ts = time.monotonic()
+
+            try:
+                resp = self._session.get(url, params=params, timeout=self.timeout)
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    backoff = (2 ** attempt) * 2.0
+                    time.sleep(backoff)
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+            except requests.RequestException:
+                if attempt == self.max_retries - 1:
+                    raise
+                time.sleep((2 ** attempt) * 1.5)
+        raise RuntimeError(f"Exhausted retries requesting {url}")
+
+    def resolve_taxon_id_by_name(self, scientific_name: str) -> int | None:
+        data = self._get_json(
+            "taxa",
+            {
+                "q": scientific_name,
+                "taxon_id": INAT_PLANTAE_TAXON_ID,
+                "is_active": "true",
+                "per_page": 5,
+            },
+        )
+        for item in data.get("results", []):
+            if (item.get("name") or "").lower() == scientific_name.lower():
+                return int(item["id"])
+        return int(data["results"][0]["id"]) if data.get("results") else None
+
+    def _match_or_create_species(
+        self,
+        conn: Any,
+        inat_taxon_id: int | None,
+        scientific_name: str,
+        common_name: str | None,
+        taxon_rank: str | None,
+    ) -> str:
+        """Link an iNat taxon to a USDA PLANTS `species.usda_symbol`, or register `INAT:<id>`."""
+        # 1. Exact iNat taxon_id match
+        if inat_taxon_id is not None:
+            row = conn.execute(
+                "SELECT usda_symbol FROM species WHERE inat_taxon_id = ?",
+                (inat_taxon_id,),
+            ).fetchone()
+            if row:
+                return row["usda_symbol"]
+
+        # 2. Exact scientific_name match in USDA accepted species
+        row = conn.execute(
+            "SELECT usda_symbol, inat_taxon_id FROM species WHERE scientific_name = ? COLLATE NOCASE LIMIT 1",
+            (scientific_name,),
+        ).fetchone()
+        if row:
+            symbol = row["usda_symbol"]
+            if inat_taxon_id is not None and row["inat_taxon_id"] is None:
+                conn.execute(
+                    "UPDATE species SET inat_taxon_id = ?, updated_at = ? WHERE usda_symbol = ?",
+                    (inat_taxon_id, utc_now_iso(), symbol),
+                )
+            return symbol
+
+        # 3. Synonym match in USDA PLANTS
+        row = conn.execute(
+            """
+            SELECT accepted_usda_symbol
+            FROM species_synonyms
+            WHERE synonym_scientific_name = ? COLLATE NOCASE
+            LIMIT 1
+            """,
+            (scientific_name,),
+        ).fetchone()
+        if row:
+            return row["accepted_usda_symbol"]
+
+        # 4. If trinomial (subspecies/variety), try binomial parent in USDA PLANTS
+        parts = scientific_name.split()
+        if len(parts) >= 3:
+            binomial = f"{parts[0]} {parts[1]}"
+            row = conn.execute(
+                "SELECT usda_symbol FROM species WHERE scientific_name = ? COLLATE NOCASE LIMIT 1",
+                (binomial,),
+            ).fetchone()
+            if row:
+                return row["usda_symbol"]
+
+        # 5. Not in USDA PLANTS (or DB not synced yet) -> create synthetic symbol so FK holds
+        symbol = (
+            f"INAT:{inat_taxon_id}"
+            if inat_taxon_id is not None
+            else f"NAME:{scientific_name.upper().replace(' ', '_')}"
+        )
+        genus = parts[0] if parts else None
+        conn.execute(
+            """
+            INSERT INTO species (
+                usda_symbol, scientific_name, common_name, genus,
+                taxon_rank, inat_taxon_id, source, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'inat', ?)
+            ON CONFLICT(usda_symbol) DO UPDATE SET
+                common_name = COALESCE(species.common_name, excluded.common_name),
+                updated_at = excluded.updated_at
+            """,
+            (
+                symbol,
+                scientific_name,
+                common_name,
+                genus,
+                taxon_rank or "species",
+                inat_taxon_id,
+                utc_now_iso(),
+            ),
+        )
+        return symbol
+
+    def store_observations(self, raw_results: list[dict[str, Any]]) -> tuple[int, int, int]:
+        """Parse and upsert a batch of raw iNat observation dicts into SQLite."""
+        obs_stored = 0
+        photos_stored = 0
+        pheno_stored = 0
+        now = utc_now_iso()
+
+        with self.db.session() as conn:
+            for obs in raw_results:
+                inat_id = obs.get("id")
+                taxon = obs.get("taxon") or {}
+                sci_name = (taxon.get("name") or obs.get("species_guess") or "").strip()
+                if not inat_id or not sci_name:
+                    continue
+
+                inat_taxon_id = taxon.get("id")
+                common_name = taxon.get("preferred_common_name")
+                taxon_rank = taxon.get("rank")
+
+                species_symbol = self._match_or_create_species(
+                    conn,
+                    inat_taxon_id=int(inat_taxon_id) if inat_taxon_id is not None else None,
+                    scientific_name=sci_name,
+                    common_name=common_name,
+                    taxon_rank=taxon_rank,
+                )
+
+                # Coordinates: geojson is [lon, lat]
+                lat: float | None = None
+                lon: float | None = None
+                geojson = obs.get("geojson") or {}
+                coords = geojson.get("coordinates")
+                if isinstance(coords, list) and len(coords) == 2:
+                    lon, lat = float(coords[0]), float(coords[1])
+                elif obs.get("location"):
+                    try:
+                        lat_s, lon_s = str(obs["location"]).split(",")
+                        lat, lon = float(lat_s), float(lon_s)
+                    except ValueError:
+                        pass
+
+                observed_on = obs.get("observed_on")
+                doy = _compute_doy(observed_on)
+                geoprivacy = obs.get("geoprivacy")
+                taxon_geoprivacy = obs.get("taxon_geoprivacy")
+                obscured = 1 if (
+                    obs.get("obscured")
+                    or geoprivacy in ("obscured", "private")
+                    or taxon_geoprivacy in ("obscured", "private")
+                ) else 0
+
+                place_guess = obs.get("place_guess")
+                state_code = _infer_state_code(obs.get("place_ids"), place_guess)
+                description = (obs.get("description") or "").strip() or None
+                tags = obs.get("tags") or []
+                url = obs.get("uri") or f"https://www.inaturalist.org/observations/{inat_id}"
+
+                # Extract phenology & alive/dead annotations
+                alive_status: str | None = None
+                phenology_entries: list[tuple[int, str, str, int]] = []
+                for ann in obs.get("annotations") or []:
+                    attr_id = ann.get("controlled_attribute_id")
+                    val_id = ann.get("controlled_value_id")
+                    vote_score = int(ann.get("vote_score") or 0)
+                    if vote_score < 0:
+                        continue
+                    if attr_id == 17 and val_id in INAT_ALIVE_DEAD_MAP:
+                        alive_status = INAT_ALIVE_DEAD_MAP[val_id]
+                    elif (attr_id, val_id) in INAT_PHENOLOGY_MAP:
+                        stage, category = INAT_PHENOLOGY_MAP[(attr_id, val_id)]
+                        phenology_entries.append((int(inat_id), stage.value, category, vote_score))
+
+                conn.execute(
+                    """
+                    INSERT INTO observations (
+                        inat_id, uuid, url, species_symbol, inat_taxon_id,
+                        scientific_name, common_name, taxon_rank, quality_grade,
+                        observed_on, time_observed_at, observed_doy,
+                        latitude, longitude, positional_accuracy_m,
+                        geoprivacy, taxon_geoprivacy, obscured,
+                        place_guess, state_code, description, tags_json,
+                        alive_status, user_login, license_code, ingested_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(inat_id) DO UPDATE SET
+                        species_symbol = excluded.species_symbol,
+                        inat_taxon_id = excluded.inat_taxon_id,
+                        scientific_name = excluded.scientific_name,
+                        common_name = excluded.common_name,
+                        quality_grade = excluded.quality_grade,
+                        latitude = excluded.latitude,
+                        longitude = excluded.longitude,
+                        obscured = excluded.obscured,
+                        description = excluded.description,
+                        tags_json = excluded.tags_json,
+                        alive_status = excluded.alive_status,
+                        ingested_at = excluded.ingested_at
+                    """,
+                    (
+                        int(inat_id),
+                        obs.get("uuid"),
+                        url,
+                        species_symbol,
+                        int(inat_taxon_id) if inat_taxon_id is not None else None,
+                        sci_name,
+                        common_name,
+                        taxon_rank,
+                        obs.get("quality_grade"),
+                        observed_on,
+                        obs.get("time_observed_at"),
+                        doy,
+                        lat,
+                        lon,
+                        obs.get("positional_accuracy"),
+                        geoprivacy,
+                        taxon_geoprivacy,
+                        obscured,
+                        place_guess,
+                        state_code,
+                        description,
+                        json.dumps(tags) if tags else None,
+                        alive_status,
+                        (obs.get("user") or {}).get("login"),
+                        obs.get("license_code"),
+                        now,
+                    ),
+                )
+                obs_stored += 1
+
+                for idx, photo in enumerate(obs.get("photos") or []):
+                    pid = photo.get("id")
+                    if not pid:
+                        continue
+                    sq, med, lg = _photo_size_urls(photo.get("url"))
+                    dims = photo.get("original_dimensions") or {}
+                    conn.execute(
+                        """
+                        INSERT INTO observation_photos (
+                            photo_id, inat_id, photo_index,
+                            url_square, url_medium, url_large,
+                            license_code, width, height
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(photo_id) DO UPDATE SET
+                            url_medium = excluded.url_medium,
+                            url_large = excluded.url_large
+                        """,
+                        (
+                            int(pid),
+                            int(inat_id),
+                            idx,
+                            sq,
+                            med,
+                            lg,
+                            photo.get("license_code"),
+                            dims.get("width"),
+                            dims.get("height"),
+                        ),
+                    )
+                    photos_stored += 1
+
+                for entry in phenology_entries:
+                    conn.execute(
+                        """
+                        INSERT INTO observation_phenology (
+                            inat_id, phenology_stage, phenology_category, vote_score
+                        )
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(inat_id, phenology_stage) DO UPDATE SET
+                            vote_score = excluded.vote_score
+                        """,
+                        entry,
+                    )
+                    pheno_stored += 1
+
+        return (obs_stored, photos_stored, pheno_stored)
+
+    def ingest_batches(
+        self,
+        *,
+        batch_size: int = 200,
+        max_batches: int = 1,
+        place_id: int = INAT_US_PLACE_ID,
+        state: str | None = None,
+        taxon_id: int = INAT_PLANTAE_TAXON_ID,
+        species_name: str | None = None,
+        quality_grade: str = "research",
+        d1: str | None = None,
+        d2: str | None = None,
+        phenology_only: bool = False,
+        photos_only: bool = True,
+        order: str = "asc",
+        cursor_key: str | None = None,
+        reset_cursor: bool = False,
+    ) -> IngestBatchResult:
+        """Fetch observations in resumable batches using `id_above` (asc) or `id_below` (desc)."""
+        self.db.init_db()
+
+        if state:
+            st = state.strip().upper()
+            if st not in US_STATE_INAT_PLACE_IDS:
+                raise ValueError(f"Unknown US state code: {state}")
+            place_id = US_STATE_INAT_PLACE_IDS[st]
+
+        if species_name:
+            resolved = self.resolve_taxon_id_by_name(species_name)
+            if resolved is None:
+                raise ValueError(f"Could not find iNaturalist Plantae taxon for '{species_name}'")
+            taxon_id = resolved
+
+        per_page = max(1, min(200, batch_size))
+        order = order.lower()
+        if order not in ("asc", "desc"):
+            raise ValueError("order must be 'asc' or 'desc'")
+
+        key = cursor_key or (
+            f"inat:place={place_id}:taxon={taxon_id}:qg={quality_grade}"
+            f":d1={d1 or '*'}:d2={d2 or '*'}:pheno={int(phenology_only)}:order={order}"
+        )
+
+        if reset_cursor:
+            self.db.reset_cursor(key)
+
+        cursor = self.db.get_cursor(key)
+        last_id = int(cursor["last_inat_id"]) if cursor else 0
+
+        base_params: dict[str, Any] = {
+            "taxon_id": taxon_id,
+            "place_id": place_id,
+            "quality_grade": quality_grade,
+            "verifiable": "true",
+            "geo": "true",
+            "per_page": per_page,
+            "order_by": "id",
+            "order": order,
+        }
+        if photos_only:
+            base_params["photos"] = "true"
+        if d1:
+            base_params["d1"] = d1
+        if d2:
+            base_params["d2"] = d2
+        if phenology_only:
+            base_params["term_id"] = 12  # Plant Phenology (Flowers & Fruits)
+
+        total_fetched = 0
+        total_obs = 0
+        total_photos = 0
+        total_pheno = 0
+        batches_run = 0
+        exhausted = False
+
+        for _ in range(max_batches):
+            req_params = dict(base_params)
+            if last_id > 0:
+                if order == "asc":
+                    req_params["id_above"] = last_id
+                else:
+                    req_params["id_below"] = last_id
+
+            payload = self._get_json("observations", req_params)
+            results = payload.get("results") or []
+            batches_run += 1
+
+            if not results:
+                exhausted = True
+                self.db.upsert_cursor(
+                    cursor_key=key,
+                    last_inat_id=last_id,
+                    params=base_params,
+                    added_observations=0,
+                    batches_added=0,
+                    status="exhausted",
+                )
+                break
+
+            obs_n, photo_n, pheno_n = self.store_observations(results)
+            total_fetched += len(results)
+            total_obs += obs_n
+            total_photos += photo_n
+            total_pheno += pheno_n
+
+            ids = [int(r["id"]) for r in results if r.get("id") is not None]
+            if ids:
+                last_id = max(ids) if order == "asc" else min(ids)
+
+            if len(results) < per_page:
+                exhausted = True
+
+            self.db.upsert_cursor(
+                cursor_key=key,
+                last_inat_id=last_id,
+                params=base_params,
+                added_observations=obs_n,
+                batches_added=1,
+                status="exhausted" if exhausted else "active",
+            )
+
+            if exhausted:
+                break
+
+        return IngestBatchResult(
+            cursor_key=key,
+            batches_run=batches_run,
+            observations_fetched=total_fetched,
+            observations_stored=total_obs,
+            photos_stored=total_photos,
+            phenology_stored=total_pheno,
+            last_inat_id=last_id,
+            exhausted=exhausted,
+        )

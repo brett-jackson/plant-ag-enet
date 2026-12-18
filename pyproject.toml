@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plant-ag-enet"
+version = "0.1.0"
+description = "US plant species database integrating batch iNaturalist observations, hierarchical photo & note substrate classification, gNATSGO soil properties, and phenology-stratified preceding rainfall statistics."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+export = ["pyarrow>=15"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+plant-ag-enet = "plant_ag_enet.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["plant_ag_enet*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

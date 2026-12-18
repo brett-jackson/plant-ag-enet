@@ -1,0 +1,357 @@
+"""Extract hierarchical substrate enum labels from observer notes and tags."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.taxonomy import SubstrateCode
+
+
+@dataclass(frozen=True, slots=True)
+class NotesExtraction:
+    primary_code: SubstrateCode
+    secondary_code: SubstrateCode | None
+    confidence: float
+    evidence_text: str
+
+
+# Weighted regex patterns per SubstrateCode. Higher weights reflect more specific cues.
+_SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
+    # ROCK
+    (
+        SubstrateCode.CRAG,
+        0.92,
+        re.compile(
+            r"\b(cragg?y|rock\s+crevice|crevices?|rock\s+fissure|cliff\s+ledge|cliff\s+face|"
+            r"rock\s+outcrop|outcrops?|cleft\s+in\s+rock|between\s+(?:the\s+)?rocks?|chasmophyte|"
+            r"granite\s+outcrop|limestone\s+bluff|rock\s+wall|boulder\s+crevice)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.TALU,
+        0.90,
+        re.compile(
+            r"\b(talus|scree|boulder\s+field|rockslide|rock\s+slide|loose\s+boulders?|"
+            r"cobble\s+slope|rocky\s+slope|felsenmeer)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.PAVE,
+        0.88,
+        re.compile(
+            r"\b(slickrock|bedrock\s+slab|rock\s+slab|granite\s+dome|limestone\s+glade|"
+            r"cedar\s+glade|alvar|rock\s+pavement|flat\s+bedrock)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.GRAV,
+        0.82,
+        re.compile(
+            r"\b(gravel(?:ly)?\s+(?:soil|wash|bar|flat|slope|alluvium|bench)|"
+            r"pebbl(?:e|y)|shingle\s+beach|stony\s+soil|desert\s+pavement|cobble\s+bar)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # DIST
+    (
+        SubstrateCode.BURN,
+        0.92,
+        re.compile(
+            r"\b(burn\s+scar|post[\-\s]?fire|burned\s+(?:soil|ground|area|forest|slope)|"
+            r"charred\s+(?:soil|wood|ground)|ash\s+bed|wildfire\s+area|recently\s+burned)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.ROAD,
+        0.88,
+        re.compile(
+            r"\b(road\s?side|road\s+shoulder|highway\s+shoulder|road\s+verge|road\s+cut|"
+            r"railroad\s+(?:ballast|tracks?|right[\-\s]of[\-\s]way)|trail\s?side|trail\s+edge|"
+            r"along\s+(?:the\s+)?(?:road|trail|path|dirt\s+road)|roadside\s+ditch)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.URBN,
+        0.88,
+        re.compile(
+            r"\b(sidewalk\s+crack|pavement\s+crack|concrete\s+(?:crack|curb|wall)|"
+            r"asphalt\s+edge|parking\s+lot|brick\s+wall|masonry|stone\s+wall|"
+            r"urban\s+lot|vacant\s+lot|mowed\s+lawn|garden\s+bed|mulch(?:ed)?\s+bed)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.DIST,
+        0.85,
+        re.compile(
+            r"\b(disturbed\s+(?:soil|ground|site|area|earth|habitat)|bare\s+(?:soil|dirt|ground)|"
+            r"waste\s+(?:ground|place|area)|construction\s+site|graded\s+(?:soil|lot)|"
+            r"tilled|plowed|fallow\s+field|old\s+field|eroded\s+bank|cut\s?bank|fill\s+dirt|spoil\s+pile)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # ORGN
+    (
+        SubstrateCode.BARK,
+        0.92,
+        re.compile(
+            r"\b(epiphyt(?:e|ic)|growing\s+on\s+(?:tree\s+)?(?:bark|trunk|branch|limb)|"
+            r"on\s+living\s+(?:oak|tree|bark)|canopy\s+branch)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.WOOD,
+        0.92,
+        re.compile(
+            r"\b(rotting\s+(?:log|wood|stump)|decaying\s+(?:log|wood|stump)|nurse\s+log|"
+            r"fallen\s+(?:log|tree|timber)|dead\s+wood|old\s+stump|coarse\s+woody\s+debris)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.PEAT,
+        0.90,
+        re.compile(
+            r"\b(sphagnum\s+(?:bog|mat|moss|hummock)|peat\s+(?:bog|moss|soil|fen)|"
+            r"bog\s+mat|quaking\s+bog|acidic\s+bog|poor\s+fen|histosol)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.MOSS,
+        0.84,
+        re.compile(
+            r"\b(moss\s+(?:mat|carpet|cushion|bed|hummock)|bryophyte\s+mat|"
+            r"growing\s+in\s+moss|mossy\s+(?:rock|bank|floor|log))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.DUFF,
+        0.84,
+        re.compile(
+            r"\b(leaf\s+litter|needle\s+duff|pine\s+duff|forest\s+duff|forest\s+floor|"
+            r"woodland\s+floor|rich\s+humus|decaying\s+leaves|understory\s+litter)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # WETL
+    (
+        SubstrateCode.AQTQ,
+        0.92,
+        re.compile(
+            r"\b(submerged|floating\s+in\s+(?:water|pond|lake)|emergent\s+in\s+(?:water|shallow)|"
+            r"standing\s+water|open\s+water|shallow\s+water|aquatic\s+bed|in\s+the\s+(?:pond|lake|canal))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.MUDD,
+        0.88,
+        re.compile(
+            r"\b(mud\s?flat|tidal\s+flat|muddy\s+(?:bank|shore|margin|soil|bottom)|"
+            r"saturated\s+mud|vernal\s+pool|drawdown\s+zone|muck(?:y)?\s+(?:soil|shore)|salt\s+marsh\s+mud)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.WETB,
+        0.85,
+        re.compile(
+            r"\b(stream\s?bank|creek\s?bank|river\s?bank|streamside|creekside|riparian\s+(?:bar|bank|margin)|"
+            r"wet\s+seep|spring\s+margin|waterfall\s+spray|wet\s+ditch|marsh\s+edge|pond\s+edge|shoreline)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    # SOIL
+    (
+        SubstrateCode.CALC,
+        0.90,
+        re.compile(
+            r"\b(calcareous|chalky\s+soil|gypsum\s+(?:soil|flat|dune|outcrop)|"
+            r"limestone\s+soil|caliche|marl\s+prairie|dolomite\s+soil|karst)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.SAND,
+        0.86,
+        re.compile(
+            r"\b(sand\s+dunes?|coastal\s+dunes?|beach\s+sand|sandy\s+(?:soil|loam|wash|flat|bank|pine|barrens|prairie)|"
+            r"sandhills?|deep\s+sand|loose\s+sand|desert\s+sand)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.CLAY,
+        0.86,
+        re.compile(
+            r"\b(clay\s+(?:soil|loam|flat|pan|bank|bluff)|heavy\s+clay|adobe\s+clay|"
+            r"alkali\s+(?:clay|flat)|cracked\s+clay|gumbo\s+clay|badlands)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.SILT,
+        0.82,
+        re.compile(
+            r"\b(silt(?:y)?\s+(?:soil|loam|alluvium|flat|bank)|loess\s+(?:hills?|bluffs?|soil)|"
+            r"alluvial\s+(?:soil|terrace|plain)|floodplain\s+soil)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        SubstrateCode.LOAM,
+        0.78,
+        re.compile(
+            r"\b(loam(?:y)?\s+soil|rich\s+loam|mesic\s+(?:soil|meadow|prairie|woods)|"
+            r"blackland\s+prairie|fertile\s+topsoil|meadow\s+soil|prairie\s+soil)\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+
+class NotesSubstrateExtractor:
+    """Rule-based botanical/edaphic substrate extractor for observer descriptions and tags."""
+
+    def extract(
+        self,
+        description: str | None,
+        tags: list[str] | None = None,
+        place_guess: str | None = None,
+    ) -> NotesExtraction | None:
+        """Extract primary (and optional secondary) SubstrateCode from observer text.
+
+        Returns None when no clear substrate cue is found.
+        """
+        chunks: list[str] = []
+        if description:
+            chunks.append(description)
+        if tags:
+            chunks.append(" ".join(str(t) for t in tags))
+        # Only use place_guess as a weak fallback if description/tags are empty,
+        # because place names like "Sand Creek" or "Clay County" can be misleading.
+        text = " | ".join(chunks).strip()
+        if not text:
+            return None
+
+        matches: list[tuple[float, SubstrateCode, str]] = []
+        for code, weight, pattern in _SUBSTRATE_PATTERNS:
+            found = pattern.findall(text)
+            if found:
+                # Boost confidence slightly when multiple distinct mentions occur
+                score = min(0.98, weight + 0.02 * (len(found) - 1))
+                m = pattern.search(text)
+                snippet = _excerpt(text, m.start(), m.end()) if m else str(found[0])
+                matches.append((score, code, snippet))
+
+        if not matches:
+            return None
+
+        matches.sort(key=lambda x: x[0], reverse=True)
+        primary_score, primary_code, primary_snippet = matches[0]
+        secondary_code: SubstrateCode | None = None
+        for _, code, _ in matches[1:]:
+            if code != primary_code:
+                secondary_code = code
+                break
+
+        return NotesExtraction(
+            primary_code=primary_code,
+            secondary_code=secondary_code,
+            confidence=round(primary_score, 3),
+            evidence_text=primary_snippet,
+        )
+
+
+def _excerpt(text: str, start: int, end: int, pad: int = 45) -> str:
+    lo = max(0, start - pad)
+    hi = min(len(text), end + pad)
+    snippet = " ".join(text[lo:hi].split())
+    if lo > 0:
+        snippet = "..." + snippet
+    if hi < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
+def classify_notes_batch(
+    db: Database,
+    *,
+    limit: int = 1000,
+    reclassify: bool = False,
+) -> tuple[int, int]:
+    """Run NotesSubstrateExtractor across observations with notes/tags.
+
+    Returns:
+        (processed_count, classified_count)
+    """
+    extractor = NotesSubstrateExtractor()
+    where_extra = "" if reclassify else """
+        AND NOT EXISTS (
+            SELECT 1 FROM observation_substrates s
+            WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' AND s.photo_id = 0
+        )
+    """
+    with db.session() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT o.inat_id, o.description, o.tags_json, o.place_guess
+            FROM observations o
+            WHERE (o.description IS NOT NULL OR o.tags_json IS NOT NULL)
+            {where_extra}
+            ORDER BY o.inat_id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    processed = len(rows)
+    classified = 0
+    now = utc_now_iso()
+
+    with db.session() as conn:
+        for row in rows:
+            tags = json.loads(row["tags_json"]) if row["tags_json"] else None
+            res = extractor.extract(row["description"], tags=tags, place_guess=row["place_guess"])
+            if res is None:
+                continue
+            conn.execute(
+                """
+                INSERT INTO observation_substrates (
+                    inat_id, source, substrate_code, substrate_group,
+                    secondary_code, confidence, model_name, evidence_text,
+                    photo_id, classified_at
+                )
+                VALUES (?, 'notes_nlp', ?, ?, ?, ?, 'notes-regex-v1', ?, 0, ?)
+                ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
+                    substrate_code = excluded.substrate_code,
+                    substrate_group = excluded.substrate_group,
+                    secondary_code = excluded.secondary_code,
+                    confidence = excluded.confidence,
+                    evidence_text = excluded.evidence_text,
+                    classified_at = excluded.classified_at
+                """,
+                (
+                    row["inat_id"],
+                    res.primary_code.value,
+                    res.primary_code.group.value,
+                    res.secondary_code.value if res.secondary_code else None,
+                    res.confidence,
+                    res.evidence_text,
+                    now,
+                ),
+            )
+            classified += 1
+
+    return (processed, classified)

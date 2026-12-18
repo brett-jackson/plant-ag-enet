@@ -1,0 +1,493 @@
+"""SQLite schema definition, connection management, and shared DB utilities."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS substrate_taxonomy (
+    code TEXT PRIMARY KEY,
+    group_code TEXT NOT NULL,
+    label TEXT NOT NULL,
+    description TEXT NOT NULL,
+    visual_cues TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS species (
+    usda_symbol TEXT PRIMARY KEY,
+    scientific_name TEXT NOT NULL,
+    scientific_name_with_author TEXT,
+    common_name TEXT,
+    family TEXT,
+    genus TEXT,
+    taxon_rank TEXT NOT NULL DEFAULT 'species',
+    inat_taxon_id INTEGER UNIQUE,
+    source TEXT NOT NULL DEFAULT 'usda_plants',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_species_scientific_name
+    ON species (scientific_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_species_genus
+    ON species (genus COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_species_family
+    ON species (family COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS species_synonyms (
+    synonym_scientific_name TEXT NOT NULL,
+    synonym_symbol TEXT,
+    accepted_usda_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    PRIMARY KEY (synonym_scientific_name, accepted_usda_symbol)
+);
+
+CREATE INDEX IF NOT EXISTS idx_synonyms_sci_name
+    ON species_synonyms (synonym_scientific_name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS observations (
+    inat_id INTEGER PRIMARY KEY,
+    uuid TEXT,
+    url TEXT NOT NULL,
+    species_symbol TEXT REFERENCES species(usda_symbol),
+    inat_taxon_id INTEGER,
+    scientific_name TEXT NOT NULL,
+    common_name TEXT,
+    taxon_rank TEXT,
+    quality_grade TEXT,
+    observed_on TEXT,
+    time_observed_at TEXT,
+    observed_doy INTEGER,
+    latitude REAL,
+    longitude REAL,
+    positional_accuracy_m REAL,
+    geoprivacy TEXT,
+    taxon_geoprivacy TEXT,
+    obscured INTEGER NOT NULL DEFAULT 0,
+    place_guess TEXT,
+    state_code TEXT,
+    description TEXT,
+    tags_json TEXT,
+    alive_status TEXT,
+    user_login TEXT,
+    license_code TEXT,
+    ingested_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_obs_species ON observations (species_symbol);
+CREATE INDEX IF NOT EXISTS idx_obs_inat_taxon ON observations (inat_taxon_id);
+CREATE INDEX IF NOT EXISTS idx_obs_observed_on ON observations (observed_on);
+CREATE INDEX IF NOT EXISTS idx_obs_coords ON observations (latitude, longitude);
+CREATE INDEX IF NOT EXISTS idx_obs_state ON observations (state_code);
+
+CREATE TABLE IF NOT EXISTS observation_photos (
+    photo_id INTEGER PRIMARY KEY,
+    inat_id INTEGER NOT NULL REFERENCES observations(inat_id) ON DELETE CASCADE,
+    photo_index INTEGER NOT NULL DEFAULT 0,
+    url_square TEXT,
+    url_medium TEXT,
+    url_large TEXT,
+    license_code TEXT,
+    width INTEGER,
+    height INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_photos_inat_id ON observation_photos (inat_id);
+
+CREATE TABLE IF NOT EXISTS observation_phenology (
+    inat_id INTEGER NOT NULL REFERENCES observations(inat_id) ON DELETE CASCADE,
+    phenology_stage TEXT NOT NULL,
+    phenology_category TEXT NOT NULL,
+    vote_score INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (inat_id, phenology_stage)
+);
+
+CREATE INDEX IF NOT EXISTS idx_phenology_stage ON observation_phenology (phenology_stage);
+
+CREATE TABLE IF NOT EXISTS observation_substrates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inat_id INTEGER NOT NULL REFERENCES observations(inat_id) ON DELETE CASCADE,
+    source TEXT NOT NULL CHECK (source IN ('photo_vision', 'notes_nlp', 'gnatsgo_inferred', 'manual')),
+    substrate_code TEXT NOT NULL REFERENCES substrate_taxonomy(code),
+    substrate_group TEXT NOT NULL,
+    secondary_code TEXT REFERENCES substrate_taxonomy(code),
+    confidence REAL NOT NULL DEFAULT 0.0,
+    model_name TEXT,
+    evidence_text TEXT,
+    photo_id INTEGER NOT NULL DEFAULT 0,
+    classified_at TEXT NOT NULL,
+    UNIQUE (inat_id, source, photo_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_obs_sub_inat ON observation_substrates (inat_id);
+CREATE INDEX IF NOT EXISTS idx_obs_sub_code ON observation_substrates (substrate_code);
+CREATE INDEX IF NOT EXISTS idx_obs_sub_group ON observation_substrates (substrate_group);
+CREATE INDEX IF NOT EXISTS idx_obs_sub_source ON observation_substrates (source);
+
+CREATE TABLE IF NOT EXISTS gnatsgo_mapunits (
+    mukey TEXT PRIMARY KEY,
+    musym TEXT,
+    muname TEXT,
+    compname TEXT,
+    comppct_r REAL,
+    taxorder TEXT,
+    taxsuborder TEXT,
+    taxgrtgroup TEXT,
+    taxclname TEXT,
+    geomdesc TEXT,
+    pmkind TEXT,
+    pmorigin TEXT,
+    drclassdcd TEXT,
+    hydgrpdcd TEXT,
+    flodfreqdcd TEXT,
+    pondfreqprs REAL,
+    slope_pct REAL,
+    aws_0_25cm REAL,
+    aws_0_100cm REAL,
+    bedrock_depth_cm REAL,
+    water_table_depth_cm REAL,
+    texture_desc TEXT,
+    sand_pct REAL,
+    silt_pct REAL,
+    clay_pct REAL,
+    organic_matter_pct REAL,
+    ph_h2o REAL,
+    rock_frag_vol_pct REAL,
+    fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gnatsgo_point_cache (
+    lat_key REAL NOT NULL,
+    lon_key REAL NOT NULL,
+    mukey TEXT,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (lat_key, lon_key)
+);
+
+CREATE TABLE IF NOT EXISTS observation_gnatsgo (
+    inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
+    mukey TEXT REFERENCES gnatsgo_mapunits(mukey),
+    is_obscured_coord INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',
+    enriched_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_obs_gnatsgo_mukey ON observation_gnatsgo (mukey);
+
+CREATE TABLE IF NOT EXISTS weather_daily_cache (
+    lat_grid REAL NOT NULL,
+    lon_grid REAL NOT NULL,
+    obs_date TEXT NOT NULL,
+    precip_mm REAL,
+    rain_mm REAL,
+    snowfall_cm REAL,
+    temp_mean_c REAL,
+    et0_mm REAL,
+    PRIMARY KEY (lat_grid, lon_grid, obs_date)
+);
+
+CREATE TABLE IF NOT EXISTS observation_rainfall (
+    inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
+    grid_lat REAL NOT NULL,
+    grid_lon REAL NOT NULL,
+    precip_7d_mm REAL,
+    precip_14d_mm REAL,
+    precip_30d_mm REAL,
+    precip_60d_mm REAL,
+    precip_90d_mm REAL,
+    precip_180d_mm REAL,
+    precip_365d_mm REAL,
+    rain_30d_mm REAL,
+    snow_30d_cm REAL,
+    et0_30d_mm REAL,
+    water_balance_30d_mm REAL,
+    wet_days_30d INTEGER,
+    days_since_rain_1mm INTEGER,
+    days_since_rain_5mm INTEGER,
+    max_daily_precip_30d_mm REAL,
+    mean_temp_30d_c REAL,
+    days_covered_365d INTEGER,
+    enriched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ingest_cursors (
+    cursor_key TEXT PRIMARY KEY,
+    last_inat_id INTEGER NOT NULL DEFAULT 0,
+    params_json TEXT,
+    total_observations INTEGER NOT NULL DEFAULT 0,
+    batches_completed INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS species_substrate_stats (
+    species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    scientific_name TEXT NOT NULL,
+    common_name TEXT,
+    n_observations INTEGER NOT NULL,
+    n_exact_coord_obs INTEGER NOT NULL,
+    n_with_notes_substrate INTEGER NOT NULL,
+    n_with_photo_substrate INTEGER NOT NULL,
+    n_with_gnatsgo INTEGER NOT NULL,
+    dominant_substrate_code TEXT,
+    dominant_substrate_group TEXT,
+    dominant_notes_code TEXT,
+    dominant_photo_code TEXT,
+    dominant_gnatsgo_code TEXT,
+    substrate_entropy REAL,
+    substrate_specialist_score REAL,
+    code_distribution_json TEXT NOT NULL,
+    group_distribution_json TEXT NOT NULL,
+    source_breakdown_json TEXT NOT NULL,
+    gnatsgo_summary_json TEXT NOT NULL,
+    computed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS species_rainfall_phenology_stats (
+    species_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    scientific_name TEXT NOT NULL,
+    phenology_stage TEXT NOT NULL,
+    n_observations INTEGER NOT NULL,
+    doy_median REAL,
+    doy_min INTEGER,
+    doy_max INTEGER,
+    modal_month INTEGER,
+    precip_7d_mean_mm REAL,
+    precip_7d_median_mm REAL,
+    precip_14d_mean_mm REAL,
+    precip_14d_median_mm REAL,
+    precip_30d_mean_mm REAL,
+    precip_30d_median_mm REAL,
+    precip_30d_std_mm REAL,
+    precip_30d_p25_mm REAL,
+    precip_30d_p75_mm REAL,
+    precip_90d_mean_mm REAL,
+    precip_90d_median_mm REAL,
+    precip_365d_mean_mm REAL,
+    precip_365d_median_mm REAL,
+    water_balance_30d_mean_mm REAL,
+    days_since_rain_1mm_median REAL,
+    wet_days_30d_mean REAL,
+    mean_temp_30d_mean_c REAL,
+    computed_at TEXT NOT NULL,
+    PRIMARY KEY (species_symbol, phenology_stage)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rain_pheno_stage
+    ON species_rainfall_phenology_stats (phenology_stage);
+
+CREATE VIEW IF NOT EXISTS v_observation_overview AS
+SELECT
+    o.inat_id,
+    o.url,
+    o.species_symbol,
+    o.scientific_name,
+    o.common_name,
+    o.observed_on,
+    o.observed_doy,
+    o.latitude,
+    o.longitude,
+    o.obscured,
+    o.state_code,
+    o.place_guess,
+    (SELECT GROUP_CONCAT(p.phenology_stage, ',')
+     FROM observation_phenology p WHERE p.inat_id = o.inat_id) AS phenology_stages,
+    (SELECT s.substrate_code
+     FROM observation_substrates s
+     WHERE s.inat_id = o.inat_id AND s.source = 'photo_vision'
+     ORDER BY s.confidence DESC LIMIT 1) AS photo_substrate,
+    (SELECT s.substrate_code
+     FROM observation_substrates s
+     WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp'
+     ORDER BY s.confidence DESC LIMIT 1) AS notes_substrate,
+    (SELECT s.substrate_code
+     FROM observation_substrates s
+     WHERE s.inat_id = o.inat_id AND s.source = 'gnatsgo_inferred'
+     ORDER BY s.confidence DESC LIMIT 1) AS gnatsgo_substrate,
+    gm.muname AS gnatsgo_mapunit,
+    gm.texture_desc AS gnatsgo_texture,
+    gm.drclassdcd AS gnatsgo_drainage,
+    gm.ph_h2o AS gnatsgo_ph,
+    r.precip_7d_mm,
+    r.precip_30d_mm,
+    r.precip_90d_mm,
+    r.precip_365d_mm,
+    r.days_since_rain_1mm
+FROM observations o
+LEFT JOIN observation_gnatsgo og ON og.inat_id = o.inat_id
+LEFT JOIN gnatsgo_mapunits gm ON gm.mukey = og.mukey
+LEFT JOIN observation_rainfall r ON r.inat_id = o.inat_id;
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+class Database:
+    """SQLite database wrapper with WAL mode, schema initialization, and helpers."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+
+    def connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        conn = self.connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_db(self) -> None:
+        """Create all tables, indexes, views, and seed the substrate taxonomy."""
+        with self.session() as conn:
+            conn.executescript(SCHEMA_SQL)
+            conn.executemany(
+                """
+                INSERT INTO substrate_taxonomy (code, group_code, label, description, visual_cues)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    group_code = excluded.group_code,
+                    label = excluded.label,
+                    description = excluded.description,
+                    visual_cues = excluded.visual_cues
+                """,
+                [
+                    (
+                        spec.code.value,
+                        spec.group.value,
+                        spec.label,
+                        spec.description,
+                        spec.visual_cues,
+                    )
+                    for spec in SUBSTRATE_SPECS.values()
+                ],
+            )
+
+    def get_cursor(self, cursor_key: str) -> dict[str, Any] | None:
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT * FROM ingest_cursors WHERE cursor_key = ?", (cursor_key,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def upsert_cursor(
+        self,
+        cursor_key: str,
+        last_inat_id: int,
+        params: dict[str, Any],
+        added_observations: int,
+        batches_added: int = 1,
+        status: str = "active",
+    ) -> None:
+        now = utc_now_iso()
+        with self.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO ingest_cursors (
+                    cursor_key, last_inat_id, params_json,
+                    total_observations, batches_completed, status, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cursor_key) DO UPDATE SET
+                    last_inat_id = excluded.last_inat_id,
+                    params_json = excluded.params_json,
+                    total_observations = ingest_cursors.total_observations + excluded.total_observations,
+                    batches_completed = ingest_cursors.batches_completed + excluded.batches_completed,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    cursor_key,
+                    last_inat_id,
+                    json.dumps(params, sort_keys=True),
+                    added_observations,
+                    batches_added,
+                    status,
+                    now,
+                ),
+            )
+
+    def reset_cursor(self, cursor_key: str) -> None:
+        with self.session() as conn:
+            conn.execute("DELETE FROM ingest_cursors WHERE cursor_key = ?", (cursor_key,))
+
+    def get_status_summary(self) -> dict[str, Any]:
+        with self.session() as conn:
+            counts: dict[str, Any] = {}
+            for table in [
+                "species",
+                "species_synonyms",
+                "observations",
+                "observation_photos",
+                "observation_phenology",
+                "observation_substrates",
+                "gnatsgo_mapunits",
+                "observation_gnatsgo",
+                "weather_daily_cache",
+                "observation_rainfall",
+                "species_substrate_stats",
+                "species_rainfall_phenology_stats",
+            ]:
+                counts[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+            counts["species_with_observations"] = conn.execute(
+                "SELECT COUNT(DISTINCT species_symbol) FROM observations WHERE species_symbol IS NOT NULL"
+            ).fetchone()[0]
+            counts["species_with_inat_id"] = conn.execute(
+                "SELECT COUNT(*) FROM species WHERE inat_taxon_id IS NOT NULL"
+            ).fetchone()[0]
+
+            sub_by_source = {
+                row["source"]: row["cnt"]
+                for row in conn.execute(
+                    "SELECT source, COUNT(*) AS cnt FROM observation_substrates GROUP BY source"
+                ).fetchall()
+            }
+            counts["substrates_by_source"] = sub_by_source
+
+            top_substrates = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT substrate_code, substrate_group, COUNT(*) AS cnt
+                    FROM observation_substrates
+                    WHERE substrate_code != 'UNKN'
+                    GROUP BY substrate_code, substrate_group
+                    ORDER BY cnt DESC
+                    LIMIT 10
+                    """
+                ).fetchall()
+            ]
+            counts["top_substrates"] = top_substrates
+
+            cursors = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT cursor_key, last_inat_id, total_observations, batches_completed, status, updated_at "
+                    "FROM ingest_cursors ORDER BY updated_at DESC"
+                ).fetchall()
+            ]
+            counts["cursors"] = cursors
+            return counts
