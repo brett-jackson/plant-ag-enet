@@ -24,7 +24,7 @@ from typing import Any
 from plant_ag_enet.config import INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
-from plant_ag_enet.enrich.rainfall import ARCHIVE_LAG_DAYS, RainfallEnricher
+from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
 from plant_ag_enet.ingest.inat import INatIngestor
 from plant_ag_enet.stats.compute import compute_all_stats
 from plant_ag_enet.substrate.notes import classify_notes_batch
@@ -82,7 +82,6 @@ def run_overnight_batches(
     d2: str | None = None,
     cursor_key: str | None = None,
     photo_provider: str = "skip",
-    weather_backend: str = "radar",
     gnatsgo_interval_s: float = 0.65,
     rainfall_interval_s: float = 1.5,
     stats_every_n_cycles: int = 1,
@@ -93,8 +92,8 @@ def run_overnight_batches(
     db.init_db()
     logger = _configure_logger(log_file)
 
-    # Default d2 to ARCHIVE_LAG_DAYS+1 days ago so every observation has full Open-Meteo archive data
-    effective_d2 = d2 or (date.today() - timedelta(days=ARCHIVE_LAG_DAYS + 1)).isoformat()
+    # Default d2 to 2 days ago so MRMS AWS 24h and GridMET have full coverage
+    effective_d2 = d2 or (date.today() - timedelta(days=2)).isoformat()
 
     stop_requested = False
     stop_reason = "completed"
@@ -118,14 +117,7 @@ def run_overnight_batches(
 
     ingestor = INatIngestor(db)
     gnatsgo_enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
-    radar_enricher = None
-    rainfall_enricher = None
-    if weather_backend == "radar":
-        from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
-
-        radar_enricher = RadarGridmetEnricher(db)
-    else:
-        rainfall_enricher = RainfallEnricher(db, min_interval_s=rainfall_interval_s)
+    radar_enricher = RadarGridmetEnricher(db)
     photo_clf = None if photo_provider == "skip" else get_photo_classifier(photo_provider)
 
     cycles = 0
@@ -134,7 +126,7 @@ def run_overnight_batches(
     tot_photos = 0
     tot_gnatsgo = 0
     tot_rain = 0
-    rainfall_cooldown_until = 0.0
+    _ = rainfall_interval_s
 
     logger.info(
         "Starting overnight batch runner (pid=%d, hours=%.2f, batch_size=%d, enrich_limit=%d, "
@@ -246,48 +238,22 @@ def run_overnight_batches(
             if stop_requested:
                 break
 
-            # 5. Preceding rainfall & temperature enrichment (Radar+GridMET or Open-Meteo)
-            if radar_enricher is not None:
-                try:
-                    r_res = radar_enricher.enrich_batch(limit=enrich_limit)
-                    tot_rain += r_res.conus_enriched + r_res.non_conus_enriched
-                    logger.info(
-                        "[Cycle %d] Radar+GridMET: +%d CONUS, +%d non-CONUS (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
-                        cycles,
-                        r_res.conus_enriched,
-                        r_res.non_conus_enriched,
-                        r_res.radar_days_downloaded,
-                        r_res.radar_days_cached,
-                        r_res.gridmet_files_downloaded,
-                        r_res.errors,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("[Cycle %d] Radar+GridMET enrichment error: %s", cycles, exc)
-            elif rainfall_enricher is not None:
-                if time.monotonic() >= rainfall_cooldown_until:
-                    try:
-                        r_res = rainfall_enricher.enrich_batch(limit=enrich_limit)
-                        tot_rain += r_res.enriched
-                        logger.info(
-                            "[Cycle %d] Rainfall (Open-Meteo): +%d enriched (%d API calls, %d cache hits, %d errors)",
-                            cycles,
-                            r_res.enriched,
-                            r_res.api_calls,
-                            r_res.cache_hits,
-                            r_res.errors,
-                        )
-                        if r_res.errors > 0 and r_res.enriched == 0:
-                            rainfall_cooldown_until = time.monotonic() + 300.0
-                            logger.warning(
-                                "[Cycle %d] Rainfall hit errors/rate-limit; cooling down rainfall for 5 min.",
-                                cycles,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        rainfall_cooldown_until = time.monotonic() + 300.0
-                        logger.warning("[Cycle %d] Rainfall enrichment error: %s", cycles, exc)
-                else:
-                    rem = int(rainfall_cooldown_until - time.monotonic())
-                    logger.info("[Cycle %d] Rainfall cooling down (%ds remaining)", cycles, max(0, rem))
+            # 5. Preceding rainfall & temperature enrichment (MRMS CONUS/AK/HI/CARIB + Stage IV + GridMET)
+            try:
+                r_res = radar_enricher.enrich_batch(limit=enrich_limit)
+                tot_rain += r_res.conus_enriched + r_res.non_conus_enriched
+                logger.info(
+                    "[Cycle %d] Radar+GridMET: +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
+                    cycles,
+                    r_res.conus_enriched,
+                    r_res.non_conus_enriched,
+                    r_res.radar_days_downloaded,
+                    r_res.radar_days_cached,
+                    r_res.gridmet_files_downloaded,
+                    r_res.errors,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Cycle %d] Radar+GridMET enrichment error: %s", cycles, exc)
 
             # 6. Refresh materialized species statistics
             if cycles % max(1, stats_every_n_cycles) == 0:

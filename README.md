@@ -9,12 +9,11 @@ A SQLite-backed US plant ecology database and incremental data pipeline integrat
    - **Observer notes NLP** (ecological/botanical regex extractor over descriptions & tags)
    - **gNATSGO soil inference** (deterministic edaphic rules over NRCS soil properties)
 4. **Live NRCS gNATSGO / SSURGO soil enrichment** — queries the USDA NRCS Soil Data Access (SDA) REST API with local point + mapunit caching (no 50+ GB raster download required) for drainage class, hydrologic group, texture, sand/silt/clay %, organic matter, pH, rock fragment volume, bedrock depth, parent material, geomorphology, and available water storage.
-5. **Preceding rainfall & phenology statistics** — high-throughput multi-source weather pipeline:
-   - **MRMS AWS 24h Pass2** (`2020-10-14` → present, 1 km CONUS radar-gauge QPE via public AWS S3)
+5. **Preceding rainfall & phenology statistics** — high-throughput, rate-limit-free multi-source weather pipeline:
+   - **MRMS AWS 24h Pass2** (`2020-10-14` → present, 1 km radar-gauge QPE via public AWS S3 across **CONUS, Alaska, Hawaii, and Puerto Rico/Caribbean**)
    - **MRMS IEM 24h GaugeCorr** (`2015-05-01` → `2020-10-13`, 1 km CONUS via IEM MTArchive)
    - **NCEP Stage IV 24h** (`2002-01-01` → `2015-04-30`, 4 km CONUS radar-gauge QPE via IEM)
    - **GridMET** (`1979` → present, 4 km CONUS NetCDF) for daily temperature (`tmmx`/`tmmn`), reference evapotranspiration (`pet`), and automatic gap-fill for radar beam-blockage pixels or pre-2002 dates
-   - **Open-Meteo** automatic fallback for non-CONUS observations (AK, HI, PR) or `--backend open-meteo`
    - Computes antecedent rainfall windows (`7d`, `14d`, `30d`, `60d`, `90d`, `180d`, `365d`), 30-day water balance (`precip - ET0`), dry-spell duration, mean 30-day temperature, and phenology-stratified species summaries (`FLOWERING`, `FRUITING`, `BUDDING`, `NO_FLOWERS_FRUITS`, leaf stages, and `ALL`).
 
 ---
@@ -97,10 +96,8 @@ plant-ag-enet classify-photos --provider auto --limit 100
 plant-ag-enet enrich-gnatsgo --limit 200
 
 # Enrich observations with 365-day preceding rainfall & temperature
-# Default backend (`radar`): MRMS (2015+) / Stage IV (2002-2015) + GridMET temp/ET0 + Open-Meteo AK/HI fallback
+# (MRMS CONUS/AK/HI/CARIB 2015+ / Stage IV 2002-2015 + GridMET temp/ET0)
 plant-ag-enet enrich-rainfall --limit 5000
-# Or use Open-Meteo exclusively without local raster caches:
-plant-ag-enet enrich-rainfall --backend open-meteo --limit 200
 
 # Compute materialized species-level substrate, gNATSGO, and rainfall×phenology statistics
 plant-ag-enet compute-stats

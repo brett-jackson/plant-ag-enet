@@ -11,6 +11,7 @@ from plant_ag_enet.ingest.usda_plants import sync_usda_plants
 from plant_ag_enet.stats.compute import compute_all_stats
 from plant_ag_enet.substrate.mlx_train import prepare_mlx_dataset
 from plant_ag_enet.substrate.notes import classify_notes_batch
+from plant_ag_enet.substrate.vision import _extract_primary_code_prob
 from plant_ag_enet.web import ExplorerQueries
 
 
@@ -119,3 +120,18 @@ def test_prepare_mlx_dataset_stratified_split(tmp_path: Path):
     valid_rows = [json.loads(l) for l in (tmp_path / "mlx_out" / "valid.jsonl").read_text().splitlines()]
     assert {r["meta"]["primary_code"] for r in valid_rows} == {"CRAG", "UNKN"}
     _ = utc_now_iso()
+
+
+def test_extract_primary_code_prob():
+    import math
+
+    text = '{"primary_code": "CRAG", "secondary_code": null}'
+    # 'CR' at [18:20] with p=0.8, 'AG' at [20:22] with p=0.9 -> joint p=0.72
+    spans = [
+        (0, 18, 0.0),
+        (18, 20, math.log(0.8)),
+        (20, 22, math.log(0.9)),
+        (22, len(text), 0.0),
+    ]
+    prob = _extract_primary_code_prob(text, spans)
+    assert prob == 0.72

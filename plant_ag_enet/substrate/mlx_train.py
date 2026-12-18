@@ -70,16 +70,19 @@ def sample_training_photos(
     seed: int = 42,
     max_per_species: int = 3,
     workers: int = 8,
+    photo_indices: tuple[int, ...] = (0,),
+    exclude_inat_ids: set[int] | None = None,
 ) -> SamplePhotosResult:
-    """Draw a stratified, species-diverse sample of iNat primary photos and download locally."""
+    """Draw a stratified, species-diverse sample of iNat photos and download locally."""
     out = Path(output_dir)
     photos_dir = out / "photos"
     photos_dir.mkdir(parents=True, exist_ok=True)
 
     rng = random.Random(seed)
     selected: list[dict[str, Any]] = []
-    seen_inat: set[int] = set()
+    seen_inat: set[int] = set(exclude_inat_ids or ())
     species_counts: Counter[str] = Counter()
+    idx_sql = ",".join(str(int(i)) for i in photo_indices)
 
     def _try_add(row: dict[str, Any], stratum: str) -> bool:
         iid = int(row["inat_id"])
@@ -107,14 +110,14 @@ def sample_training_photos(
     with db.session() as conn:
         # 1. Prioritize rare/high-signal observer-note classes first (up to 6 per code)
         notes_rows = conn.execute(
-            """
+            f"""
             SELECT o.inat_id, p.photo_id,
                    COALESCE(p.url_medium, p.url_large, p.url_square) AS photo_url,
                    o.scientific_name, o.common_name, o.species_symbol,
                    o.description, o.place_guess, s.substrate_code
             FROM observation_substrates s
             INNER JOIN observations o ON o.inat_id = s.inat_id
-            INNER JOIN observation_photos p ON p.inat_id = o.inat_id AND p.photo_index = 0
+            INNER JOIN observation_photos p ON p.inat_id = o.inat_id AND p.photo_index IN ({idx_sql})
             WHERE s.source = 'notes_nlp'
               AND COALESCE(p.url_medium, p.url_large, p.url_square) IS NOT NULL
             """
@@ -151,14 +154,14 @@ def sample_training_photos(
                 if len(selected) >= count:
                     break
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT o.inat_id, p.photo_id,
                            COALESCE(p.url_medium, p.url_large, p.url_square) AS photo_url,
                            o.scientific_name, o.common_name, o.species_symbol,
                            o.description, o.place_guess, s.substrate_code
                     FROM observation_substrates s
                     INNER JOIN observations o ON o.inat_id = s.inat_id
-                    INNER JOIN observation_photos p ON p.inat_id = o.inat_id AND p.photo_index = 0
+                    INNER JOIN observation_photos p ON p.inat_id = o.inat_id AND p.photo_index IN ({idx_sql})
                     WHERE s.source = 'gnatsgo_inferred'
                       AND s.substrate_code = ?
                       AND COALESCE(p.url_medium, p.url_large, p.url_square) IS NOT NULL
@@ -280,9 +283,16 @@ def prepare_mlx_dataset(
     *,
     val_fraction: float = 0.2,
     max_image_side: int | None = 384,
+    max_unkn_train_fraction: float | None = None,
+    fixed_valid_photo_ids: set[int] | None = None,
     seed: int = 42,
 ) -> PrepareDatasetResult:
-    """Convert teacher_labels.jsonl into stratified `train.jsonl` and `valid.jsonl` for `mlx_vlm.train`."""
+    """Convert teacher_labels.jsonl into stratified `train.jsonl` and `valid.jsonl` for `mlx_vlm.train`.
+
+    When `max_unkn_train_fraction` is set (e.g. 0.30), excess `UNKN` rows are
+    downsampled in `train.jsonl` only so the model does not over-predict `UNKN`,
+    while leaving `valid.jsonl` untouched.
+    """
     src = Path(labels_jsonl)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -341,15 +351,33 @@ def prepare_mlx_dataset(
     train_rows: list[dict[str, Any]] = []
     valid_rows: list[dict[str, Any]] = []
 
-    for _code, group in sorted(rows_by_code.items()):
-        rng.shuffle(group)
-        if len(group) == 1:
-            train_rows.extend(group)
-        else:
-            n_val = max(1, round(len(group) * val_fraction))
-            n_val = min(n_val, len(group) - 1)
-            valid_rows.extend(group[:n_val])
-            train_rows.extend(group[n_val:])
+    if fixed_valid_photo_ids is not None:
+        for _code, group in sorted(rows_by_code.items()):
+            for rec in group:
+                pid = rec["meta"].get("photo_id")
+                if pid in fixed_valid_photo_ids:
+                    valid_rows.append(rec)
+                else:
+                    train_rows.append(rec)
+    else:
+        for _code, group in sorted(rows_by_code.items()):
+            rng.shuffle(group)
+            if len(group) == 1:
+                train_rows.extend(group)
+            else:
+                n_val = max(1, round(len(group) * val_fraction))
+                n_val = min(n_val, len(group) - 1)
+                valid_rows.extend(group[:n_val])
+                train_rows.extend(group[n_val:])
+
+    if max_unkn_train_fraction is not None and 0.0 < max_unkn_train_fraction < 1.0:
+        non_unkn = [r for r in train_rows if r["meta"]["primary_code"] != "UNKN"]
+        unkn = [r for r in train_rows if r["meta"]["primary_code"] == "UNKN"]
+        max_unkn = int(len(non_unkn) * (max_unkn_train_fraction / (1.0 - max_unkn_train_fraction)))
+        if len(unkn) > max_unkn:
+            rng.shuffle(unkn)
+            unkn = unkn[: max(1, max_unkn)]
+        train_rows = non_unkn + unkn
 
     rng.shuffle(train_rows)
     rng.shuffle(valid_rows)

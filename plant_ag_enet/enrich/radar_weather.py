@@ -36,7 +36,6 @@ import requests
 from plant_ag_enet.config import USER_AGENT
 from plant_ag_enet.db.schema import Database, utc_now_iso
 from plant_ag_enet.enrich.grib_reader import EcCodesReader
-from plant_ag_enet.enrich.rainfall import RainfallEnricher
 
 logger = logging.getLogger(__name__)
 
@@ -47,15 +46,22 @@ MRMS_IEM_END_DATE = date(2020, 10, 13)
 MRMS_AWS_START_DATE = date(2020, 10, 14)
 GRIDMET_START_YEAR = 1979
 
-# CONUS spatial bounds (GridMET domain)
+# Spatial bounds for CONUS (GridMET/Stage IV/MRMS CONUS) and non-contiguous MRMS AWS domains
 CONUS_MIN_LAT = 25.0
 CONUS_MAX_LAT = 49.45
 CONUS_MIN_LON = -124.8
 CONUS_MAX_LON = -67.0
 
+MRMS_REGION_BOUNDS: dict[str, tuple[float, float, float, float]] = {
+    "CONUS": (CONUS_MIN_LAT, CONUS_MAX_LAT, CONUS_MIN_LON, CONUS_MAX_LON),
+    "ALASKA": (51.0, 72.0, -179.9, -129.0),
+    "HAWAII": (18.5, 22.8, -161.0, -154.5),
+    "CARIB": (17.0, 19.5, -68.5, -64.0),
+}
+
 # Remote endpoints
 AWS_MRMS_BASE_URL = "https://noaa-mrms-pds.s3.amazonaws.com"
-AWS_MRMS_24H_PREFIX = "CONUS/MultiSensor_QPE_24H_Pass2_00.00"
+AWS_MRMS_24H_PRODUCT = "MultiSensor_QPE_24H_Pass2_00.00"
 IEM_MRMS_BASE_URL = "https://mtarchive.geol.iastate.edu"
 IEM_STAGE_FOUR_BASE_URL = "https://mesonet.agron.iastate.edu/archive/data"
 GRIDMET_BASE_URL = "https://www.northwestknowledge.net/metdata/data"
@@ -71,6 +77,14 @@ DEFAULT_RASTER_CACHE_DIR = Path(
 
 def is_conus(lat: float, lon: float) -> bool:
     return CONUS_MIN_LAT <= lat <= CONUS_MAX_LAT and CONUS_MIN_LON <= lon <= CONUS_MAX_LON
+
+
+def detect_mrms_region(lat: float, lon: float) -> str | None:
+    """Map WGS84 (lat, lon) to its NOAA MRMS AWS domain: CONUS, ALASKA, HAWAII, or CARIB."""
+    for region, (min_lat, max_lat, min_lon, max_lon) in MRMS_REGION_BOUNDS.items():
+        if min_lat <= lat <= max_lat and min_lon <= lon <= max_lon:
+            return region
+    return None
 
 
 def select_radar_source_for_date(target_date: date) -> str | None:
@@ -191,7 +205,7 @@ class RadarWeatherEnrichResult:
 
 
 class RadarGridmetEnricher:
-    """Batch enriches observations using MRMS 24h + Stage IV 24h + GridMET (+ Open-Meteo AK/HI)."""
+    """Batch enriches US observations using MRMS 24h (CONUS/AK/HI/CARIB) + Stage IV 24h + GridMET."""
 
     def __init__(
         self,
@@ -202,7 +216,6 @@ class RadarGridmetEnricher:
         iem_workers: int = 2,
         iem_rps: float = 2.5,
         timeout: int = 45,
-        fallback_open_meteo: bool = True,
     ) -> None:
         self.db = db
         self.cache_dir = Path(cache_dir)
@@ -210,7 +223,6 @@ class RadarGridmetEnricher:
         self.iem_workers = max(1, iem_workers)
         self.iem_limiter = _RateLimiter(iem_rps)
         self.timeout = timeout
-        self.fallback_open_meteo = fallback_open_meteo
         self._reader: EcCodesReader | None = None
 
     def _get_reader(self) -> EcCodesReader:
@@ -223,10 +235,11 @@ class RadarGridmetEnricher:
         s.headers.update({"User-Agent": USER_AGENT})
         return s
 
-    def _radar_cache_path(self, source: str, d: date) -> Path:
+    def _radar_cache_path(self, source: str, d: date, region: str = "CONUS") -> Path:
         compact = d.strftime("%Y%m%d")
         if source == "mrms_aws_24h":
-            return self.cache_dir / "mrms_aws_24h" / f"{d:%Y}" / f"{d:%m}" / f"mrms_aws_24h_{compact}_12z.grib2.gz"
+            subdir = "mrms_aws_24h" if region == "CONUS" else f"mrms_aws_{region.lower()}_24h"
+            return self.cache_dir / subdir / f"{d:%Y}" / f"{d:%m}" / f"{subdir}_{compact}_12z.grib2.gz"
         if source == "mrms_iem_24h":
             return self.cache_dir / "mrms_iem_24h" / f"{d:%Y}" / f"{d:%m}" / f"mrms_iem_24h_{compact}_12z.grib2.gz"
         if source == "stage4_24h":
@@ -236,9 +249,11 @@ class RadarGridmetEnricher:
     def _missing_marker_path(self, cache_path: Path) -> Path:
         return cache_path.with_suffix(cache_path.suffix + ".missing")
 
-    def _fetch_one_radar_day(self, source: str, d: date) -> tuple[str, Path | None]:
+    def _fetch_one_radar_day(
+        self, source: str, d: date, *, region: str = "CONUS"
+    ) -> tuple[str, Path | None]:
         """Ensure one radar daily file is cached locally. Returns ('cached'|'downloaded'|'missing', path)."""
-        dest = self._radar_cache_path(source, d)
+        dest = self._radar_cache_path(source, d, region=region)
         if dest.exists() and dest.stat().st_size > 128:
             return ("cached", dest)
         marker = self._missing_marker_path(dest)
@@ -249,15 +264,14 @@ class RadarGridmetEnricher:
         compact = d.strftime("%Y%m%d")
 
         if source == "mrms_aws_24h":
-            # Fast path: exact 12:00:00Z filename on AWS S3
+            aws_prefix = f"{region}/{AWS_MRMS_24H_PRODUCT}"
             direct_url = (
-                f"{AWS_MRMS_BASE_URL}/{AWS_MRMS_24H_PREFIX}/{compact}/"
-                f"MRMS_MultiSensor_QPE_24H_Pass2_00.00_{compact}-120000.grib2.gz"
+                f"{AWS_MRMS_BASE_URL}/{aws_prefix}/{compact}/"
+                f"MRMS_{AWS_MRMS_24H_PRODUCT}_{compact}-120000.grib2.gz"
             )
             data = self._http_get_with_retries(session, direct_url, use_iem_limiter=False)
             if data is None:
-                # Fallback: list S3 day prefix and pick stamp closest to 12Z
-                prefix = f"{AWS_MRMS_24H_PREFIX}/{compact}/"
+                prefix = f"{aws_prefix}/{compact}/"
                 list_url = (
                     f"{AWS_MRMS_BASE_URL}/?list-type=2"
                     f"&prefix={urllib.parse.quote(prefix)}&max-keys=100"
@@ -385,7 +399,7 @@ class RadarGridmetEnricher:
             ).fetchall()
 
         conus_obs: list[tuple[int, float, float, date]] = []
-        non_conus_ids: list[int] = []
+        non_conus_by_region: dict[str, list[tuple[int, float, float, date]]] = defaultdict(list)
         today = date.today()
 
         for r in rows:
@@ -396,12 +410,13 @@ class RadarGridmetEnricher:
             if obs_d > today:
                 continue
             lat, lon = float(r["latitude"]), float(r["longitude"])
-            if is_conus(lat, lon) and obs_d.year >= GRIDMET_START_YEAR + 1:
+            region = detect_mrms_region(lat, lon)
+            if region == "CONUS" and obs_d.year >= GRIDMET_START_YEAR + 1:
                 conus_obs.append((int(r["inat_id"]), lat, lon, obs_d))
-            else:
-                non_conus_ids.append(int(r["inat_id"]))
+            elif region in ("ALASKA", "HAWAII", "CARIB") and obs_d >= MRMS_AWS_START_DATE + timedelta(days=7):
+                non_conus_by_region[region].append((int(r["inat_id"]), lat, lon, obs_d))
 
-        processed = len(conus_obs) + len(non_conus_ids)
+        processed = len(conus_obs) + sum(len(v) for v in non_conus_by_region.values())
         radar_downloaded = 0
         radar_cached = 0
         gridmet_downloaded = 0
@@ -671,13 +686,145 @@ class RadarGridmetEnricher:
                 )
             conus_enriched = len(db_rows)
 
-        # 6. Non-CONUS fallback (AK, HI, PR, territories) via Open-Meteo
+        # 6. Non-contiguous US domains (ALASKA, HAWAII, CARIB) via AWS S3 MRMS 24h Pass2
         non_conus_enriched = 0
-        if non_conus_ids and self.fallback_open_meteo and not only_open_meteo:
-            om = RainfallEnricher(self.db, min_interval_s=1.5)
-            om_res = om.enrich_batch(limit=len(non_conus_ids), lookback_days=lookback_days, inat_ids=non_conus_ids)
-            non_conus_enriched = om_res.enriched
-            errors += om_res.errors
+        for region, reg_obs in non_conus_by_region.items():
+            if not reg_obs:
+                continue
+            n_reg = len(reg_obs)
+            p_mat = np.full((n_reg, lookback_days), np.nan, dtype=np.float32)
+            lats_r = np.array([o[1] for o in reg_obs], dtype=np.float64)
+            lons_r = np.array([o[2] for o in reg_obs], dtype=np.float64)
+
+            reg_date_map: dict[date, list[tuple[int, int]]] = defaultdict(list)
+            for oi, (_, _, _, obs_d) in enumerate(reg_obs):
+                for di in range(lookback_days):
+                    d = obs_d - timedelta(days=di + 1)
+                    if d >= MRMS_AWS_START_DATE:
+                        reg_date_map[d].append((oi, di))
+
+            reg_files: dict[date, Path] = {}
+            logger.info("MRMS AWS %s 24h: ensuring %d daily files for %d obs...", region, len(reg_date_map), n_reg)
+            with ThreadPoolExecutor(max_workers=self.aws_workers) as pool:
+                futs = {
+                    pool.submit(self._fetch_one_radar_day, "mrms_aws_24h", d, region=region): d
+                    for d in sorted(reg_date_map.keys())
+                }
+                for fut in as_completed(futs):
+                    d = futs[fut]
+                    try:
+                        st, p = fut.result()
+                        if st == "downloaded" and p:
+                            radar_downloaded += 1
+                            reg_files[d] = p
+                        elif st == "cached" and p:
+                            radar_cached += 1
+                            reg_files[d] = p
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("MRMS AWS %s fetch failed for %s: %s", region, d, exc)
+
+            reader = self._get_reader()
+            for d, grib_path in sorted(reg_files.items()):
+                pairs = reg_date_map[d]
+                oi_arr = np.array([p[0] for p in pairs], dtype=np.int64)
+                di_arr = np.array([p[1] for p in pairs], dtype=np.int64)
+                try:
+                    grid = reader.decode_file(grib_path)
+                    vals = reader.sample_points(grid, lats_r[oi_arr], lons_r[oi_arr])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed decoding %s: %s", grib_path.name, exc)
+                    continue
+                valid = np.isfinite(vals)
+                if np.any(valid):
+                    p_mat[oi_arr[valid], di_arr[valid]] = vals[valid].astype(np.float32)
+
+            now = utc_now_iso()
+            reg_rows: list[dict[str, Any]] = []
+            src_label = f"mrms_aws_{region.lower()}_24h"
+            for oi, (inat_id, lat, lon, _) in enumerate(reg_obs):
+                p_row = p_mat[oi]
+                days_cov = int(np.sum(np.isfinite(p_row)))
+                if days_cov == 0:
+                    errors += 1
+                    continue
+
+                def _wsum_r(arr: np.ndarray, n: int) -> float | None:
+                    sl = arr[:n]
+                    ok = sl[np.isfinite(sl)]
+                    return round(float(np.sum(ok)), 3) if ok.size > 0 else None
+
+                p30_valid = p_row[:30][np.isfinite(p_row[:30])]
+                ge1 = np.flatnonzero(np.isfinite(p_row) & (p_row >= 1.0))
+                ge5 = np.flatnonzero(np.isfinite(p_row) & (p_row >= 5.0))
+                reg_rows.append(
+                    {
+                        "inat_id": inat_id,
+                        "grid_lat": round(lat, 2),
+                        "grid_lon": round(lon, 2),
+                        "precip_7d_mm": _wsum_r(p_row, 7),
+                        "precip_14d_mm": _wsum_r(p_row, 14),
+                        "precip_30d_mm": _wsum_r(p_row, 30),
+                        "precip_60d_mm": _wsum_r(p_row, 60),
+                        "precip_90d_mm": _wsum_r(p_row, 90),
+                        "precip_180d_mm": _wsum_r(p_row, 180),
+                        "precip_365d_mm": _wsum_r(p_row, 365),
+                        "rain_30d_mm": None,
+                        "snow_30d_cm": None,
+                        "et0_30d_mm": None,
+                        "water_balance_30d_mm": None,
+                        "wet_days_30d": int(np.sum(p30_valid >= 1.0)) if p30_valid.size > 0 else None,
+                        "days_since_rain_1mm": int(ge1[0] + 1) if ge1.size > 0 else None,
+                        "days_since_rain_5mm": int(ge5[0] + 1) if ge5.size > 0 else None,
+                        "max_daily_precip_30d_mm": round(float(np.max(p30_valid)), 3) if p30_valid.size > 0 else None,
+                        "mean_temp_30d_c": None,
+                        "days_covered_365d": days_cov,
+                        "precip_source": src_label,
+                        "temp_source": None,
+                        "enriched_at": now,
+                    }
+                )
+
+            with self.db.session() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO observation_rainfall (
+                        inat_id, grid_lat, grid_lon,
+                        precip_7d_mm, precip_14d_mm, precip_30d_mm,
+                        precip_60d_mm, precip_90d_mm, precip_180d_mm, precip_365d_mm,
+                        rain_30d_mm, snow_30d_cm, et0_30d_mm, water_balance_30d_mm,
+                        wet_days_30d, days_since_rain_1mm, days_since_rain_5mm,
+                        max_daily_precip_30d_mm, mean_temp_30d_c,
+                        days_covered_365d, precip_source, temp_source, enriched_at
+                    )
+                    VALUES (
+                        :inat_id, :grid_lat, :grid_lon,
+                        :precip_7d_mm, :precip_14d_mm, :precip_30d_mm,
+                        :precip_60d_mm, :precip_90d_mm, :precip_180d_mm, :precip_365d_mm,
+                        :rain_30d_mm, :snow_30d_cm, :et0_30d_mm, :water_balance_30d_mm,
+                        :wet_days_30d, :days_since_rain_1mm, :days_since_rain_5mm,
+                        :max_daily_precip_30d_mm, :mean_temp_30d_c,
+                        :days_covered_365d, :precip_source, :temp_source, :enriched_at
+                    )
+                    ON CONFLICT(inat_id) DO UPDATE SET
+                        precip_7d_mm = excluded.precip_7d_mm,
+                        precip_14d_mm = excluded.precip_14d_mm,
+                        precip_30d_mm = excluded.precip_30d_mm,
+                        precip_60d_mm = excluded.precip_60d_mm,
+                        precip_90d_mm = excluded.precip_90d_mm,
+                        precip_180d_mm = excluded.precip_180d_mm,
+                        precip_365d_mm = excluded.precip_365d_mm,
+                        wet_days_30d = excluded.wet_days_30d,
+                        days_since_rain_1mm = excluded.days_since_rain_1mm,
+                        days_since_rain_5mm = excluded.days_since_rain_5mm,
+                        max_daily_precip_30d_mm = excluded.max_daily_precip_30d_mm,
+                        days_covered_365d = excluded.days_covered_365d,
+                        precip_source = excluded.precip_source,
+                        temp_source = excluded.temp_source,
+                        enriched_at = excluded.enriched_at
+                    """,
+                    reg_rows,
+                )
+            non_conus_enriched += len(reg_rows)
 
         return RadarWeatherEnrichResult(
             processed=processed,

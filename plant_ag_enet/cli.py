@@ -11,7 +11,6 @@ from plant_ag_enet import __version__
 from plant_ag_enet.config import DEFAULT_DB_PATH, INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
-from plant_ag_enet.enrich.rainfall import RainfallEnricher
 from plant_ag_enet.export import EXPORTABLE_RELATIONS, export_relation
 from plant_ag_enet.ingest.inat import INatIngestor
 from plant_ag_enet.ingest.usda_plants import resolve_inat_taxon_ids, sync_usda_plants
@@ -109,6 +108,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--output-dir", type=Path, default=Path("data/training/mlx_dataset"))
     p_prep.add_argument("--val-fraction", type=float, default=0.2)
     p_prep.add_argument("--max-image-side", type=int, default=384, help="Downscale training copies to max N px per side (0 to disable)")
+    p_prep.add_argument("--max-unkn-fraction", type=float, default=None, help="Optional cap on UNKN share in train.jsonl (e.g. 0.30)")
     p_prep.add_argument("--seed", type=int, default=42)
 
     # train-mlx-lora
@@ -143,14 +143,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # enrich-rainfall
     p_rf = sub.add_parser(
         "enrich-rainfall",
-        help="Enrich observations with preceding rainfall & temperature (MRMS + Stage IV + GridMET, or Open-Meteo)",
-    )
-    p_rf.add_argument(
-        "--backend",
-        type=str,
-        default="radar",
-        choices=["radar", "open-meteo"],
-        help="Weather backend: 'radar' = MRMS (2015+) / Stage IV (2002-2015) + GridMET temp/ET0 + Open-Meteo AK/HI fallback (default)",
+        help="Enrich observations with preceding rainfall & temperature (MRMS CONUS/AK/HI/CARIB + Stage IV + GridMET)",
     )
     p_rf.add_argument("--limit", type=int, default=2000, help="Max observations to enrich in this batch")
     p_rf.add_argument("--lookback-days", type=int, default=365, help="Days of antecedent rainfall history")
@@ -158,8 +151,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--aws-workers", type=int, default=8, help="Parallel workers for AWS S3 MRMS downloads")
     p_rf.add_argument("--iem-workers", type=int, default=2, help="Parallel workers for IEM Stage IV / MRMS downloads")
     p_rf.add_argument("--re-enrich", action="store_true", help="Re-enrich observations even if already present")
-    p_rf.add_argument("--upgrade-open-meteo", action="store_true", help="Upgrade previously Open-Meteo CONUS rows to MRMS/Stage IV + GridMET")
-    p_rf.add_argument("--no-open-meteo-fallback", action="store_true", help="Skip Open-Meteo fallback for non-CONUS (AK/HI) observations")
+    p_rf.add_argument("--upgrade-open-meteo", action="store_true", help="Upgrade legacy Open-Meteo rows to MRMS/Stage IV + GridMET")
 
     # compute-stats
     p_st = sub.add_parser("compute-stats", help="Compute species substrate/gNATSGO and rainfall-phenology stats")
@@ -198,8 +190,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--d1", type=str, default=None)
     p_ov.add_argument("--d2", type=str, default=None)
     p_ov.add_argument("--cursor-key", type=str, default=None)
-    p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "gemini", "anthropic", "openai", "heuristic", "skip"])
-    p_ov.add_argument("--weather-backend", type=str, default="radar", choices=["radar", "open-meteo"])
+    p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"])
     p_ov.add_argument("--gnatsgo-interval", type=float, default=0.65)
     p_ov.add_argument("--rainfall-interval", type=float, default=1.0)
     p_ov.add_argument("--stats-every", type=int, default=1, help="Refresh species stats every N cycles")
@@ -437,6 +428,7 @@ def main(argv: list[str] | None = None) -> int:
             args.output_dir,
             val_fraction=args.val_fraction,
             max_image_side=args.max_image_side if args.max_image_side > 0 else None,
+            max_unkn_train_fraction=args.max_unkn_fraction,
             seed=args.seed,
         )
         print(
@@ -502,36 +494,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "enrich-rainfall":
-        db.init_db()
-        if args.backend == "radar":
-            from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
+        from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
 
-            enricher = RadarGridmetEnricher(
-                db,
-                cache_dir=args.cache_dir,
-                aws_workers=args.aws_workers,
-                iem_workers=args.iem_workers,
-                fallback_open_meteo=not args.no_open_meteo_fallback,
-            )
-            res = enricher.enrich_batch(
-                limit=args.limit,
-                lookback_days=args.lookback_days,
-                re_enrich=args.re_enrich,
-                only_open_meteo=args.upgrade_open_meteo,
-            )
-            print(
-                f"Radar+GridMET rainfall enrichment: processed {res.processed}, "
-                f"conus_enriched {res.conus_enriched}, non_conus_enriched {res.non_conus_enriched}, "
-                f"radar_days (dl={res.radar_days_downloaded}, cached={res.radar_days_cached}), "
-                f"gridmet_dl {res.gridmet_files_downloaded}, errors {res.errors}."
-            )
-        else:
-            enricher = RainfallEnricher(db)
-            res = enricher.enrich_batch(limit=args.limit, lookback_days=args.lookback_days)
-            print(
-                f"Open-Meteo rainfall enrichment: processed {res.processed}, enriched {res.enriched}, "
-                f"api_calls {res.api_calls}, cache_hits {res.cache_hits}, errors {res.errors}."
-            )
+        db.init_db()
+        enricher = RadarGridmetEnricher(
+            db,
+            cache_dir=args.cache_dir,
+            aws_workers=args.aws_workers,
+            iem_workers=args.iem_workers,
+        )
+        res = enricher.enrich_batch(
+            limit=args.limit,
+            lookback_days=args.lookback_days,
+            re_enrich=args.re_enrich,
+            only_open_meteo=args.upgrade_open_meteo,
+        )
+        print(
+            f"Radar+GridMET rainfall enrichment: processed {res.processed}, "
+            f"conus_enriched {res.conus_enriched}, non_conus_enriched {res.non_conus_enriched}, "
+            f"radar_days (dl={res.radar_days_downloaded}, cached={res.radar_days_cached}), "
+            f"gridmet_dl {res.gridmet_files_downloaded}, errors {res.errors}."
+        )
         return 0
 
     if args.command == "compute-stats":
@@ -568,10 +551,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[3/5] Photo substrate ({clf.model_name}): {p_ok}/{p_att} classified")
         else:
             print("[3/5] Photo substrate: skipped")
+        from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
+
         g_res = GnatsgoEnricher(db).enrich_batch(limit=args.enrich_limit)
         print(f"[4/5] gNATSGO: {g_res.enriched}/{g_res.processed} enriched ({g_res.cache_hits} cached)")
-        r_res = RainfallEnricher(db).enrich_batch(limit=args.enrich_limit)
-        print(f"[5/5] Rainfall: {r_res.enriched}/{r_res.processed} enriched ({r_res.api_calls} API calls)")
+        r_res = RadarGridmetEnricher(db).enrich_batch(limit=args.enrich_limit)
+        print(
+            f"[5/5] Radar+GridMET: {r_res.conus_enriched} CONUS + {r_res.non_conus_enriched} AK/HI/PR enriched "
+            f"(radar dl={r_res.radar_days_downloaded} cached={r_res.radar_days_cached})"
+        )
         s_res = compute_all_stats(db)
         print(
             f"[Done] Stats updated: {s_res.species_substrate_rows} species substrate rows, "
@@ -597,7 +585,6 @@ def main(argv: list[str] | None = None) -> int:
             d2=args.d2,
             cursor_key=args.cursor_key,
             photo_provider=args.photo_provider,
-            weather_backend=args.weather_backend,
             gnatsgo_interval_s=args.gnatsgo_interval,
             rainfall_interval_s=args.rainfall_interval,
             stats_every_n_cycles=args.stats_every,

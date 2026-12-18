@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -70,6 +71,27 @@ VISION_SYSTEM_PROMPT = (
 )
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_PRIMARY_CODE_SPAN_RE = re.compile(r'"primary_code"\s*:\s*"([A-Za-z_]+)"')
+
+
+def _extract_primary_code_prob(
+    text: str,
+    token_spans: list[tuple[int, int, float]],
+) -> float | None:
+    """Compute exact joint softmax probability of the generated `primary_code` value from token logprobs."""
+    m = _PRIMARY_CODE_SPAN_RE.search(text or "")
+    if not m or not token_spans:
+        return None
+    val_start, val_end = m.span(1)
+    logp_sum = 0.0
+    matched = 0
+    for start, end, lp in token_spans:
+        if end > val_start and start < val_end:
+            logp_sum += lp
+            matched += 1
+    if matched == 0:
+        return None
+    return round(max(0.0, min(1.0, math.exp(logp_sum))), 4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,11 +400,13 @@ class MlxVisionClassifier(BasePhotoSubstrateClassifier):
         adapter_path: str | Path | None = None,
         max_tokens: int = 128,
         temperature: float = 0.0,
-        resize_shape: tuple[int, int] = (448, 448),
+        resize_shape: tuple[int, int] = (384, 384),
     ) -> None:
         try:
-            from mlx_vlm import generate as mlx_generate  # type: ignore[import-not-found]
             from mlx_vlm import load as mlx_load  # type: ignore[import-not-found]
+            from mlx_vlm import (
+                stream_generate as mlx_stream_generate,  # type: ignore[import-not-found]
+            )
             from mlx_vlm.prompt_utils import (
                 apply_chat_template,  # type: ignore[import-not-found]
             )
@@ -392,7 +416,7 @@ class MlxVisionClassifier(BasePhotoSubstrateClassifier):
                 "Install with: pip install 'plant-ag-enet[mlx]'"
             ) from exc
 
-        self._mlx_generate = mlx_generate
+        self._mlx_stream_generate = mlx_stream_generate
         self._apply_chat_template = apply_chat_template
         self.model_id = model
         self.adapter_path = str(adapter_path) if adapter_path else None
@@ -441,7 +465,10 @@ class MlxVisionClassifier(BasePhotoSubstrateClassifier):
                 messages,
                 num_images=1,
             )
-            result = self._mlx_generate(
+            pieces: list[str] = []
+            token_spans: list[tuple[int, int, float]] = []
+            cursor = 0
+            for chunk in self._mlx_stream_generate(
                 self._model,
                 self._processor,
                 prompt,
@@ -449,10 +476,31 @@ class MlxVisionClassifier(BasePhotoSubstrateClassifier):
                 max_tokens=self.max_tokens,
                 temperature=self.temperature,
                 resize_shape=self.resize_shape,
-                verbose=False,
-            )
-            text = result.text if hasattr(result, "text") else str(result)
-            return parse_llm_json_response(text, self.model_name)
+            ):
+                piece = chunk.text or ""
+                if piece:
+                    start = cursor
+                    cursor += len(piece)
+                    pieces.append(piece)
+                    if chunk.logprobs is not None and chunk.token is not None:
+                        try:
+                            lp = float(chunk.logprobs[chunk.token])
+                            token_spans.append((start, cursor, lp))
+                        except (IndexError, TypeError, ValueError):
+                            pass
+
+            text = "".join(pieces)
+            parsed = parse_llm_json_response(text, self.model_name)
+            logit_prob = _extract_primary_code_prob(text, token_spans)
+            if logit_prob is not None:
+                return SubstrateClassification(
+                    primary_code=parsed.primary_code,
+                    secondary_code=parsed.secondary_code,
+                    confidence=logit_prob,
+                    rationale=parsed.rationale,
+                    model_name=parsed.model_name,
+                )
+            return parsed
         finally:
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)

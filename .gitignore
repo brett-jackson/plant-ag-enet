@@ -23,7 +23,7 @@ data/*.txt
 data/*.log
 data/*.pid
 data/weather_rasters/
-data/training/
+data/training*/
 data/lora_*/
 !data/.gitkeep
 

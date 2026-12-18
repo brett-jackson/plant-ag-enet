@@ -7,6 +7,7 @@ import numpy as np
 from plant_ag_enet.enrich.grib_reader import EcCodesReader, GribGrid
 from plant_ag_enet.enrich.radar_weather import (
     _pick_closest_12z,
+    detect_mrms_region,
     is_conus,
     select_radar_source_for_date,
 )
@@ -28,6 +29,11 @@ def test_is_conus():
     assert is_conus(61.2, -149.9) is False  # Anchorage, AK
     assert is_conus(21.3, -157.8) is False  # Honolulu, HI
     assert is_conus(18.4, -66.1) is False   # San Juan, PR
+
+    assert detect_mrms_region(40.5, -105.1) == "CONUS"
+    assert detect_mrms_region(61.2, -149.9) == "ALASKA"
+    assert detect_mrms_region(21.3, -157.8) == "HAWAII"
+    assert detect_mrms_region(18.4, -66.1) == "CARIB"
 
 
 def test_pick_closest_12z():
