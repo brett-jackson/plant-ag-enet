@@ -9,7 +9,13 @@ A SQLite-backed US plant ecology database and incremental data pipeline integrat
    - **Observer notes NLP** (ecological/botanical regex extractor over descriptions & tags)
    - **gNATSGO soil inference** (deterministic edaphic rules over NRCS soil properties)
 4. **Live NRCS gNATSGO / SSURGO soil enrichment** — queries the USDA NRCS Soil Data Access (SDA) REST API with local point + mapunit caching (no 50+ GB raster download required) for drainage class, hydrologic group, texture, sand/silt/clay %, organic matter, pH, rock fragment volume, bedrock depth, parent material, geomorphology, and available water storage.
-5. **Preceding rainfall & phenology statistics** — fetches historical daily precipitation, rain/snow split, temperature, and reference evapotranspiration (ET0) from the [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api) with 0.1° grid-day caching, computing antecedent rainfall windows (`7d`, `14d`, `30d`, `60d`, `90d`, `180d`, `365d`), 30-day water balance, dry-spell duration, and phenology-stratified species summaries (`FLOWERING`, `FRUITING`, `BUDDING`, `NO_FLOWERS_FRUITS`, leaf stages, and `ALL`).
+5. **Preceding rainfall & phenology statistics** — high-throughput multi-source weather pipeline:
+   - **MRMS AWS 24h Pass2** (`2020-10-14` → present, 1 km CONUS radar-gauge QPE via public AWS S3)
+   - **MRMS IEM 24h GaugeCorr** (`2015-05-01` → `2020-10-13`, 1 km CONUS via IEM MTArchive)
+   - **NCEP Stage IV 24h** (`2002-01-01` → `2015-04-30`, 4 km CONUS radar-gauge QPE via IEM)
+   - **GridMET** (`1979` → present, 4 km CONUS NetCDF) for daily temperature (`tmmx`/`tmmn`), reference evapotranspiration (`pet`), and automatic gap-fill for radar beam-blockage pixels or pre-2002 dates
+   - **Open-Meteo** automatic fallback for non-CONUS observations (AK, HI, PR) or `--backend open-meteo`
+   - Computes antecedent rainfall windows (`7d`, `14d`, `30d`, `60d`, `90d`, `180d`, `365d`), 30-day water balance (`precip - ET0`), dry-spell duration, mean 30-day temperature, and phenology-stratified species summaries (`FLOWERING`, `FRUITING`, `BUDDING`, `NO_FLOWERS_FRUITS`, leaf stages, and `ALL`).
 
 ---
 
@@ -49,8 +55,10 @@ View the full taxonomy anytime with `plant-ag-enet list-substrates`.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[radar,dev]"
 ```
+
+*(The `radar` backend decodes MRMS and Stage IV GRIB files in-process via `libeccodes` — install with `brew install eccodes` on macOS or `apt install libeccodes0` on Linux.)*
 
 ### 1. Initialize the database & load all US plant species (~35k+ accepted US taxa + synonyms)
 
@@ -85,8 +93,11 @@ plant-ag-enet classify-photos --provider auto --limit 100
 # Enrich exact-coordinate observations with live NRCS gNATSGO/SSURGO soil attributes
 plant-ag-enet enrich-gnatsgo --limit 200
 
-# Enrich observations with 365-day preceding rainfall via Open-Meteo Archive
-plant-ag-enet enrich-rainfall --limit 200
+# Enrich observations with 365-day preceding rainfall & temperature
+# Default backend (`radar`): MRMS (2015+) / Stage IV (2002-2015) + GridMET temp/ET0 + Open-Meteo AK/HI fallback
+plant-ag-enet enrich-rainfall --limit 5000
+# Or use Open-Meteo exclusively without local raster caches:
+plant-ag-enet enrich-rainfall --backend open-meteo --limit 200
 
 # Compute materialized species-level substrate, gNATSGO, and rainfall×phenology statistics
 plant-ag-enet compute-stats

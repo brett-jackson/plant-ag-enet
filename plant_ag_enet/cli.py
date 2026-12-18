@@ -102,9 +102,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gn.add_argument("--no-infer-substrate", action="store_true", help="Skip inferring SubstrateCode from gNATSGO")
 
     # enrich-rainfall
-    p_rf = sub.add_parser("enrich-rainfall", help="Enrich observations with preceding rainfall via Open-Meteo")
-    p_rf.add_argument("--limit", type=int, default=100, help="Max observations to enrich in this batch")
-    p_rf.add_argument("--lookback-days", type=int, default=365, help="Days of antecedent rainfall history to fetch")
+    p_rf = sub.add_parser(
+        "enrich-rainfall",
+        help="Enrich observations with preceding rainfall & temperature (MRMS + Stage IV + GridMET, or Open-Meteo)",
+    )
+    p_rf.add_argument(
+        "--backend",
+        type=str,
+        default="radar",
+        choices=["radar", "open-meteo"],
+        help="Weather backend: 'radar' = MRMS (2015+) / Stage IV (2002-2015) + GridMET temp/ET0 + Open-Meteo AK/HI fallback (default)",
+    )
+    p_rf.add_argument("--limit", type=int, default=2000, help="Max observations to enrich in this batch")
+    p_rf.add_argument("--lookback-days", type=int, default=365, help="Days of antecedent rainfall history")
+    p_rf.add_argument("--cache-dir", type=Path, default=Path("data/weather_rasters"), help="Local cache for MRMS/Stage IV GRIBs and GridMET NetCDFs")
+    p_rf.add_argument("--aws-workers", type=int, default=8, help="Parallel workers for AWS S3 MRMS downloads")
+    p_rf.add_argument("--iem-workers", type=int, default=2, help="Parallel workers for IEM Stage IV / MRMS downloads")
+    p_rf.add_argument("--re-enrich", action="store_true", help="Re-enrich observations even if already present")
+    p_rf.add_argument("--upgrade-open-meteo", action="store_true", help="Upgrade previously Open-Meteo CONUS rows to MRMS/Stage IV + GridMET")
+    p_rf.add_argument("--no-open-meteo-fallback", action="store_true", help="Skip Open-Meteo fallback for non-CONUS (AK/HI) observations")
 
     # compute-stats
     p_st = sub.add_parser("compute-stats", help="Compute species substrate/gNATSGO and rainfall-phenology stats")
@@ -144,6 +160,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--d2", type=str, default=None)
     p_ov.add_argument("--cursor-key", type=str, default=None)
     p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "gemini", "anthropic", "openai", "heuristic", "skip"])
+    p_ov.add_argument("--weather-backend", type=str, default="radar", choices=["radar", "open-meteo"])
     p_ov.add_argument("--gnatsgo-interval", type=float, default=0.65)
     p_ov.add_argument("--rainfall-interval", type=float, default=1.0)
     p_ov.add_argument("--stats-every", type=int, default=1, help="Refresh species stats every N cycles")
@@ -363,12 +380,35 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "enrich-rainfall":
         db.init_db()
-        enricher = RainfallEnricher(db)
-        res = enricher.enrich_batch(limit=args.limit, lookback_days=args.lookback_days)
-        print(
-            f"Rainfall enrichment: processed {res.processed}, enriched {res.enriched}, "
-            f"api_calls {res.api_calls}, cache_hits {res.cache_hits}, errors {res.errors}."
-        )
+        if args.backend == "radar":
+            from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
+
+            enricher = RadarGridmetEnricher(
+                db,
+                cache_dir=args.cache_dir,
+                aws_workers=args.aws_workers,
+                iem_workers=args.iem_workers,
+                fallback_open_meteo=not args.no_open_meteo_fallback,
+            )
+            res = enricher.enrich_batch(
+                limit=args.limit,
+                lookback_days=args.lookback_days,
+                re_enrich=args.re_enrich,
+                only_open_meteo=args.upgrade_open_meteo,
+            )
+            print(
+                f"Radar+GridMET rainfall enrichment: processed {res.processed}, "
+                f"conus_enriched {res.conus_enriched}, non_conus_enriched {res.non_conus_enriched}, "
+                f"radar_days (dl={res.radar_days_downloaded}, cached={res.radar_days_cached}), "
+                f"gridmet_dl {res.gridmet_files_downloaded}, errors {res.errors}."
+            )
+        else:
+            enricher = RainfallEnricher(db)
+            res = enricher.enrich_batch(limit=args.limit, lookback_days=args.lookback_days)
+            print(
+                f"Open-Meteo rainfall enrichment: processed {res.processed}, enriched {res.enriched}, "
+                f"api_calls {res.api_calls}, cache_hits {res.cache_hits}, errors {res.errors}."
+            )
         return 0
 
     if args.command == "compute-stats":
@@ -434,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             d2=args.d2,
             cursor_key=args.cursor_key,
             photo_provider=args.photo_provider,
+            weather_backend=args.weather_backend,
             gnatsgo_interval_s=args.gnatsgo_interval,
             rainfall_interval_s=args.rainfall_interval,
             stats_every_n_cycles=args.stats_every,

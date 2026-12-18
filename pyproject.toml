@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+radar = ["numpy>=2.0", "pyproj>=3.6", "netCDF4>=1.7"]
 export = ["pyarrow>=15"]
 dev = ["pytest>=8", "ruff>=0.6"]
 

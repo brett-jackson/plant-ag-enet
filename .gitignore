@@ -22,6 +22,7 @@ data/*.parquet
 data/*.txt
 data/*.log
 data/*.pid
+data/weather_rasters/
 !data/.gitkeep
 
 # Secrets & local env

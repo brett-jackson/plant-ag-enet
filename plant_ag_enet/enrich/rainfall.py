@@ -177,8 +177,21 @@ class RainfallEnricher:
             try:
                 resp = self._session.get(self.archive_url, params=params, timeout=self.timeout)
                 if resp.status_code == 429:
-                    if attempt == self.max_retries - 1:
-                        raise RainfallRateLimitError("Open-Meteo HTTP 429 rate limit exceeded")
+                    reason = ""
+                    try:
+                        reason = str(resp.json().get("reason", ""))
+                    except ValueError:
+                        reason = resp.text[:200]
+                    if "minutely" in reason.lower() and attempt < self.max_retries - 1:
+                        logger.info("Open-Meteo minutely limit hit (%s); sleeping 62s...", reason)
+                        time.sleep(62.0)
+                        continue
+                    if attempt == self.max_retries - 1 or any(
+                        k in reason.lower() for k in ("daily", "hourly")
+                    ):
+                        raise RainfallRateLimitError(
+                            f"Open-Meteo HTTP 429 rate limit exceeded: {reason or 'quota reached'}"
+                        )
                     time.sleep((2 ** attempt) * 5.0)
                     continue
                 if resp.status_code in (500, 502, 503, 504):
@@ -217,26 +230,46 @@ class RainfallEnricher:
         *,
         limit: int = 100,
         lookback_days: int = 365,
+        inat_ids: list[int] | None = None,
     ) -> RainfallEnrichResult:
         """Enrich up to `limit` observations with preceding rainfall metrics."""
+        self.db.init_db()
         max_archive_date = date.today() - timedelta(days=ARCHIVE_LAG_DAYS)
 
         with self.db.session() as conn:
-            rows = conn.execute(
-                """
-                SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
-                FROM observations o
-                WHERE o.latitude IS NOT NULL
-                  AND o.longitude IS NOT NULL
-                  AND o.observed_on IS NOT NULL
-                  AND NOT EXISTS (
-                      SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id
-                  )
-                ORDER BY o.inat_id ASC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if inat_ids is not None:
+                if not inat_ids:
+                    return RainfallEnrichResult(0, 0, 0, 0, 0)
+                placeholders = ",".join("?" for _ in inat_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
+                    FROM observations o
+                    WHERE o.inat_id IN ({placeholders})
+                      AND o.latitude IS NOT NULL
+                      AND o.longitude IS NOT NULL
+                      AND o.observed_on IS NOT NULL
+                    ORDER BY o.inat_id ASC
+                    LIMIT ?
+                    """,
+                    (*inat_ids, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
+                    FROM observations o
+                    WHERE o.latitude IS NOT NULL
+                      AND o.longitude IS NOT NULL
+                      AND o.observed_on IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id
+                      )
+                    ORDER BY o.inat_id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
 
         # Group by spatial weather grid cell to maximize cache reuse and minimize API calls
         grouped: dict[tuple[float, float], list[tuple[int, date]]] = defaultdict(list)
@@ -366,7 +399,7 @@ class RainfallEnricher:
                                 rain_30d_mm, snow_30d_cm, et0_30d_mm, water_balance_30d_mm,
                                 wet_days_30d, days_since_rain_1mm, days_since_rain_5mm,
                                 max_daily_precip_30d_mm, mean_temp_30d_c,
-                                days_covered_365d, enriched_at
+                                days_covered_365d, precip_source, temp_source, enriched_at
                             )
                             VALUES (
                                 :inat_id, :grid_lat, :grid_lon,
@@ -375,7 +408,7 @@ class RainfallEnricher:
                                 :rain_30d_mm, :snow_30d_cm, :et0_30d_mm, :water_balance_30d_mm,
                                 :wet_days_30d, :days_since_rain_1mm, :days_since_rain_5mm,
                                 :max_daily_precip_30d_mm, :mean_temp_30d_c,
-                                :days_covered_365d, :enriched_at
+                                :days_covered_365d, 'open_meteo', 'open_meteo', :enriched_at
                             )
                             ON CONFLICT(inat_id) DO UPDATE SET
                                 precip_7d_mm = excluded.precip_7d_mm,
@@ -389,6 +422,8 @@ class RainfallEnricher:
                                 days_since_rain_1mm = excluded.days_since_rain_1mm,
                                 days_since_rain_5mm = excluded.days_since_rain_5mm,
                                 mean_temp_30d_c = excluded.mean_temp_30d_c,
+                                precip_source = excluded.precip_source,
+                                temp_source = excluded.temp_source,
                                 enriched_at = excluded.enriched_at
                             """,
                             {

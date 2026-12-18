@@ -29,13 +29,17 @@ plant-ag-enet/
 │   ├── enrich/
 │   │   ├── __init__.py
 │   │   ├── gnatsgo.py                   # NRCS Soil Data Access (SDA) REST client + point/mapunit cache
-│   │   └── rainfall.py                  # Open-Meteo Historical Weather API client + 0.1° grid-day cache & antecedent precip metrics
+│   │   ├── grib_reader.py               # In-process libeccodes GRIB1/GRIB2 decoder + vectorized MRMS/Stage IV point sampler
+│   │   ├── radar_weather.py             # MRMS 24h (AWS/IEM) + Stage IV 24h (IEM) + GridMET NetCDF temp/ET0/pr enricher
+│   │   └── rainfall.py                  # Open-Meteo Historical Weather API client (AK/HI fallback & standalone backend)
+│   ├── runner.py                        # Resilient overnight batch orchestrator
 │   └── stats/
 │       ├── __init__.py
 │       └── compute.py                   # Materializes `species_substrate_stats` and `species_rainfall_phenology_stats`
 └── tests/
     ├── test_taxonomy_and_substrates.py  # Enum hierarchy, notes NLP, vision JSON parser, gNATSGO inference rules
-    └── test_ingest_and_stats.py         # USDA parser, SQLite schema, iNat ingest, rainfall metrics, species stats, export
+    ├── test_ingest_and_stats.py         # USDA parser, SQLite schema, iNat ingest, rainfall metrics, species stats, export
+    └── test_radar_weather.py            # MRMS/Stage IV/GridMET date routing, CONUS bounds, and GRIB sampling tests
 ```
 
 ## Core Data Flow

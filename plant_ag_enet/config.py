@@ -23,7 +23,7 @@ OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 # Rate-limiting defaults (seconds between requests)
 INAT_MIN_INTERVAL_S = 1.05  # iNat recommends <= 60 req/min
 SDA_MIN_INTERVAL_S = 0.5
-OPEN_METEO_MIN_INTERVAL_S = 0.35
+OPEN_METEO_MIN_INTERVAL_S = 1.5  # Stay under Open-Meteo 600 weighted calls/min burst cap
 
 # Spatial cache grid resolutions
 # ~11 km grid (~0.1 deg) matches ERA5-Land / Open-Meteo archive resolution (~9-11 km)

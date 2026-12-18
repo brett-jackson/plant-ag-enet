@@ -215,6 +215,8 @@ CREATE TABLE IF NOT EXISTS observation_rainfall (
     max_daily_precip_30d_mm REAL,
     mean_temp_30d_c REAL,
     days_covered_365d INTEGER,
+    precip_source TEXT,
+    temp_source TEXT,
     enriched_at TEXT NOT NULL
 );
 
@@ -360,9 +362,18 @@ class Database:
             conn.close()
 
     def init_db(self) -> None:
-        """Create all tables, indexes, views, and seed the substrate taxonomy."""
+        """Create all tables, indexes, views, run lightweight migrations, and seed taxonomy."""
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight idempotent column migrations for existing databases
+            rain_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(observation_rainfall)").fetchall()
+            }
+            if "precip_source" not in rain_cols:
+                conn.execute("ALTER TABLE observation_rainfall ADD COLUMN precip_source TEXT")
+            if "temp_source" not in rain_cols:
+                conn.execute("ALTER TABLE observation_rainfall ADD COLUMN temp_source TEXT")
             conn.executemany(
                 """
                 INSERT INTO substrate_taxonomy (code, group_code, label, description, visual_cues)
