@@ -20,6 +20,8 @@ data/*.csv
 data/*.jsonl
 data/*.parquet
 data/*.txt
+data/*.log
+data/*.pid
 !data/.gitkeep
 
 # Secrets & local env

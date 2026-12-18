@@ -15,6 +15,7 @@ from plant_ag_enet.enrich.rainfall import RainfallEnricher
 from plant_ag_enet.export import EXPORTABLE_RELATIONS, export_relation
 from plant_ag_enet.ingest.inat import INatIngestor
 from plant_ag_enet.ingest.usda_plants import resolve_inat_taxon_ids, sync_usda_plants
+from plant_ag_enet.runner import run_overnight_batches
 from plant_ag_enet.stats.compute import compute_all_stats
 from plant_ag_enet.substrate.notes import classify_notes_batch
 from plant_ag_enet.substrate.vision import classify_photos_batch, get_photo_classifier
@@ -122,6 +123,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--d2", type=str, default=None)
     p_run.add_argument("--photo-provider", type=str, default="auto", choices=["auto", "gemini", "anthropic", "openai", "heuristic", "skip"])
     p_run.add_argument("--enrich-limit", type=int, default=50)
+
+    # run-overnight
+    p_ov = sub.add_parser(
+        "run-overnight",
+        help="Run resilient continuous batch cycles for N hours with logging, rate-limit cooldown, and clean shutdown",
+    )
+    p_ov.add_argument("--hours", type=float, default=9.0, help="Duration in hours before stopping cleanly (0 = unlimited)")
+    p_ov.add_argument("--max-cycles", type=int, default=None, help="Optional maximum number of cycles")
+    p_ov.add_argument("--batch-size", type=int, default=50, help="iNat observations fetched per cycle")
+    p_ov.add_argument("--enrich-limit", type=int, default=50, help="Max gNATSGO & rainfall enrichments per cycle")
+    p_ov.add_argument("--cycle-sleep", type=float, default=15.0, help="Seconds to pause between cycles")
+    p_ov.add_argument("--place-id", type=int, default=INAT_US_PLACE_ID)
+    p_ov.add_argument("--state", type=str, default=None)
+    p_ov.add_argument("--taxon-id", type=int, default=INAT_PLANTAE_TAXON_ID)
+    p_ov.add_argument("--species", type=str, default=None)
+    p_ov.add_argument("--phenology-only", action="store_true")
+    p_ov.add_argument("--order", type=str, default="desc", choices=["asc", "desc"])
+    p_ov.add_argument("--d1", type=str, default=None)
+    p_ov.add_argument("--d2", type=str, default=None)
+    p_ov.add_argument("--cursor-key", type=str, default=None)
+    p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "gemini", "anthropic", "openai", "heuristic", "skip"])
+    p_ov.add_argument("--gnatsgo-interval", type=float, default=0.65)
+    p_ov.add_argument("--rainfall-interval", type=float, default=1.0)
+    p_ov.add_argument("--stats-every", type=int, default=1, help="Refresh species stats every N cycles")
+    p_ov.add_argument("--log-file", type=Path, default=Path("data/overnight.log"))
+    p_ov.add_argument("--pid-file", type=Path, default=Path("data/overnight.pid"))
 
     # status
     p_status = sub.add_parser("status", help="Show database counts, cursors, and substrate coverage")
@@ -386,6 +413,32 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[Done] Stats updated: {s_res.species_substrate_rows} species substrate rows, "
             f"{s_res.species_rainfall_phenology_rows} rainfall×phenology rows."
+        )
+        return 0
+
+    if args.command == "run-overnight":
+        run_overnight_batches(
+            db,
+            hours=args.hours,
+            max_cycles=args.max_cycles,
+            batch_size=args.batch_size,
+            enrich_limit=args.enrich_limit,
+            cycle_sleep_s=args.cycle_sleep,
+            place_id=args.place_id,
+            state=args.state,
+            taxon_id=args.taxon_id,
+            species_name=args.species,
+            phenology_only=args.phenology_only,
+            order=args.order,
+            d1=args.d1,
+            d2=args.d2,
+            cursor_key=args.cursor_key,
+            photo_provider=args.photo_provider,
+            gnatsgo_interval_s=args.gnatsgo_interval,
+            rainfall_interval_s=args.rainfall_interval,
+            stats_every_n_cycles=args.stats_every,
+            log_file=args.log_file,
+            pid_file=args.pid_file,
         )
         return 0
 

@@ -16,8 +16,6 @@ from typing import Any
 
 import requests
 
-logger = logging.getLogger(__name__)
-
 from plant_ag_enet.config import (
     OPEN_METEO_ARCHIVE_URL,
     OPEN_METEO_MIN_INTERVAL_S,
@@ -26,8 +24,14 @@ from plant_ag_enet.config import (
 )
 from plant_ag_enet.db.schema import Database, utc_now_iso
 
+logger = logging.getLogger(__name__)
+
 # Open-Meteo ERA5-Land historical archive lags live UTC date by ~5 days.
 ARCHIVE_LAG_DAYS = 6
+
+
+class RainfallRateLimitError(RuntimeError):
+    """Raised when Open-Meteo returns HTTP 429 after retries."""
 
 
 @dataclass(slots=True)
@@ -172,7 +176,12 @@ class RainfallEnricher:
 
             try:
                 resp = self._session.get(self.archive_url, params=params, timeout=self.timeout)
-                if resp.status_code in (429, 500, 502, 503, 504):
+                if resp.status_code == 429:
+                    if attempt == self.max_retries - 1:
+                        raise RainfallRateLimitError("Open-Meteo HTTP 429 rate limit exceeded")
+                    time.sleep((2 ** attempt) * 5.0)
+                    continue
+                if resp.status_code in (500, 502, 503, 504):
                     time.sleep((2 ** attempt) * 2.0)
                     continue
                 resp.raise_for_status()
@@ -294,6 +303,18 @@ class RainfallEnricher:
                     try:
                         fetched = self.fetch_daily_range(grid_lat, grid_lon, min_date, max_date)
                         api_calls += 1
+                    except RainfallRateLimitError:
+                        logger.warning(
+                            "Open-Meteo rate limit hit; stopping rainfall batch early after %d enriched.",
+                            enriched,
+                        )
+                        return RainfallEnrichResult(
+                            processed=processed,
+                            enriched=enriched,
+                            api_calls=api_calls,
+                            cache_hits=cache_hits,
+                            errors=errors + len(cluster),
+                        )
                     except (requests.RequestException, ValueError, KeyError) as exc:
                         logger.warning(
                             "Open-Meteo lookup failed for grid (%s, %s): %s",
