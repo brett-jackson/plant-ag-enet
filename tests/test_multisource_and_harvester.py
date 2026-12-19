@@ -497,3 +497,14 @@ def test_date_coverage_gap_subtraction_and_batched_gnatsgo(tmp_path: Path) -> No
     assert c_metrics["photos_classified"] == 200
     assert c_metrics["gnatsgo_enriched"] == 185
     assert c_metrics["rainfall_enriched"] == 1815
+
+    # Verify non-blocking cross-process file lock prevents duplicate rainfall/stats work
+    from plant_ag_enet.runner import _try_file_lock
+
+    lock_file = tmp_path / "rainfall.lock"
+    with _try_file_lock(lock_file) as first:
+        assert first is True
+        with _try_file_lock(lock_file) as second:
+            assert second is False
+    with _try_file_lock(lock_file) as after:
+        assert after is True

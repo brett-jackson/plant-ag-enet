@@ -27,10 +27,17 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from plant_ag_enet.config import INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
 from plant_ag_enet.db.schema import Database
@@ -50,6 +57,31 @@ from plant_ag_enet.substrate.notes import classify_notes_batch
 from plant_ag_enet.substrate.vision import classify_photos_batch, get_photo_classifier
 
 SUPPORTED_HARVEST_SOURCES: tuple[str, ...] = ("inaturalist", "seinet", "blm_aim", "usa_npn")
+
+
+@contextmanager
+def _try_file_lock(lock_path: Path) -> Iterator[bool]:
+    """Acquire a non-blocking cross-process exclusive file lock; yields True if acquired."""
+    if fcntl is None:  # pragma: no cover
+        yield True
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fh.close()
 
 
 @dataclass(slots=True)
@@ -291,6 +323,7 @@ def run_overnight_batches(
     def _ml_consumer() -> None:
         ml_batch = max(200, enrich_limit)
         while not stop_event.is_set():
+            was_producer_done = producer_done.is_set()
             did_work = False
             try:
                 n_proc, n_cls = classify_notes_batch(db, limit=ml_batch * 2)
@@ -321,9 +354,9 @@ def run_overnight_batches(
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Consumer:ML] Photo error: %s", exc)
 
+            if was_producer_done or (not did_work and producer_done.is_set()):
+                break
             if not did_work:
-                if producer_done.is_set():
-                    break
                 work_available.wait(timeout=3.0)
 
     # ---------------- Consumer 2: Batched NRCS gNATSGO Soil Worker ----------------
@@ -331,6 +364,7 @@ def run_overnight_batches(
         enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
         soil_batch = max(200, enrich_limit)
         while not stop_event.is_set():
+            was_producer_done = producer_done.is_set()
             did_work = False
             try:
                 g_res = enricher.enrich_batch(limit=soil_batch, spatial_batch_size=25)
@@ -348,12 +382,15 @@ def run_overnight_batches(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Consumer:gNATSGO] Error: %s", exc)
 
+            if was_producer_done or (not did_work and producer_done.is_set()):
+                break
             if not did_work:
-                if producer_done.is_set():
-                    break
                 work_available.wait(timeout=3.0)
 
     # ---------------- Consumer 3: Async Year-Batched Rainfall + Stats Worker ----------------
+    rain_lock_path = db.path.parent / "rainfall.lock"
+    stats_lock_path = db.path.parent / "stats.lock"
+
     def _rainfall_and_stats_consumer() -> None:
         radar = RadarGridmetEnricher(db)
         last_rain_ts = time.monotonic()
@@ -361,31 +398,41 @@ def run_overnight_batches(
         stats_interval_s = max(25.0, float(stats_every_n_cycles) * 20.0)
 
         def _run_rain_pass(tag: str) -> int:
-            try:
-                r_res = radar.enrich_batch(limit=rain_batch_limit, group_by_year=True)
-                added = r_res.conus_enriched + r_res.non_conus_enriched
-                if added > 0 or r_res.errors > 0:
-                    with counters_lock:
-                        totals["rain"] += added
-                    logger.info(
-                        "[%s] Radar+GridMET batch: +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
-                        tag,
-                        r_res.conus_enriched,
-                        r_res.non_conus_enriched,
-                        r_res.radar_days_downloaded,
-                        r_res.radar_days_cached,
-                        r_res.gridmet_files_downloaded,
-                        r_res.errors,
-                    )
-                return added
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[%s] Radar+GridMET error: %s", tag, exc)
-                return 0
+            with _try_file_lock(rain_lock_path) as got_lock:
+                if not got_lock:
+                    return 0
+                try:
+                    r_res = radar.enrich_batch(limit=rain_batch_limit, group_by_year=True)
+                    added = r_res.conus_enriched + r_res.non_conus_enriched
+                    if added > 0 or r_res.errors > 0:
+                        with counters_lock:
+                            totals["rain"] += added
+                        logger.info(
+                            "[%s] Radar+GridMET batch: +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
+                            tag,
+                            r_res.conus_enriched,
+                            r_res.non_conus_enriched,
+                            r_res.radar_days_downloaded,
+                            r_res.radar_days_cached,
+                            r_res.gridmet_files_downloaded,
+                            r_res.errors,
+                        )
+                    return added
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[%s] Radar+GridMET error: %s", tag, exc)
+                    return 0
 
         while not stop_event.is_set():
             now_m = time.monotonic()
             pending = _count_pending_backlogs(db)
             pending_r = pending["rain"]
+
+            # Check producer completion FIRST so a finished source does at most ONE final flush
+            # and exits promptly even if other concurrent harvesters are still feeding the DB.
+            if producer_done.is_set():
+                if pending_r > 0 and not stop_event.is_set():
+                    _run_rain_pass("Shutdown flush")
+                break
 
             if pending_r >= rain_trigger_obs or (pending_r > 0 and (now_m - last_rain_ts) >= 180.0):
                 _run_rain_pass("Consumer:Rainfall")
@@ -393,22 +440,18 @@ def run_overnight_batches(
                 continue
 
             if (now_m - last_stats_ts) >= stats_interval_s:
-                try:
-                    s_res = compute_all_stats(db)
-                    logger.info(
-                        "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
-                        s_res.species_substrate_rows,
-                        s_res.species_rainfall_phenology_rows,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("[Consumer:Stats] Error: %s", exc)
+                with _try_file_lock(stats_lock_path) as got_stats_lock:
+                    if got_stats_lock:
+                        try:
+                            s_res = compute_all_stats(db)
+                            logger.info(
+                                "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
+                                s_res.species_substrate_rows,
+                                s_res.species_rainfall_phenology_rows,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("[Consumer:Stats] Error: %s", exc)
                 last_stats_ts = time.monotonic()
-
-            if producer_done.is_set():
-                # Drain any remaining rainfall backlog on natural completion
-                if pending_r > 0 and not stop_event.is_set():
-                    _run_rain_pass("Shutdown flush")
-                break
 
             work_available.wait(timeout=5.0)
 
