@@ -27,7 +27,9 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         re.compile(
             r"\b(cragg?y|rock\s+crevice|crevices?|rock\s+fissure|cliff\s+ledge|cliff\s+face|"
             r"rock\s+outcrop|outcrops?|cleft\s+in\s+rock|between\s+(?:the\s+)?rocks?|chasmophyte|"
-            r"granite\s+outcrop|limestone\s+bluff|rock\s+wall|boulder\s+crevice)\b",
+            r"(?:granite|granitic|limestone|basalt|sandstone|rhyolite|quartzite|schist)\s+"
+            r"(?:outcrops?|bluffs?|cliffs?|ledges?|faces?|walls?|ridges?|crags?)|"
+            r"rock\s+(?:wall|face|ledges?)|canyon\s+wall|boulder\s+crevice|bedrock\s+(?:crevice|ledge|crack))\b",
             re.IGNORECASE,
         ),
     ),
@@ -36,7 +38,10 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         0.90,
         re.compile(
             r"\b(talus|scree|boulder\s+field|rockslide|rock\s+slide|loose\s+boulders?|"
-            r"cobble\s+slope|rocky\s+slope|felsenmeer)\b",
+            r"cobble\s+slope|rocky\s+(?:slope|hill(?:side)?|ridge|canyon|mesa|knob|ground|soil|mountain)|"
+            r"stony\s+(?:slope|hill(?:side)?|ridge)|felsenmeer|"
+            r"(?:among|between)\s+(?:\w+\s+)?boulders?|"
+            r"(?:granitic|basalt(?:ic)?|volcanic|rhyolit(?:e|ic))\s+(?:hills?|slopes?|boulders?|tuff|rubble))\b",
             re.IGNORECASE,
         ),
     ),
@@ -45,7 +50,7 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         0.88,
         re.compile(
             r"\b(slickrock|bedrock\s+slab|rock\s+slab|granite\s+dome|limestone\s+glade|"
-            r"cedar\s+glade|alvar|rock\s+pavement|flat\s+bedrock)\b",
+            r"cedar\s+glade|alvar|rock\s+pavement|flat\s+bedrock|exposed\s+bedrock)\b",
             re.IGNORECASE,
         ),
     ),
@@ -53,8 +58,10 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.GRAV,
         0.82,
         re.compile(
-            r"\b(gravel(?:ly)?\s+(?:soil|wash|bar|flat|slope|alluvium|bench)|"
-            r"pebbl(?:e|y)|shingle\s+beach|stony\s+soil|desert\s+pavement|cobble\s+bar)\b",
+            r"\b(gravel(?:ly)?(?:\s+(?:soil|wash|bar|flat|slope|alluvium|bench|bajada|hills?|loam|sand))?|"
+            r"decomposed\s+granite|granitic\s+gravel|grus|pebbl(?:e|y)|shingle\s+beach|"
+            r"stony\s+soil|desert\s+pavement|cobble\s+bar|cobbly\s+soil|"
+            r"alluvial\s+fan|bajada|scoria|volcanic\s+cinders?|channery|chert\s+(?:slope|soil|gravel))\b",
             re.IGNORECASE,
         ),
     ),
@@ -74,7 +81,8 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         re.compile(
             r"\b(road\s?side|road\s+shoulder|highway\s+shoulder|road\s+verge|road\s+cut|"
             r"railroad\s+(?:ballast|tracks?|right[\-\s]of[\-\s]way)|trail\s?side|trail\s+edge|"
-            r"along\s+(?:the\s+)?(?:road|trail|path|dirt\s+road)|roadside\s+ditch)\b",
+            r"(?:along|near|beside)\s+(?:the\s+)?(?:road|highway|trail|path|dirt\s+road|forest\s+road)|"
+            r"roadside\s+ditch|borrow\s+pit|canalside)\b",
             re.IGNORECASE,
         ),
     ),
@@ -104,7 +112,7 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         0.92,
         re.compile(
             r"\b(epiphyt(?:e|ic)|growing\s+on\s+(?:tree\s+)?(?:bark|trunk|branch|limb)|"
-            r"on\s+living\s+(?:oak|tree|bark)|canopy\s+branch)\b",
+            r"on\s+living\s+(?:oak|tree|bark)|canopy\s+branch|on\s+bark\s+of)\b",
             re.IGNORECASE,
         ),
     ),
@@ -140,7 +148,7 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         0.84,
         re.compile(
             r"\b(leaf\s+litter|needle\s+duff|pine\s+duff|forest\s+duff|forest\s+floor|"
-            r"woodland\s+floor|rich\s+humus|decaying\s+leaves|understory\s+litter)\b",
+            r"woodland\s+floor|rich\s+humus|decaying\s+leaves|understory\s+litter|conifer\s+litter|pine\s+needles)\b",
             re.IGNORECASE,
         ),
     ),
@@ -159,7 +167,8 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         0.88,
         re.compile(
             r"\b(mud\s?flat|tidal\s+flat|muddy\s+(?:bank|shore|margin|soil|bottom)|"
-            r"saturated\s+mud|vernal\s+pool|drawdown\s+zone|muck(?:y)?\s+(?:soil|shore)|salt\s+marsh\s+mud)\b",
+            r"saturated\s+mud|vernal\s+pool|drawdown\s+zone|muck(?:y)?\s+(?:soil|shore)|"
+            r"salt\s+marsh\s+mud|playa\s+(?:bed|bottom|lake))\b",
             re.IGNORECASE,
         ),
     ),
@@ -167,8 +176,10 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.WETB,
         0.85,
         re.compile(
-            r"\b(stream\s?bank|creek\s?bank|river\s?bank|streamside|creekside|riparian\s+(?:bar|bank|margin)|"
-            r"wet\s+seep|spring\s+margin|waterfall\s+spray|wet\s+ditch|marsh\s+edge|pond\s+edge|shoreline)\b",
+            r"\b(stream\s?bank|creek\s?bank|river\s?bank|streamside|creekside|riparian(?:\s+(?:bar|bank|margin|zone|corridor|woodland|wash))?|"
+            r"(?:wet\s+)?seep(?:s|age)?|(?:subterranean\s+|hot\s+|cold\s+|mountain\s+)?spring(?:s|\s+margin)?|"
+            r"cienega|wet\s+meadow|marsh(?:\s+edge)?|fen\b|waterfall\s+spray|wet\s+ditch|"
+            r"pond\s+edge|shoreline|creek\s+bed|stream\s+bed|canyon\s+bottom)\b",
             re.IGNORECASE,
         ),
     ),
@@ -177,8 +188,10 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.CALC,
         0.90,
         re.compile(
-            r"\b(calcareous|chalky\s+soil|gypsum\s+(?:soil|flat|dune|outcrop)|"
-            r"limestone\s+soil|caliche|marl\s+prairie|dolomite\s+soil|karst)\b",
+            r"\b(calcareous|chalky\s+soil|gypsum(?:\s+(?:soil|flat|dune|outcrop|hills?))?|"
+            r"limestone(?:\s+(?:soil|hills?|slopes?|ridges?|outcrops?|gravel|canyon))?|"
+            r"dolomit(?:e|ic)|travertine|caliche|marl\s+prairie|karst|serpentine|"
+            r"alkali(?:ne)?\s+(?:soil|flat|sink|meadow)|saline\s+(?:soil|flat))\b",
             re.IGNORECASE,
         ),
     ),
@@ -186,8 +199,10 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.SAND,
         0.86,
         re.compile(
-            r"\b(sand\s+dunes?|coastal\s+dunes?|beach\s+sand|sandy\s+(?:soil|loam|wash|flat|bank|pine|barrens|prairie)|"
-            r"sandhills?|deep\s+sand|loose\s+sand|desert\s+sand)\b",
+            r"\b(sand\s+dunes?|coastal\s+dunes?|beach\s+sand|"
+            r"sandy(?:\s+(?:soil|loam|wash|flat|bank|pine|barrens|prairie|bajada|arroyo|canyon|slope|hill|bench|gravel|clay))?|"
+            r"sandhills?|deep\s+sand|loose\s+sand|desert\s+sand|granitic\s+sand|"
+            r"(?:of|in|on)\s+sand\b|\bsand\s+and\s+gravel\b|\bsandstone\s+(?:soil|sand|hills?|slopes?))\b",
             re.IGNORECASE,
         ),
     ),
@@ -195,8 +210,9 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.CLAY,
         0.86,
         re.compile(
-            r"\b(clay\s+(?:soil|loam|flat|pan|bank|bluff)|heavy\s+clay|adobe\s+clay|"
-            r"alkali\s+(?:clay|flat)|cracked\s+clay|gumbo\s+clay|badlands)\b",
+            r"\b(clay(?:ey)?(?:\s+(?:soil|loam|flat|pan|bank|bluff|bottomland|hills?|slopes?))?|"
+            r"heavy\s+clay|adobe(?:\s+clay)?|alkali\s+clay|cracked\s+clay|gumbo(?:\s+clay)?|"
+            r"badlands|shale(?:\s+(?:hills?|slopes?|flats?|soil|barrens))?|bentonite|vertisol|playa)\b",
             re.IGNORECASE,
         ),
     ),
@@ -204,8 +220,8 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.SILT,
         0.82,
         re.compile(
-            r"\b(silt(?:y)?\s+(?:soil|loam|alluvium|flat|bank)|loess\s+(?:hills?|bluffs?|soil)|"
-            r"alluvial\s+(?:soil|terrace|plain)|floodplain\s+soil)\b",
+            r"\b(silt(?:y)?(?:\s+(?:soil|loam|alluvium|flat|bank|clay))?|loess(?:\s+(?:hills?|bluffs?|soil))?|"
+            r"alluvi(?:um|al\s+(?:soil|terrace|plain|flat|wash|bottom))|floodplain\s+soil)\b",
             re.IGNORECASE,
         ),
     ),
@@ -213,8 +229,9 @@ _SUBSTRATE_PATTERNS: list[tuple[SubstrateCode, float, re.Pattern[str]]] = [
         SubstrateCode.LOAM,
         0.78,
         re.compile(
-            r"\b(loam(?:y)?\s+soil|rich\s+loam|mesic\s+(?:soil|meadow|prairie|woods)|"
-            r"blackland\s+prairie|fertile\s+topsoil|meadow\s+soil|prairie\s+soil)\b",
+            r"\b(loam(?:y)?(?:\s+(?:soil|clay|sand|silt|slopes?|flats?))?|rich\s+loam|"
+            r"mesic\s+(?:soil|meadow|prairie|woods)|blackland\s+prairie|fertile\s+topsoil|"
+            r"meadow\s+soil|prairie\s+soil|basaltic\s+soils?|volcanic\s+soils?)\b",
             re.IGNORECASE,
         ),
     ),

@@ -265,10 +265,75 @@ def test_harvester_controller_and_http_endpoints(tmp_path: Path) -> None:
             assert data["metrics"]["obs_added"] == 50
             assert len(data["log_lines"]) == 7
 
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/harvester/all") as resp:
+            assert resp.status == 200
+            all_data = json.loads(resp.read().decode("utf-8"))
+            assert set(all_data["sources"].keys()) == {"inaturalist", "seinet", "blm_aim", "usa_npn"}
+            assert all_data["any_running"] is False
+
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
             html = resp.read().decode("utf-8")
             assert "Start 1-Month Run" in html
-            assert "Data Harvester Control" in html
+            assert "Run Progress Graph" in html
+            assert "SEINet" in html and "BLM AIM" in html and "USA-NPN" in html
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_harvester_button_reset_on_natural_completion(tmp_path: Path) -> None:
+    """Verify running/stopping/pid reset cleanly as soon as a short run finishes."""
+    import sys
+    import time
+
+    db = Database(tmp_path / "reset.db")
+    db.init_db()
+    log_file = tmp_path / "short.log"
+    pid_file = tmp_path / "short.pid"
+    ctrl = HarvesterController(db.path, source="seinet", log_file=log_file, pid_file=pid_file)
+
+    # Mock build_command to spawn a tiny real subprocess that writes PID, emits Progress, and exits cleanly
+    script = (
+        "import os, time, pathlib; "
+        f"p = pathlib.Path({str(pid_file)!r}); "
+        f"l = pathlib.Path({str(log_file)!r}); "
+        "p.write_text(str(os.getpid())); "
+        "l.write_text('2026-12-19 13:00:00 [INFO] Starting overnight batch runner (source=seinet, pid=1, hours=0.01, baseline_species=10)\\n"
+        "2026-12-19 13:00:01 [INFO] --- Cycle 1 starting ---\\n"
+        "2026-12-19 13:00:01 [INFO] [Cycle 1] Progress: total_obs_added=+25, new_species_added=+7, db_species=17, db_obs=25\\n'); "
+        "time.sleep(0.35); "
+        "p.unlink(missing_ok=True); "
+        "l.open('a').write('2026-12-19 13:00:02 [INFO] Overnight runner stopped (max_cycles): 1 cycles in 0.0 min\\n')"
+    )
+    ctrl.build_command = lambda cfg: [sys.executable, "-c", script]  # type: ignore[method-assign]
+
+    started, st_start = ctrl.start({"max_cycles": 1})
+    assert started is True
+    assert st_start["running"] is True
+    assert st_start["pid"] is not None
+
+    # Wait up to 3s for natural completion & automatic reset
+    st_final = st_start
+    for _ in range(30):
+        time.sleep(0.1)
+        st_final = ctrl.get_status()
+        if not st_final["running"]:
+            break
+
+    assert st_final["running"] is False
+    assert st_final["stopping"] is False
+    assert st_final["pid"] is None
+    assert st_final["metrics"]["obs_added"] == 25
+    assert st_final["metrics"]["new_species_added"] == 7
+    assert len(st_final["metrics"]["series"]) == 2  # origin + cycle 1
+    assert st_final["metrics"]["stopped_summary"].startswith("max_cycles:")
+
+    # Confirm a subsequent run can start immediately (Play button unlocked!)
+    started_again, st_again = ctrl.start({"max_cycles": 1})
+    assert started_again is True
+    assert st_again["running"] is True
+    for _ in range(30):
+        time.sleep(0.1)
+        if not ctrl.get_status()["running"]:
+            break
+    assert ctrl.get_status()["running"] is False

@@ -216,11 +216,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # run-overnight
     p_ov = sub.add_parser(
         "run-overnight",
-        help="Run resilient continuous batch cycles for N hours with logging, rate-limit cooldown, and clean shutdown",
+        help="Run resilient continuous multi-source harvest + environmental enrichment cycles",
     )
+    p_ov.add_argument("--source", type=str, default="inaturalist", choices=["inaturalist", "seinet", "blm_aim", "usa_npn"], help="Data source to harvest")
     p_ov.add_argument("--hours", type=float, default=9.0, help="Duration in hours before stopping cleanly (0 = unlimited)")
     p_ov.add_argument("--max-cycles", type=int, default=None, help="Optional maximum number of cycles")
-    p_ov.add_argument("--batch-size", type=int, default=50, help="iNat observations fetched per cycle")
+    p_ov.add_argument("--batch-size", type=int, default=50, help="Records (or AIM plots) fetched per cycle")
     p_ov.add_argument("--enrich-limit", type=int, default=50, help="Max gNATSGO & rainfall enrichments per cycle")
     p_ov.add_argument("--cycle-sleep", type=float, default=15.0, help="Seconds to pause between cycles")
     p_ov.add_argument("--place-id", type=int, default=INAT_US_PLACE_ID)
@@ -228,6 +229,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--taxon-id", type=int, default=INAT_PLANTAE_TAXON_ID)
     p_ov.add_argument("--species", type=str, default=None)
     p_ov.add_argument("--user", dest="user_login", type=str, default=None, help="Optional iNaturalist username (user_login) filter")
+    p_ov.add_argument("--seinet-collid", type=int, default=102, help="SEINet collection ID (102=GenObs, 1=ASU, 2=ARIZ, 357=BLM NM, 480=SWSP)")
+    p_ov.add_argument("--npn-species-ids", type=str, default=None, help="Optional comma-separated USA-NPN species_id list")
     p_ov.add_argument("--phenology-only", action="store_true")
     p_ov.add_argument("--order", type=str, default="desc", choices=["asc", "desc"])
     p_ov.add_argument("--d1", type=str, default=None)
@@ -693,8 +696,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "run-overnight":
+        npn_sp_ids = (
+            [int(x.strip()) for x in args.npn_species_ids.split(",") if x.strip()]
+            if args.npn_species_ids
+            else None
+        )
         run_overnight_batches(
             db,
+            source=args.source,
             hours=args.hours,
             max_cycles=args.max_cycles,
             batch_size=args.batch_size,
@@ -705,6 +714,8 @@ def main(argv: list[str] | None = None) -> int:
             taxon_id=args.taxon_id,
             species_name=args.species,
             user_login=args.user_login,
+            seinet_collid=args.seinet_collid,
+            npn_species_ids=npn_sp_ids,
             phenology_only=args.phenology_only,
             order=args.order,
             d1=args.d1,

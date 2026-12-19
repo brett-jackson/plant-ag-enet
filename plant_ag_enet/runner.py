@@ -25,10 +25,26 @@ from plant_ag_enet.config import INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
 from plant_ag_enet.enrich.radar_weather import RadarGridmetEnricher
+from plant_ag_enet.ingest.blm_aim import BlmAimIngestor
 from plant_ag_enet.ingest.inat import INatIngestor
+from plant_ag_enet.ingest.seinet import SEINetIngestor
+from plant_ag_enet.ingest.usa_npn import UsaNpnIngestor
 from plant_ag_enet.stats.compute import compute_all_stats
 from plant_ag_enet.substrate.notes import classify_notes_batch
 from plant_ag_enet.substrate.vision import classify_photos_batch, get_photo_classifier
+
+SUPPORTED_HARVEST_SOURCES: tuple[str, ...] = ("inaturalist", "seinet", "blm_aim", "usa_npn")
+
+
+def _count_db_species_and_obs(db: Database) -> tuple[int, int]:
+    with db.session() as conn:
+        sp = int(
+            conn.execute(
+                "SELECT COUNT(DISTINCT species_symbol) FROM observations WHERE species_symbol IS NOT NULL"
+            ).fetchone()[0]
+        )
+        ob = int(conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0])
+        return (sp, ob)
 
 
 @dataclass(slots=True)
@@ -67,6 +83,7 @@ def _configure_logger(log_file: Path | None) -> logging.Logger:
 def run_overnight_batches(
     db: Database,
     *,
+    source: str = "inaturalist",
     hours: float = 9.0,
     max_cycles: int | None = None,
     batch_size: int = 50,
@@ -82,6 +99,8 @@ def run_overnight_batches(
     d1: str | None = None,
     d2: str | None = None,
     cursor_key: str | None = None,
+    seinet_collid: int = 102,
+    npn_species_ids: list[int] | None = None,
     photo_provider: str = "skip",
     gnatsgo_interval_s: float = 0.65,
     rainfall_every_n_cycles: int = 10,
@@ -89,7 +108,11 @@ def run_overnight_batches(
     log_file: Path | None = None,
     pid_file: Path | None = None,
 ) -> OvernightSummary:
-    """Run incremental pipeline cycles until `hours` elapsed, `max_cycles` reached, or signalled."""
+    """Run standardized multi-source harvest + environmental enrichment cycles."""
+    src = source.strip().lower()
+    if src not in SUPPORTED_HARVEST_SOURCES:
+        raise ValueError(f"Unsupported harvest source: {source!r}")
+
     db.init_db()
     logger = _configure_logger(log_file)
 
@@ -118,10 +141,33 @@ def run_overnight_batches(
     start_ts = time.monotonic()
     deadline = start_ts + max(0.0, hours * 3600.0)
 
-    ingestor = INatIngestor(db)
+    inat_ingestor = INatIngestor(db) if src == "inaturalist" else None
+    seinet_ingestor = SEINetIngestor(db) if src == "seinet" else None
+    aim_ingestor = BlmAimIngestor(db) if src == "blm_aim" else None
+    npn_ingestor = UsaNpnIngestor(db) if src == "usa_npn" else None
+
     gnatsgo_enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
     radar_enricher = RadarGridmetEnricher(db)
-    photo_clf = None if photo_provider == "skip" else get_photo_classifier(photo_provider)
+    photo_clf = (
+        None
+        if (src != "inaturalist" or photo_provider == "skip")
+        else get_photo_classifier(photo_provider)
+    )
+
+    baseline_species, _baseline_obs = _count_db_species_and_obs(db)
+
+    # For USA-NPN, walk the [d1, d2] date range in 7-day chunks per cycle
+    npn_cur_start: date | None = None
+    npn_end: date | None = None
+    if src == "usa_npn":
+        try:
+            npn_cur_start = date.fromisoformat(d1 or "2025-05-01")
+        except ValueError:
+            npn_cur_start = date(2025, 5, 1)
+        try:
+            npn_end = date.fromisoformat(effective_d2)
+        except ValueError:
+            npn_end = date.today() - timedelta(days=2)
 
     cycles = 0
     tot_obs = 0
@@ -132,8 +178,10 @@ def run_overnight_batches(
     cycles_since_rainfall = 0
 
     logger.info(
-        "Starting overnight batch runner (pid=%d, hours=%.2f, batch_size=%d, enrich_limit=%d, "
-        "rainfall_every=%d, order=%s, d1=%s, d2=%s, user=%s, phenology_only=%s, photo_provider=%s, db=%s)",
+        "Starting overnight batch runner (source=%s, pid=%d, hours=%.2f, batch_size=%d, enrich_limit=%d, "
+        "rainfall_every=%d, order=%s, d1=%s, d2=%s, state=%s, user=%s, collid=%d, phenology_only=%s, "
+        "photo_provider=%s, baseline_species=%d, db=%s)",
+        src,
         os.getpid(),
         hours,
         batch_size,
@@ -142,9 +190,12 @@ def run_overnight_batches(
         order,
         d1 or "*",
         effective_d2,
+        state or "*",
         user_login or "*",
+        seinet_collid,
         phenology_only,
-        photo_provider,
+        photo_provider if src == "inaturalist" else "n/a",
+        baseline_species,
         db.path,
     )
 
@@ -161,47 +212,121 @@ def run_overnight_batches(
             cycle_start = time.monotonic()
             logger.info("--- Cycle %d starting ---", cycles)
 
-            # 1. iNaturalist batch ingest
+            # 1. Source batch ingest
             ing_obs = 0
             ing_exhausted = False
             try:
-                ing = ingestor.ingest_batches(
-                    batch_size=batch_size,
-                    max_batches=1,
-                    place_id=place_id,
-                    state=state,
-                    taxon_id=taxon_id,
-                    species_name=species_name,
-                    user_login=user_login,
-                    d1=d1,
-                    d2=effective_d2,
-                    phenology_only=phenology_only,
-                    order=order,
-                    cursor_key=cursor_key,
-                )
-                ing_obs = ing.observations_stored
-                ing_exhausted = ing.exhausted
-                tot_obs += ing_obs
-                logger.info(
-                    "[Cycle %d] iNat: +%d obs (+%d photos, +%d phenology, last_id=%d, exhausted=%s)",
-                    cycles,
-                    ing.observations_stored,
-                    ing.photos_stored,
-                    ing.phenology_stored,
-                    ing.last_inat_id,
-                    ing.exhausted,
-                )
-                if ing.exhausted:
-                    logger.info("iNaturalist cursor '%s' exhausted.", ing.cursor_key)
+                if src == "inaturalist" and inat_ingestor is not None:
+                    ing = inat_ingestor.ingest_batches(
+                        batch_size=batch_size,
+                        max_batches=1,
+                        place_id=place_id,
+                        state=state,
+                        taxon_id=taxon_id,
+                        species_name=species_name,
+                        user_login=user_login,
+                        d1=d1,
+                        d2=effective_d2,
+                        phenology_only=phenology_only,
+                        order=order,
+                        cursor_key=cursor_key,
+                    )
+                    ing_obs = ing.observations_stored
+                    ing_exhausted = ing.exhausted
+                    tot_obs += ing_obs
+                    logger.info(
+                        "[Cycle %d] iNat: +%d obs (+%d photos, +%d phenology, last_id=%d, exhausted=%s)",
+                        cycles,
+                        ing.observations_stored,
+                        ing.photos_stored,
+                        ing.phenology_stored,
+                        ing.last_inat_id,
+                        ing.exhausted,
+                    )
+                elif src == "seinet" and seinet_ingestor is not None:
+                    ing_s = seinet_ingestor.ingest_collection(
+                        collid=seinet_collid,
+                        d1=d1 or "2002-01-01",
+                        d2=effective_d2,
+                        state=state,
+                        page_size=min(300, max(1, batch_size)),
+                        max_records=max(1, batch_size),
+                    )
+                    ing_obs = ing_s.observations_stored
+                    ing_exhausted = ing_s.exhausted
+                    tot_obs += ing_obs
+                    logger.info(
+                        "[Cycle %d] SEINet (collid=%d): +%d obs (%d USDA matched, +%d phenology, +%d habitat subs, offset=%d, exhausted=%s)",
+                        cycles,
+                        seinet_collid,
+                        ing_s.observations_stored,
+                        ing_s.species_matched,
+                        ing_s.phenology_stored,
+                        ing_s.substrates_stored,
+                        ing_s.next_offset,
+                        ing_s.exhausted,
+                    )
+                elif src == "blm_aim" and aim_ingestor is not None:
+                    # For BLM AIM, batch_size = plots per cycle (each plot yields ~15-45 species obs)
+                    ing_a = aim_ingestor.ingest_plots(
+                        state=state,
+                        d1=d1 or "2011-01-01",
+                        d2=effective_d2,
+                        page_size=min(50, max(1, batch_size)),
+                        max_plots=max(1, batch_size),
+                    )
+                    ing_obs = ing_a.observations_stored
+                    ing_exhausted = ing_a.exhausted
+                    tot_obs += ing_obs
+                    logger.info(
+                        "[Cycle %d] BLM AIM: %d plots -> +%d obs (%d USDA matched, +%d field_measured subs, offset=%d, exhausted=%s)",
+                        cycles,
+                        ing_a.records_fetched,
+                        ing_a.observations_stored,
+                        ing_a.species_matched,
+                        ing_a.substrates_stored,
+                        ing_a.next_offset,
+                        ing_a.exhausted,
+                    )
+                elif src == "usa_npn" and npn_ingestor is not None and npn_cur_start is not None and npn_end is not None:
+                    if npn_cur_start > npn_end:
+                        ing_exhausted = True
+                    else:
+                        win_end = min(npn_end, npn_cur_start + timedelta(days=6))
+                        ing_n = npn_ingestor.ingest_range(
+                            d1=npn_cur_start.isoformat(),
+                            d2=win_end.isoformat(),
+                            state=state,
+                            species_ids=npn_species_ids,
+                            max_observations=max(1, batch_size),
+                        )
+                        ing_obs = ing_n.observations_stored
+                        tot_obs += ing_obs
+                        npn_cur_start = win_end + timedelta(days=1)
+                        ing_exhausted = npn_cur_start > npn_end
+                        logger.info(
+                            "[Cycle %d] USA-NPN (%s..%s): +%d obs (%d USDA matched, +%d phenology, exhausted=%s)",
+                            cycles,
+                            (win_end - timedelta(days=min(6, (win_end - date.fromisoformat(d1 or '2025-05-01')).days))).isoformat(),
+                            win_end.isoformat(),
+                            ing_n.observations_stored,
+                            ing_n.species_matched,
+                            ing_n.phenology_stored,
+                            ing_exhausted,
+                        )
+                if ing_exhausted:
+                    logger.info("Source '%s' cursor exhausted.", src)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("[Cycle %d] iNat ingest error: %s", cycles, exc)
+                logger.warning("[Cycle %d] %s ingest error: %s", cycles, src, exc)
 
             if stop_requested:
                 break
 
-            # 2. Observer notes substrate extraction (fast local SQL + regex)
+            cycle_enrich_limit = max(enrich_limit, ing_obs) if ing_obs > 0 else enrich_limit
+
+            # 2. Observer / herbarium notes substrate extraction (fast local SQL + regex)
             try:
-                n_proc, n_cls = classify_notes_batch(db, limit=enrich_limit * 4)
+                n_proc, n_cls = classify_notes_batch(db, limit=cycle_enrich_limit * 4)
                 tot_notes += n_cls
                 if n_proc > 0:
                     logger.info("[Cycle %d] Notes substrate: %d/%d classified", cycles, n_cls, n_proc)
@@ -211,10 +336,10 @@ def run_overnight_batches(
             if stop_requested:
                 break
 
-            # 3. Optional photo vision classification
+            # 3. Optional photo vision classification (iNaturalist)
             if photo_clf is not None:
                 try:
-                    p_att, p_ok = classify_photos_batch(db, photo_clf, limit=enrich_limit)
+                    p_att, p_ok = classify_photos_batch(db, photo_clf, limit=cycle_enrich_limit)
                     tot_photos += p_ok
                     logger.info(
                         "[Cycle %d] Photo substrate (%s): %d/%d classified",
@@ -229,9 +354,9 @@ def run_overnight_batches(
             if stop_requested:
                 break
 
-            # 4. NRCS gNATSGO soil enrichment
+            # 4. NRCS gNATSGO soil enrichment (standardized across all sources)
             try:
-                g_res = gnatsgo_enricher.enrich_batch(limit=enrich_limit)
+                g_res = gnatsgo_enricher.enrich_batch(limit=cycle_enrich_limit)
                 tot_gnatsgo += g_res.enriched
                 logger.info(
                     "[Cycle %d] gNATSGO: +%d enriched (%d cache hits, %d no_cov, %d errors)",
@@ -247,12 +372,11 @@ def run_overnight_batches(
             if stop_requested:
                 break
 
-            # 5. Preceding rainfall & temperature enrichment (batched every `rain_every` cycles
-            # so daily GRIB/NetCDF decoding is amortized across hundreds of observations at once)
+            # 5. Preceding rainfall & temperature enrichment (batched every `rain_every` cycles)
             cycles_since_rainfall += 1
             if cycles_since_rainfall >= rain_every:
                 try:
-                    r_res = radar_enricher.enrich_batch(limit=rain_batch_limit)
+                    r_res = radar_enricher.enrich_batch(limit=max(rain_batch_limit, cycle_enrich_limit * rain_every))
                     tot_rain += r_res.conus_enriched + r_res.non_conus_enriched
                     cycles_since_rainfall = 0
                     logger.info(
@@ -282,9 +406,24 @@ def run_overnight_batches(
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Cycle %d] Stats compute error: %s", cycles, exc)
 
+            # 7. Standardized per-cycle progress telemetry (powers live charts in web explorer)
+            try:
+                cur_species, cur_obs = _count_db_species_and_obs(db)
+                new_species_added = max(0, cur_species - baseline_species)
+                logger.info(
+                    "[Cycle %d] Progress: total_obs_added=+%d, new_species_added=+%d, db_species=%d, db_obs=%d",
+                    cycles,
+                    tot_obs,
+                    new_species_added,
+                    cur_species,
+                    cur_obs,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Cycle %d] Progress metric error: %s", cycles, exc)
+
             if stop_requested:
                 break
-            if ing_exhausted and (user_login or ing_obs == 0):
+            if ing_exhausted and (src != "inaturalist" or user_login or ing_obs == 0):
                 stop_reason = "cursor_exhausted"
                 break
             if max_cycles is not None and cycles >= max_cycles:
