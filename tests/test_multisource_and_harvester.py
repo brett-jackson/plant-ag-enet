@@ -417,3 +417,83 @@ def test_text_ml_classifier_train_and_classify_notes_batch(tmp_path: Path) -> No
         assert row is not None
         assert row["substrate_code"] == "CRAG"
         assert row["model_name"] == "text-ml:tfidf"
+
+
+def test_date_coverage_gap_subtraction_and_batched_gnatsgo(tmp_path: Path) -> None:
+    """Verify date-coverage interval subtraction prevents redundant re-harvesting, and batched gNATSGO SQL works."""
+    from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
+    from plant_ag_enet.ingest.coverage import (
+        make_scope_key,
+        record_covered_range,
+        subtract_covered_ranges,
+    )
+
+    db = Database(tmp_path / "cov.db")
+    _seed_species(db)
+    scope = make_scope_key("usa_npn", state="CO")
+
+    # Record two adjacent exhausted intervals -> should coalesce into 2025-05-01..2025-09-30
+    record_covered_range(db, data_source="usa_npn", scope_key=scope, d1="2025-05-01", d2="2025-07-15", obs_count=400)
+    record_covered_range(db, data_source="usa_npn", scope_key=scope, d1="2025-07-16", d2="2025-09-30", obs_count=500)
+
+    # Fully covered sub-range -> 0 gaps!
+    assert subtract_covered_ranges(db, data_source="usa_npn", scope_key=scope, d1="2025-06-01", d2="2025-08-31") == []
+    # Wider range -> only uncovered before/after gaps!
+    assert subtract_covered_ranges(db, data_source="usa_npn", scope_key=scope, d1="2025-01-01", d2="2025-12-31") == [
+        ("2025-01-01", "2025-04-30"),
+        ("2025-10-01", "2025-12-31"),
+    ]
+
+    # Test batched gNATSGO SQL enrich_batch (mocking _post_sda)
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                latitude, longitude, obscured, data_source, ingested_at
+            ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2025-06-01', ?, ?, 0, 'inaturalist', ?)
+            """,
+            [
+                (1001, "https://example.org/1", 40.015, -105.270, now),
+                (1002, "https://example.org/2", 33.450, -111.820, now),
+            ],
+        )
+
+    enricher = GnatsgoEnricher(db, min_interval_s=0.0)
+    calls: list[str] = []
+
+    def _fake_post(sql: str, *, fmt: str = "JSON+COLUMNNAME") -> list[list[Any]]:
+        calls.append(sql)
+        if "OUTER APPLY" in sql:
+            return [["0", "111111"], ["1", "222222"]]
+        return [
+            ["mukey", "musym", "muname", "compname", "comppct_r", "taxorder", "texture_desc", "sandtotal_r", "silttotal_r", "claytotal_r", "om_r", "ph1to1h2o_r", "rock_frag_vol_pct", "drclassdcd", "slopegraddcp"],
+            ["111111", "A1", "Granite rock outcrop", "Rock outcrop", "80", "Entisols", "Very gravelly sandy loam", "70", "20", "10", "1.2", "6.5", "45", "Well drained", "25"],
+            ["222222", "B2", "Deep desert sand", "Rositas", "85", "Entisols", "Fine sand", "92", "5", "3", "0.4", "7.8", "2", "Excessively drained", "3"],
+        ]
+
+    enricher._post_sda = _fake_post  # type: ignore[method-assign]
+    res = enricher.enrich_batch(limit=10, spatial_batch_size=25)
+    assert res.enriched == 2
+    assert len(calls) == 2  # 1 batched mukey query + 1 batched mapunit attributes query for BOTH points!
+
+    # Verify async Consumer log parsing
+    c_metrics = _parse_run_metrics(
+        [
+            "2026-12-19 15:00:00 [INFO] Starting overnight batch runner (mode=producer-consumer, source=inaturalist, pid=1, hours=720.00, baseline_species=5000)",
+            "2026-12-19 15:00:01 [INFO] --- Cycle 1 starting ---",
+            "2026-12-19 15:00:02 [INFO] [Cycle 1] iNat: +200 obs (+350 photos, +340 phenology, last_id=300000, exhausted=False)",
+            "2026-12-19 15:00:05 [INFO] [Consumer:ML] Notes substrate: 12/80 classified",
+            "2026-12-19 15:00:08 [INFO] [Consumer:ML] Photo substrate (cnn:convnext+dinov2): 200/200 classified",
+            "2026-12-19 15:00:12 [INFO] [Consumer:gNATSGO] +185 enriched (10 cache hits, 0 no_cov, 0 errors)",
+            "2026-12-19 15:01:00 [INFO] [Consumer:Rainfall] Radar+GridMET batch: +1800 CONUS, +15 AK/HI/PR (radar dl=0 cached=400, gridmet dl=0, err=0)",
+            "2026-12-19 15:01:02 [INFO] [Cycle 1] Progress: total_obs_added=+200, new_species_added=+18, db_species=5018, db_obs=55000",
+        ]
+    )
+    assert c_metrics["obs_added"] == 200
+    assert c_metrics["new_species_added"] == 18
+    assert c_metrics["notes_classified"] == 12
+    assert c_metrics["photos_classified"] == 200
+    assert c_metrics["gnatsgo_enriched"] == 185
+    assert c_metrics["rainfall_enriched"] == 1815

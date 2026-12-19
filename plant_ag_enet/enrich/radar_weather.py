@@ -370,8 +370,16 @@ class RadarGridmetEnricher:
         lookback_days: int = 365,
         re_enrich: bool = False,
         only_open_meteo: bool = False,
+        target_year: int | None = None,
+        group_by_year: bool = True,
     ) -> RadarWeatherEnrichResult:
-        """Enrich up to `limit` observations with MRMS/Stage IV precip + GridMET temp & ET0."""
+        """Enrich up to `limit` observations with MRMS/Stage IV precip + GridMET temp & ET0.
+
+        When `group_by_year=True` (default), selects the single calendar year with
+        the most pending observations so each GRIB2/NetCDF decode pass serves up to
+        `limit` observations from the same ~365-day raster set instead of decoding
+        multiple decades in one pass.
+        """
         self.db.init_db()
         if only_open_meteo:
             where_extra = (
@@ -383,20 +391,59 @@ class RadarGridmetEnricher:
         else:
             where_extra = "AND NOT EXISTS (SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id)"
 
+        today_str = date.today().isoformat()
+        selected_year = target_year
         with self.db.session() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
-                FROM observations o
-                WHERE o.latitude IS NOT NULL
-                  AND o.longitude IS NOT NULL
-                  AND o.observed_on IS NOT NULL
-                  {where_extra}
-                ORDER BY o.observed_on DESC, o.inat_id ASC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if selected_year is None and group_by_year and not only_open_meteo and not re_enrich:
+                yr_row = conn.execute(
+                    f"""
+                    SELECT CAST(substr(o.observed_on, 1, 4) AS INTEGER) AS yr, COUNT(*) AS cnt
+                    FROM observations o
+                    WHERE o.latitude IS NOT NULL
+                      AND o.longitude IS NOT NULL
+                      AND o.observed_on IS NOT NULL
+                      AND o.observed_on <= ?
+                      AND CAST(substr(o.observed_on, 1, 4) AS INTEGER) >= ?
+                      {where_extra}
+                    GROUP BY yr
+                    ORDER BY cnt DESC, yr DESC
+                    LIMIT 1
+                    """,
+                    (today_str, GRIDMET_START_YEAR + 1),
+                ).fetchone()
+                if yr_row and yr_row["yr"]:
+                    selected_year = int(yr_row["yr"])
+
+            if selected_year is not None:
+                rows = conn.execute(
+                    f"""
+                    SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
+                    FROM observations o
+                    WHERE o.latitude IS NOT NULL
+                      AND o.longitude IS NOT NULL
+                      AND o.observed_on IS NOT NULL
+                      AND o.observed_on <= ?
+                      AND substr(o.observed_on, 1, 4) = ?
+                      {where_extra}
+                    ORDER BY o.observed_on DESC, o.inat_id ASC
+                    LIMIT ?
+                    """,
+                    (today_str, str(selected_year), limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
+                    FROM observations o
+                    WHERE o.latitude IS NOT NULL
+                      AND o.longitude IS NOT NULL
+                      AND o.observed_on IS NOT NULL
+                      {where_extra}
+                    ORDER BY o.observed_on DESC, o.inat_id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
 
         conus_obs: list[tuple[int, float, float, date]] = []
         non_conus_by_region: dict[str, list[tuple[int, float, float, date]]] = defaultdict(list)

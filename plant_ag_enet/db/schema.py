@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -12,6 +13,19 @@ from pathlib import Path
 from typing import Any
 
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
+
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _lock_for_path(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _DB_LOCKS_GUARD:
+        lock = _DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_LOCKS[key] = lock
+        return lock
 
 
 def make_external_obs_id(data_source: str, source_record_id: str) -> int:
@@ -256,6 +270,20 @@ CREATE TABLE IF NOT EXISTS ingest_cursors (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS harvest_coverage (
+    data_source TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    d1 TEXT NOT NULL,
+    d2 TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'exhausted',
+    obs_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (data_source, scope_key, d1, d2)
+);
+
+CREATE INDEX IF NOT EXISTS idx_harvest_coverage_lookup
+    ON harvest_coverage (data_source, scope_key, status);
+
 CREATE TABLE IF NOT EXISTS species_substrate_stats (
     species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
     scientific_name TEXT NOT NULL,
@@ -365,27 +393,30 @@ class Database:
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
+        self._write_lock = _lock_for_path(self.path)
 
     def connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path, timeout=30.0)
+        conn = sqlite3.connect(self.path, timeout=45.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 45000;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
     @contextmanager
     def session(self) -> Iterator[sqlite3.Connection]:
-        conn = self.connect()
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        with self._write_lock:
+            conn = self.connect()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def init_db(self) -> None:
         """Create all tables, indexes, views, run lightweight migrations, and seed taxonomy."""

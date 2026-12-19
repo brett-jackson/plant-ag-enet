@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from plant_ag_enet.db.schema import Database
+from plant_ag_enet.ingest.coverage import get_db_date_coverage_summary
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
 
 DEFAULT_HARVESTER_CONFIG: dict[str, Any] = {
@@ -44,13 +45,13 @@ DEFAULT_HARVESTER_CONFIG: dict[str, Any] = {
     "npn_species_ids": "",
     "phenology_only": True,
     "order": "desc",
-    "batch_size": 50,
-    "enrich_limit": 50,
+    "batch_size": 200,
+    "enrich_limit": 200,
     "photo_provider": "cnn",
-    "gnatsgo_interval": 0.65,
+    "gnatsgo_interval": 0.45,
     "rainfall_every": 10,
     "stats_every": 2,
-    "cycle_sleep": 5.0,
+    "cycle_sleep": 2.0,
 }
 
 SOURCE_DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
@@ -60,32 +61,35 @@ SOURCE_DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
         "source": "seinet",
         "d1": "2002-01-01",
         "d2": "2026-12-31",
-        "batch_size": 100,
-        "enrich_limit": 100,
+        "batch_size": 200,
+        "enrich_limit": 200,
         "seinet_collid": 102,
         "photo_provider": "skip",
         "phenology_only": False,
+        "cycle_sleep": 1.5,
     },
     "blm_aim": {
         **DEFAULT_HARVESTER_CONFIG,
         "source": "blm_aim",
         "d1": "2011-01-01",
         "d2": "2026-12-31",
-        "batch_size": 10,  # plots per cycle (~150-350 species obs)
-        "enrich_limit": 150,
+        "batch_size": 20,  # plots per cycle (~300-600 species obs)
+        "enrich_limit": 300,
         "photo_provider": "skip",
         "phenology_only": False,
+        "cycle_sleep": 1.5,
     },
     "usa_npn": {
         **DEFAULT_HARVESTER_CONFIG,
         "source": "usa_npn",
         "d1": "2025-05-01",
         "d2": "2025-09-30",
-        "batch_size": 200,
-        "enrich_limit": 200,
+        "batch_size": 500,
+        "enrich_limit": 500,
         "npn_species_ids": "",
         "photo_provider": "skip",
         "phenology_only": False,
+        "cycle_sleep": 1.5,
     },
 }
 
@@ -105,10 +109,10 @@ _RE_CYCLE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] --- Cyc
 _RE_INGEST_OBS = re.compile(
     r"\[Cycle \d+\] (?:iNat|SEINet \([^)]+\)|BLM AIM: \d+ plots ->|USA-NPN \([^)]+\)): \+(\d+) obs"
 )
-_RE_NOTES = re.compile(r"\[Cycle \d+\] Notes substrate: (\d+)/")
-_RE_PHOTOS = re.compile(r"\[Cycle \d+\] Photo substrate \([^)]+\): (\d+)/")
-_RE_GNATSGO = re.compile(r"\[Cycle \d+\] gNATSGO: \+(\d+) enriched")
-_RE_RAIN = re.compile(r"\[(?:Cycle \d+|Shutdown flush)\] Radar\+GridMET(?: batch)?: \+(\d+) CONUS, \+(\d+) AK/HI/PR")
+_RE_NOTES = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Notes substrate: (\d+)/")
+_RE_PHOTOS = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Photo substrate \([^)]+\): (\d+)/")
+_RE_GNATSGO = re.compile(r"\[(?:Cycle \d+|Consumer:gNATSGO)\](?: gNATSGO:)? \+(\d+) enriched")
+_RE_RAIN = re.compile(r"\[(?:Cycle \d+|Consumer:Rainfall|Shutdown flush)\] Radar\+GridMET(?: batch)?: \+(\d+) CONUS, \+(\d+) AK/HI/PR")
 _RE_STATS = re.compile(r"Stats refreshed: (\d+) species substrate rows, (\d+) rainfall×phenology rows")
 _RE_PROGRESS = re.compile(
     r"\[Cycle (\d+)\] Progress: total_obs_added=\+(\d+), new_species_added=\+(\d+), db_species=(\d+), db_obs=(\d+)"
@@ -523,10 +527,12 @@ class MultiSourceHarvesterManager:
             raise ValueError(f"Unknown harvester source: {source!r}")
         return self.controllers[key]
 
-    def get_all_status(self, *, tail_lines: int = 120) -> dict[str, Any]:
+    def get_all_status(self, *, tail_lines: int = 120, db: Database | None = None) -> dict[str, Any]:
         statuses = {src: ctrl.get_status(tail_lines=tail_lines) for src, ctrl in self.controllers.items()}
+        coverage = get_db_date_coverage_summary(db) if db is not None else {"by_source": {}, "exhausted_ranges": []}
         return {
             "sources": statuses,
+            "coverage": coverage,
             "any_running": any(s["running"] for s in statuses.values()),
             "any_stopping": any(s["stopping"] for s in statuses.values()),
         }
@@ -1639,36 +1645,36 @@ const HV_SOURCES = [
   {
     key: 'inaturalist',
     label: 'iNaturalist',
-    subtitle: 'Standardized: iNat Photos + Phenology -> Notes NLP -> ConvNeXt+DINOv2 CNN -> gNATSGO Soil -> MRMS/Stage IV + GridMET Rainfall -> Stats',
-    batchLabel: 'Obs / Cycle',
-    defaultBatch: 50,
+    subtitle: 'Async Producer-Consumer: iNat (200/req) || MPS Photo CNN + Text ML || 25-pt Batched gNATSGO || Year-Batched Radar/GridMET',
+    batchLabel: 'Obs / API Call',
+    defaultBatch: 200,
     defaultD1: '2025-05-01',
     defaultD2: '2025-09-30',
   },
   {
     key: 'seinet',
     label: 'SEINet',
-    subtitle: 'Standardized: Symbiota Herbaria/Field Obs -> Herbarium Habitat NLP -> gNATSGO Soil -> Stage IV/MRMS + GridMET Rainfall -> Stats',
-    batchLabel: 'Records / Cycle',
-    defaultBatch: 100,
+    subtitle: 'Async Producer-Consumer: Symbiota (200/req) || BGE+TF-IDF Habitat ML || 25-pt Batched gNATSGO || Year-Batched Stage IV/MRMS',
+    batchLabel: 'Records / Call',
+    defaultBatch: 200,
     defaultD1: '2002-01-01',
     defaultD2: '2026-12-31',
   },
   {
     key: 'blm_aim',
     label: 'BLM AIM',
-    subtitle: 'Standardized: Public TerrADat Plots -> USDA Species + Field-Measured LPI Substrates -> gNATSGO Soil -> Radar/GridMET Rainfall -> Stats',
-    batchLabel: 'Plots / Cycle',
-    defaultBatch: 10,
+    subtitle: 'Async Producer-Consumer: TerrADat Plots -> USDA Species + Field LPI || 25-pt Batched gNATSGO || Year-Batched Rainfall',
+    batchLabel: 'Plots / Call',
+    defaultBatch: 20,
     defaultD1: '2011-01-01',
     defaultD2: '2026-12-31',
   },
   {
     key: 'usa_npn',
     label: 'USA-NPN',
-    subtitle: 'Standardized: CC0 Phenology Network (7d windows/cycle) -> Phenophases -> gNATSGO Soil -> MRMS/GridMET Rainfall -> Stats',
+    subtitle: 'Async Producer-Consumer: CC0 Phenology (7d windows, auto-skips covered dates) || 25-pt Batched gNATSGO || Year-Batched Rainfall',
     batchLabel: 'Max Obs / 7d Window',
-    defaultBatch: 200,
+    defaultBatch: 500,
     defaultD1: '2025-05-01',
     defaultD2: '2025-09-30',
   },
@@ -1820,9 +1826,10 @@ function initHarvesterDom() {
       <div class="card" id="hv-panel-${s.key}" style="margin-bottom:22px">
         <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
           <div>
-            <h2 style="margin:0;display:flex;align-items:center;gap:10px">
+            <h2 style="margin:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
               ${s.label} Harvester
               <span id="hv-${s.key}-badge" class="badge g-UNKN">IDLE</span>
+              <span id="hv-${s.key}-cov" class="pill" style="font-weight:400">DB: —</span>
             </h2>
             <div id="hv-${s.key}-subtitle" class="muted" style="font-size:12px;margin-top:4px">${s.subtitle}</div>
           </div>
@@ -1978,7 +1985,17 @@ function renderAllHarvesters(allPayload) {
   HV_LAST_STATUS = allPayload;
   updateNavDots(allPayload);
   const srcs = allPayload.sources || {};
-  HV_SOURCES.forEach(s => renderOneHarvester(s.key, srcs[s.key]));
+  const covBySrc = (allPayload.coverage || {}).by_source || {};
+  HV_SOURCES.forEach(s => {
+    renderOneHarvester(s.key, srcs[s.key]);
+    const covEl = document.getElementById(`hv-${s.key}-cov`);
+    const c = covBySrc[s.key];
+    if (covEl) {
+      covEl.textContent = c && c.n_obs
+        ? `In DB: ${c.min_date || '?'} .. ${c.max_date || '?'} (${fmt(c.n_obs, 0)} obs)`
+        : 'In DB: 0 obs';
+    }
+  });
 }
 
 async function loadHarvester() {
@@ -2151,7 +2168,7 @@ def make_handler(
                     return
                 if path == "/api/harvester/all":
                     lines = max(1, min(1000, _int("lines", 120)))
-                    self._send_json(manager.get_all_status(tail_lines=lines))
+                    self._send_json(manager.get_all_status(tail_lines=lines, db=queries.db))
                     return
                 if path == "/api/harvester/status":
                     lines = max(1, min(1000, _int("lines", 160)))

@@ -81,6 +81,137 @@ ORDER BY c.comppct_r DESC, ch.hzdept_r ASC
 """.strip()
 
 
+def build_sda_mukeys_batch_sql(points: list[tuple[int, float, float]]) -> str:
+    """Build a single NRCS SDA SQL query resolving mukeys for up to ~25 (idx, lon, lat) points."""
+    values_sql = ",\n".join(
+        f"({idx}, 'POINT({lon:.6f} {lat:.6f})')" for idx, lon, lat in points
+    )
+    return f"""
+SELECT p.idx, m.mukey
+FROM (VALUES
+{values_sql}
+) AS p(idx, wkt)
+OUTER APPLY SDA_Get_Mukey_from_intersection_with_WktWgs84(p.wkt) AS m
+""".strip()
+
+
+def build_sda_mapunits_batch_sql(mukeys: list[str]) -> str:
+    """Build a single NRCS SDA SQL query fetching dominant component + surface horizon for many mukeys."""
+    quoted = ",".join("'" + str(m).replace("'", "") + "'" for m in mukeys)
+    return f"""
+WITH ranked AS (
+    SELECT
+        m.mukey,
+        m.musym,
+        m.muname,
+        c.compname,
+        c.comppct_r,
+        c.taxorder,
+        c.taxsuborder,
+        c.taxgrtgroup,
+        c.taxclname,
+        c.geomdesc,
+        c.cokey,
+        mu.drclassdcd,
+        mu.hydgrpdcd,
+        mu.flodfreqdcd,
+        mu.pondfreqprs,
+        mu.slopegraddcp,
+        mu.aws025wta,
+        mu.aws0100wta,
+        mu.brockdepmin,
+        mu.wtdepannmin,
+        ch.chkey,
+        ch.sandtotal_r,
+        ch.silttotal_r,
+        ch.claytotal_r,
+        ch.om_r,
+        ch.ph1to1h2o_r,
+        ROW_NUMBER() OVER (PARTITION BY m.mukey ORDER BY c.comppct_r DESC, ch.hzdept_r ASC) AS rn
+    FROM mapunit m
+    LEFT JOIN muaggatt mu ON mu.mukey = m.mukey
+    LEFT JOIN component c ON c.mukey = m.mukey AND c.majcompflag = 'Yes'
+    LEFT JOIN chorizon ch ON ch.cokey = c.cokey
+    WHERE m.mukey IN ({quoted})
+)
+SELECT
+    r.mukey,
+    r.musym,
+    r.muname,
+    r.compname,
+    r.comppct_r,
+    r.taxorder,
+    r.taxsuborder,
+    r.taxgrtgroup,
+    r.taxclname,
+    r.geomdesc,
+    (SELECT TOP 1 pm.pmkind
+     FROM copmgrp pmg
+     INNER JOIN copm pm ON pm.copmgrpkey = pmg.copmgrpkey
+     WHERE pmg.cokey = r.cokey AND pmg.rvindicator = 'Yes') AS pmkind,
+    (SELECT TOP 1 pm.pmorigin
+     FROM copmgrp pmg
+     INNER JOIN copm pm ON pm.copmgrpkey = pmg.copmgrpkey
+     WHERE pmg.cokey = r.cokey AND pmg.rvindicator = 'Yes') AS pmorigin,
+    r.drclassdcd,
+    r.hydgrpdcd,
+    r.flodfreqdcd,
+    r.pondfreqprs,
+    r.slopegraddcp,
+    r.aws025wta,
+    r.aws0100wta,
+    r.brockdepmin,
+    r.wtdepannmin,
+    (SELECT TOP 1 tg.texdesc
+     FROM chtexturegrp tg
+     WHERE tg.chkey = r.chkey AND tg.rvindicator = 'Yes') AS texture_desc,
+    r.sandtotal_r,
+    r.silttotal_r,
+    r.claytotal_r,
+    r.om_r,
+    r.ph1to1h2o_r,
+    (SELECT SUM(f.fragvol_r)
+     FROM chfrags f
+     WHERE f.chkey = r.chkey) AS rock_frag_vol_pct
+FROM ranked r
+WHERE r.rn = 1
+""".strip()
+
+
+def _parse_soil_row(headers: list[str], values: list[Any]) -> dict[str, Any]:
+    raw = dict(zip(headers, values, strict=False))
+    return {
+        "mukey": str(raw["mukey"]),
+        "musym": raw.get("musym"),
+        "muname": raw.get("muname"),
+        "compname": raw.get("compname"),
+        "comppct_r": _to_float(raw.get("comppct_r")),
+        "taxorder": raw.get("taxorder"),
+        "taxsuborder": raw.get("taxsuborder"),
+        "taxgrtgroup": raw.get("taxgrtgroup"),
+        "taxclname": raw.get("taxclname"),
+        "geomdesc": raw.get("geomdesc"),
+        "pmkind": raw.get("pmkind"),
+        "pmorigin": raw.get("pmorigin"),
+        "drclassdcd": raw.get("drclassdcd"),
+        "hydgrpdcd": raw.get("hydgrpdcd"),
+        "flodfreqdcd": raw.get("flodfreqdcd"),
+        "pondfreqprs": _to_float(raw.get("pondfreqprs")),
+        "slope_pct": _to_float(raw.get("slopegraddcp")),
+        "aws_0_25cm": _to_float(raw.get("aws025wta")),
+        "aws_0_100cm": _to_float(raw.get("aws0100wta")),
+        "bedrock_depth_cm": _to_float(raw.get("brockdepmin")),
+        "water_table_depth_cm": _to_float(raw.get("wtdepannmin")),
+        "texture_desc": raw.get("texture_desc"),
+        "sand_pct": _to_float(raw.get("sandtotal_r")),
+        "silt_pct": _to_float(raw.get("silttotal_r")),
+        "clay_pct": _to_float(raw.get("claytotal_r")),
+        "organic_matter_pct": _to_float(raw.get("om_r")),
+        "ph_h2o": _to_float(raw.get("ph1to1h2o_r")),
+        "rock_frag_vol_pct": _to_float(raw.get("rock_frag_vol_pct")),
+    }
+
+
 @dataclass(slots=True)
 class GnatsgoEnrichResult:
     processed: int
@@ -113,9 +244,7 @@ class GnatsgoEnricher:
         )
         self._last_req_ts = 0.0
 
-    def query_point(self, lat: float, lon: float) -> dict[str, Any] | None:
-        """Query NRCS SDA for the gNATSGO mapunit and surface soil properties at (lat, lon)."""
-        sql = build_sda_point_sql(lon=lon, lat=lat)
+    def _post_sda(self, sql: str, *, fmt: str = "JSON+COLUMNNAME") -> list[list[Any]]:
         for attempt in range(self.max_retries):
             elapsed = time.monotonic() - self._last_req_ts
             if elapsed < self.min_interval_s:
@@ -125,7 +254,7 @@ class GnatsgoEnricher:
             try:
                 resp = self._session.post(
                     self.sda_url,
-                    json={"query": sql, "format": "JSON+COLUMNNAME"},
+                    json={"query": sql, "format": fmt},
                     timeout=self.timeout,
                 )
                 if resp.status_code in (429, 500, 502, 503, 504):
@@ -133,47 +262,59 @@ class GnatsgoEnricher:
                     continue
                 resp.raise_for_status()
                 payload = resp.json()
-                table = payload.get("Table")
-                if not table or len(table) < 2:
-                    return None
-                headers = table[0]
-                values = table[1]
-                raw = dict(zip(headers, values))
-                return {
-                    "mukey": str(raw["mukey"]),
-                    "musym": raw.get("musym"),
-                    "muname": raw.get("muname"),
-                    "compname": raw.get("compname"),
-                    "comppct_r": _to_float(raw.get("comppct_r")),
-                    "taxorder": raw.get("taxorder"),
-                    "taxsuborder": raw.get("taxsuborder"),
-                    "taxgrtgroup": raw.get("taxgrtgroup"),
-                    "taxclname": raw.get("taxclname"),
-                    "geomdesc": raw.get("geomdesc"),
-                    "pmkind": raw.get("pmkind"),
-                    "pmorigin": raw.get("pmorigin"),
-                    "drclassdcd": raw.get("drclassdcd"),
-                    "hydgrpdcd": raw.get("hydgrpdcd"),
-                    "flodfreqdcd": raw.get("flodfreqdcd"),
-                    "pondfreqprs": _to_float(raw.get("pondfreqprs")),
-                    "slope_pct": _to_float(raw.get("slopegraddcp")),
-                    "aws_0_25cm": _to_float(raw.get("aws025wta")),
-                    "aws_0_100cm": _to_float(raw.get("aws0100wta")),
-                    "bedrock_depth_cm": _to_float(raw.get("brockdepmin")),
-                    "water_table_depth_cm": _to_float(raw.get("wtdepannmin")),
-                    "texture_desc": raw.get("texture_desc"),
-                    "sand_pct": _to_float(raw.get("sandtotal_r")),
-                    "silt_pct": _to_float(raw.get("silttotal_r")),
-                    "clay_pct": _to_float(raw.get("claytotal_r")),
-                    "organic_matter_pct": _to_float(raw.get("om_r")),
-                    "ph_h2o": _to_float(raw.get("ph1to1h2o_r")),
-                    "rock_frag_vol_pct": _to_float(raw.get("rock_frag_vol_pct")),
-                }
+                return payload.get("Table") or []
             except requests.RequestException:
                 if attempt == self.max_retries - 1:
                     raise
                 time.sleep((2 ** attempt) * 1.5)
-        return None
+        return []
+
+    def query_point(self, lat: float, lon: float) -> dict[str, Any] | None:
+        """Query NRCS SDA for the gNATSGO mapunit and surface soil properties at (lat, lon)."""
+        table = self._post_sda(build_sda_point_sql(lon=lon, lat=lat))
+        if not table or len(table) < 2:
+            return None
+        return _parse_soil_row(table[0], table[1])
+
+    def query_points_batch(
+        self,
+        coords: list[tuple[float, float]],
+        *,
+        known_mukeys: set[str] | None = None,
+    ) -> tuple[dict[tuple[float, float], str | None], dict[str, dict[str, Any]]]:
+        """Resolve mukeys + new mapunit attributes for up to ~25 (lat, lon) pairs in 1–2 SQL POSTs."""
+        if not coords:
+            return ({}, {})
+        pts = [(i, lon, lat) for i, (lat, lon) in enumerate(coords)]
+        table = self._post_sda(build_sda_mukeys_batch_sql(pts), fmt="JSON")
+        mukey_by_coord: dict[tuple[float, float], str | None] = {c: None for c in coords}
+        needed_mukeys: set[str] = set()
+        known = known_mukeys or set()
+        for row in table:
+            if len(row) < 2:
+                continue
+            try:
+                idx = int(row[0])
+            except (TypeError, ValueError):
+                continue
+            mk = str(row[1]).strip() if row[1] not in (None, "") else None
+            if 0 <= idx < len(coords) and mukey_by_coord[coords[idx]] is None:
+                mukey_by_coord[coords[idx]] = mk
+                if mk and mk not in known:
+                    needed_mukeys.add(mk)
+
+        new_soils: dict[str, dict[str, Any]] = {}
+        if needed_mukeys:
+            mu_list = sorted(needed_mukeys)
+            for i in range(0, len(mu_list), 50):
+                chunk = mu_list[i : i + 50]
+                mu_table = self._post_sda(build_sda_mapunits_batch_sql(chunk))
+                if mu_table and len(mu_table) >= 2:
+                    headers = mu_table[0]
+                    for vals in mu_table[1:]:
+                        parsed = _parse_soil_row(headers, vals)
+                        new_soils[parsed["mukey"]] = parsed
+        return (mukey_by_coord, new_soils)
 
     def enrich_batch(
         self,
@@ -181,8 +322,9 @@ class GnatsgoEnricher:
         limit: int = 100,
         include_obscured: bool = False,
         infer_substrate: bool = True,
+        spatial_batch_size: int = 25,
     ) -> GnatsgoEnrichResult:
-        """Enrich up to `limit` unenriched observations with gNATSGO soil records."""
+        """Enrich up to `limit` unenriched observations with gNATSGO soil records (batched SQL)."""
         obscured_filter = "" if include_obscured else "AND o.obscured = 0"
         with self.db.session() as conn:
             rows = conn.execute(
@@ -195,96 +337,175 @@ class GnatsgoEnricher:
                   AND NOT EXISTS (
                       SELECT 1 FROM observation_gnatsgo g WHERE g.inat_id = o.inat_id
                   )
-                ORDER BY o.inat_id ASC
+                ORDER BY o.ingested_at DESC, o.inat_id DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
 
-        processed = 0
+        if not rows:
+            return GnatsgoEnrichResult(0, 0, 0, 0, 0)
+
+        use_batched_sql = (
+            spatial_batch_size > 1
+            and "query_point" not in self.__dict__
+            and type(self).query_point is GnatsgoEnricher.query_point
+        )
+
+        coord_keys = sorted(
+            {
+                (
+                    round(float(r["latitude"]), GNATSGO_COORD_DECIMALS),
+                    round(float(r["longitude"]), GNATSGO_COORD_DECIMALS),
+                )
+                for r in rows
+            }
+        )
+        point_cache: dict[tuple[float, float], str | None] = {}
+        cached_hit_keys: set[tuple[float, float]] = set()
+        soil_by_mukey: dict[str, dict[str, Any]] = {}
+
+        with self.db.session() as conn:
+            for lk, lonk in coord_keys:
+                c = conn.execute(
+                    "SELECT mukey FROM gnatsgo_point_cache WHERE lat_key = ? AND lon_key = ?",
+                    (lk, lonk),
+                ).fetchone()
+                if c is not None:
+                    cached_hit_keys.add((lk, lonk))
+                    point_cache[(lk, lonk)] = c["mukey"]
+
+            known_mukeys = {
+                str(r["mukey"])
+                for r in conn.execute("SELECT mukey FROM gnatsgo_mapunits").fetchall()
+            }
+
+        uncached_keys = [ck for ck in coord_keys if ck not in cached_hit_keys]
+        errors = 0
+        now = utc_now_iso()
+        new_soils_to_persist: dict[str, dict[str, Any]] = {}
+        new_points_to_persist: dict[tuple[float, float], str | None] = {}
+
+        if uncached_keys:
+            if use_batched_sql:
+                for i in range(0, len(uncached_keys), spatial_batch_size):
+                    chunk = uncached_keys[i : i + spatial_batch_size]
+                    try:
+                        mk_map, new_soils = self.query_points_batch(chunk, known_mukeys=known_mukeys)
+                        new_points_to_persist.update(mk_map)
+                        point_cache.update(mk_map)
+                        new_soils_to_persist.update(new_soils)
+                        known_mukeys.update(new_soils.keys())
+                    except (requests.RequestException, ValueError, KeyError) as exc:
+                        logger.warning("gNATSGO batch SQL failed (%d pts), falling back per-point: %s", len(chunk), exc)
+                        for lat_k, lon_k in chunk:
+                            try:
+                                s = self.query_point(lat=lat_k, lon=lon_k)
+                                mk = s["mukey"] if s else None
+                                new_points_to_persist[(lat_k, lon_k)] = mk
+                                point_cache[(lat_k, lon_k)] = mk
+                                if s:
+                                    new_soils_to_persist[s["mukey"]] = s
+                                    known_mukeys.add(s["mukey"])
+                            except (requests.RequestException, ValueError, KeyError) as exc2:
+                                logger.warning("gNATSGO point lookup failed for (%s,%s): %s", lat_k, lon_k, exc2)
+                                errors += 1
+            else:
+                for lat_k, lon_k in uncached_keys:
+                    try:
+                        s = self.query_point(lat=lat_k, lon=lon_k)
+                        mk = s["mukey"] if s else None
+                        new_points_to_persist[(lat_k, lon_k)] = mk
+                        point_cache[(lat_k, lon_k)] = mk
+                        if s:
+                            new_soils_to_persist[s["mukey"]] = s
+                    except (requests.RequestException, ValueError, KeyError) as exc:
+                        logger.warning("gNATSGO lookup failed for (%s,%s): %s", lat_k, lon_k, exc)
+                        errors += 1
+
+        processed = len(rows)
         enriched = 0
         cache_hits = 0
         no_coverage = 0
-        errors = 0
 
-        for row in rows:
-            processed += 1
-            inat_id = int(row["inat_id"])
-            lat = float(row["latitude"])
-            lon = float(row["longitude"])
-            obscured = int(row["obscured"])
-            lat_key = round(lat, GNATSGO_COORD_DECIMALS)
-            lon_key = round(lon, GNATSGO_COORD_DECIMALS)
-            now = utc_now_iso()
-
-            with self.db.session() as conn:
-                cached = conn.execute(
-                    "SELECT mukey FROM gnatsgo_point_cache WHERE lat_key = ? AND lon_key = ?",
-                    (lat_key, lon_key),
-                ).fetchone()
-
-            soil: dict[str, Any] | None = None
-            mukey: str | None = None
-
-            if cached is not None:
-                cache_hits += 1
-                mukey = cached["mukey"]
-                if mukey is not None:
-                    with self.db.session() as conn:
-                        mu_row = conn.execute(
-                            "SELECT * FROM gnatsgo_mapunits WHERE mukey = ?", (mukey,)
-                        ).fetchone()
-                        if mu_row:
-                            soil = dict(mu_row)
-            else:
-                try:
-                    soil = self.query_point(lat=lat, lon=lon)
-                except (requests.RequestException, ValueError, KeyError) as exc:
-                    logger.warning("gNATSGO lookup failed for inat_id=%s: %s", inat_id, exc)
-                    errors += 1
-                    continue
-
-                mukey = soil["mukey"] if soil else None
-                with self.db.session() as conn:
-                    if soil is not None:
-                        conn.execute(
-                            """
-                            INSERT INTO gnatsgo_mapunits (
-                                mukey, musym, muname, compname, comppct_r,
-                                taxorder, taxsuborder, taxgrtgroup, taxclname, geomdesc,
-                                pmkind, pmorigin, drclassdcd, hydgrpdcd, flodfreqdcd,
-                                pondfreqprs, slope_pct, aws_0_25cm, aws_0_100cm,
-                                bedrock_depth_cm, water_table_depth_cm, texture_desc,
-                                sand_pct, silt_pct, clay_pct, organic_matter_pct,
-                                ph_h2o, rock_frag_vol_pct, fetched_at
-                            )
-                            VALUES (
-                                :mukey, :musym, :muname, :compname, :comppct_r,
-                                :taxorder, :taxsuborder, :taxgrtgroup, :taxclname, :geomdesc,
-                                :pmkind, :pmorigin, :drclassdcd, :hydgrpdcd, :flodfreqdcd,
-                                :pondfreqprs, :slope_pct, :aws_0_25cm, :aws_0_100cm,
-                                :bedrock_depth_cm, :water_table_depth_cm, :texture_desc,
-                                :sand_pct, :silt_pct, :clay_pct, :organic_matter_pct,
-                                :ph_h2o, :rock_frag_vol_pct, :fetched_at
-                            )
-                            ON CONFLICT(mukey) DO UPDATE SET
-                                muname = excluded.muname,
-                                texture_desc = excluded.texture_desc,
-                                fetched_at = excluded.fetched_at
-                            """,
-                            {**soil, "fetched_at": now},
-                        )
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO gnatsgo_point_cache (lat_key, lon_key, mukey, fetched_at)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (lat_key, lon_key, mukey, now),
+        with self.db.session() as conn:
+            if new_soils_to_persist:
+                conn.executemany(
+                    """
+                    INSERT INTO gnatsgo_mapunits (
+                        mukey, musym, muname, compname, comppct_r,
+                        taxorder, taxsuborder, taxgrtgroup, taxclname, geomdesc,
+                        pmkind, pmorigin, drclassdcd, hydgrpdcd, flodfreqdcd,
+                        pondfreqprs, slope_pct, aws_0_25cm, aws_0_100cm,
+                        bedrock_depth_cm, water_table_depth_cm, texture_desc,
+                        sand_pct, silt_pct, clay_pct, organic_matter_pct,
+                        ph_h2o, rock_frag_vol_pct, fetched_at
                     )
+                    VALUES (
+                        :mukey, :musym, :muname, :compname, :comppct_r,
+                        :taxorder, :taxsuborder, :taxgrtgroup, :taxclname, :geomdesc,
+                        :pmkind, :pmorigin, :drclassdcd, :hydgrpdcd, :flodfreqdcd,
+                        :pondfreqprs, :slope_pct, :aws_0_25cm, :aws_0_100cm,
+                        :bedrock_depth_cm, :water_table_depth_cm, :texture_desc,
+                        :sand_pct, :silt_pct, :clay_pct, :organic_matter_pct,
+                        :ph_h2o, :rock_frag_vol_pct, :fetched_at
+                    )
+                    ON CONFLICT(mukey) DO UPDATE SET
+                        muname = excluded.muname,
+                        texture_desc = excluded.texture_desc,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    [{**s, "fetched_at": now} for s in new_soils_to_persist.values()],
+                )
+            if new_points_to_persist:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO gnatsgo_point_cache (lat_key, lon_key, mukey, fetched_at) VALUES (?, ?, ?, ?)",
+                    [(lk, lonk, mk, now) for (lk, lonk), mk in new_points_to_persist.items()],
+                )
 
-            status = "ok" if mukey is not None else "no_coverage"
-            with self.db.session() as conn:
-                conn.execute(
+            needed_for_infer = {mk for mk in point_cache.values() if mk}
+            soil_by_mukey.update(new_soils_to_persist)
+            missing_mem = [mk for mk in needed_for_infer if mk not in soil_by_mukey]
+            for i in range(0, len(missing_mem), 200):
+                ch = missing_mem[i : i + 200]
+                qm = ",".join("?" for _ in ch)
+                for mu_row in conn.execute(f"SELECT * FROM gnatsgo_mapunits WHERE mukey IN ({qm})", ch).fetchall():
+                    soil_by_mukey[str(mu_row["mukey"])] = dict(mu_row)
+
+            obs_gnatsgo_rows: list[tuple[Any, ...]] = []
+            sub_rows: list[tuple[Any, ...]] = []
+            for row in rows:
+                inat_id = int(row["inat_id"])
+                lat_k = round(float(row["latitude"]), GNATSGO_COORD_DECIMALS)
+                lon_k = round(float(row["longitude"]), GNATSGO_COORD_DECIMALS)
+                if (lat_k, lon_k) not in point_cache:
+                    continue
+                if (lat_k, lon_k) in cached_hit_keys:
+                    cache_hits += 1
+                mukey = point_cache[(lat_k, lon_k)]
+                status = "ok" if mukey is not None else "no_coverage"
+                obs_gnatsgo_rows.append((inat_id, mukey, int(row["obscured"]), status, now))
+                if mukey is not None:
+                    enriched += 1
+                    soil = soil_by_mukey.get(mukey)
+                    if soil is not None and infer_substrate:
+                        inf = infer_substrate_from_gnatsgo(soil)
+                        sub_rows.append(
+                            (
+                                inat_id,
+                                inf.primary_code.value,
+                                inf.primary_code.group.value,
+                                inf.secondary_code.value if inf.secondary_code else None,
+                                inf.confidence,
+                                inf.rationale,
+                                now,
+                            )
+                        )
+                else:
+                    no_coverage += 1
+
+            if obs_gnatsgo_rows:
+                conn.executemany(
                     """
                     INSERT INTO observation_gnatsgo (
                         inat_id, mukey, is_obscured_coord, status, enriched_at
@@ -295,42 +516,27 @@ class GnatsgoEnricher:
                         status = excluded.status,
                         enriched_at = excluded.enriched_at
                     """,
-                    (inat_id, mukey, obscured, status, now),
+                    obs_gnatsgo_rows,
                 )
-
-                if soil is not None and infer_substrate:
-                    inf = infer_substrate_from_gnatsgo(soil)
-                    conn.execute(
-                        """
-                        INSERT INTO observation_substrates (
-                            inat_id, source, substrate_code, substrate_group,
-                            secondary_code, confidence, model_name, evidence_text,
-                            photo_id, classified_at
-                        )
-                        VALUES (?, 'gnatsgo_inferred', ?, ?, ?, ?, 'gnatsgo-rules-v1', ?, 0, ?)
-                        ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
-                            substrate_code = excluded.substrate_code,
-                            substrate_group = excluded.substrate_group,
-                            secondary_code = excluded.secondary_code,
-                            confidence = excluded.confidence,
-                            evidence_text = excluded.evidence_text,
-                            classified_at = excluded.classified_at
-                        """,
-                        (
-                            inat_id,
-                            inf.primary_code.value,
-                            inf.primary_code.group.value,
-                            inf.secondary_code.value if inf.secondary_code else None,
-                            inf.confidence,
-                            inf.rationale,
-                            now,
-                        ),
+            if sub_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO observation_substrates (
+                        inat_id, source, substrate_code, substrate_group,
+                        secondary_code, confidence, model_name, evidence_text,
+                        photo_id, classified_at
                     )
-
-            if mukey is not None:
-                enriched += 1
-            else:
-                no_coverage += 1
+                    VALUES (?, 'gnatsgo_inferred', ?, ?, ?, ?, 'gnatsgo-rules-v1', ?, 0, ?)
+                    ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
+                        substrate_code = excluded.substrate_code,
+                        substrate_group = excluded.substrate_group,
+                        secondary_code = excluded.secondary_code,
+                        confidence = excluded.confidence,
+                        evidence_text = excluded.evidence_text,
+                        classified_at = excluded.classified_at
+                    """,
+                    sub_rows,
+                )
 
         return GnatsgoEnrichResult(
             processed=processed,

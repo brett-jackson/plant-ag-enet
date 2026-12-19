@@ -510,15 +510,58 @@ class INatIngestor:
                 )
                 break
 
+            ids = [int(r["id"]) for r in results if r.get("id") is not None]
+            existing_count = 0
+            if ids:
+                with self.db.session() as conn:
+                    qmarks = ",".join("?" for _ in ids)
+                    existing_count = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM observations WHERE inat_id IN ({qmarks})",
+                            ids,
+                        ).fetchone()[0]
+                    )
+
             obs_n, photo_n, pheno_n = self.store_observations(results)
             total_fetched += len(results)
-            total_obs += obs_n
+            new_obs_n = max(0, obs_n - existing_count)
+            total_obs += new_obs_n
             total_photos += photo_n
             total_pheno += pheno_n
 
-            ids = [int(r["id"]) for r in results if r.get("id") is not None]
             if ids:
                 last_id = max(ids) if order == "asc" else min(ids)
+
+            # Fast-skip: if an entire full page is already in the DB, check whether a prior
+            # overlapping cursor with identical filters already scanned further in this date band
+            # so we jump directly past the already-harvested block instead of re-fetching pages.
+            if ids and len(results) == per_page and new_obs_n == 0 and order == "desc":
+                page_dates = [str(r.get("observed_on") or "")[:10] for r in results if r.get("observed_on")]
+                if page_dates:
+                    p_min_d, p_max_d = min(page_dates), max(page_dates)
+                    with self.db.session() as conn:
+                        other_cursors = conn.execute(
+                            "SELECT cursor_key, last_inat_id, params_json FROM ingest_cursors WHERE cursor_key != ? AND last_inat_id > 0",
+                            (key,),
+                        ).fetchall()
+                    for oc in other_cursors:
+                        try:
+                            op = json.loads(oc["params_json"] or "{}")
+                        except json.JSONDecodeError:
+                            continue
+                        if (
+                            op.get("place_id") == place_id
+                            and op.get("taxon_id") == taxon_id
+                            and op.get("quality_grade") == quality_grade
+                            and op.get("order") == "desc"
+                            and bool(op.get("term_id") == 12) == phenology_only
+                            and (op.get("user_login") or None) == clean_user
+                        ):
+                            oc_d1 = op.get("d1") or "1900-01-01"
+                            oc_d2 = op.get("d2") or "2999-12-31"
+                            if oc_d1 <= p_min_d and p_max_d <= oc_d2 and int(oc["last_inat_id"]) < last_id:
+                                last_id = int(oc["last_inat_id"])
+                                break
 
             if len(results) < per_page:
                 exhausted = True
@@ -527,7 +570,7 @@ class INatIngestor:
                 cursor_key=key,
                 last_inat_id=last_id,
                 params=base_params,
-                added_observations=obs_n,
+                added_observations=new_obs_n,
                 batches_added=1,
                 status="exhausted" if exhausted else "active",
             )
