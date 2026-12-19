@@ -16,7 +16,6 @@ from plant_ag_enet.ingest.usa_npn import UsaNpnIngestor
 from plant_ag_enet.stats.compute import compute_all_stats
 from plant_ag_enet.taxonomy import SubstrateCode
 from plant_ag_enet.web import (
-    DEFAULT_HARVESTER_CONFIG,
     ExplorerQueries,
     HarvesterController,
     _parse_run_metrics,
@@ -232,9 +231,25 @@ def test_harvester_controller_and_http_endpoints(tmp_path: Path) -> None:
     assert metrics["species_count"] == 5824
 
     ctrl = HarvesterController(db.path, log_file=log_file, pid_file=tmp_path / "test.pid")
-    cmd = ctrl.build_command(dict(DEFAULT_HARVESTER_CONFIG))
+    cmd = ctrl.build_command(ctrl._sanitize_config({"user_login": "@alice_botanist"}))
     assert "--hours" in cmd and "720.0" in cmd
     assert "--rainfall-every" in cmd
+    assert "--user" in cmd and "alice_botanist" in cmd
+
+    # Verify INatIngestor passes user_login to API and includes it in cursor_key
+    from plant_ag_enet.ingest.inat import INatIngestor
+
+    seen_params: dict[str, Any] = {}
+    inat = INatIngestor(db, min_interval_s=0.0)
+
+    def _fake_inat(path: str, params: dict[str, Any]) -> dict[str, Any]:
+        seen_params.update(params)
+        return {"results": []}
+
+    inat._get_json = _fake_inat  # type: ignore[method-assign]
+    ing_res = inat.ingest_batches(user_login="@alice_botanist", max_batches=1)
+    assert seen_params["user_login"] == "alice_botanist"
+    assert ":user=alice_botanist" in ing_res.cursor_key
 
     # Spin up local test HTTP server and verify /api/harvester/status & /api/harvester/stop when idle
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ExplorerQueries(db), ctrl))

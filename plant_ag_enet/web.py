@@ -37,6 +37,7 @@ DEFAULT_HARVESTER_CONFIG: dict[str, Any] = {
     "d1": "2025-05-01",
     "d2": "2025-09-30",
     "state": "",
+    "user_login": "",
     "phenology_only": True,
     "order": "desc",
     "batch_size": 50,
@@ -206,6 +207,9 @@ class HarvesterController:
             cfg["d2"] = str(raw["d2"] or "").strip()[:10]
         if "state" in raw:
             cfg["state"] = str(raw["state"] or "").strip().upper()[:2]
+        if "user_login" in raw:
+            raw_u = str(raw["user_login"] or "").strip().lstrip("@")
+            cfg["user_login"] = re.sub(r"[^A-Za-z0-9_.-]", "", raw_u)[:64]
         if "phenology_only" in raw:
             cfg["phenology_only"] = bool(raw["phenology_only"])
         if "order" in raw and str(raw["order"]) in ("asc", "desc"):
@@ -265,6 +269,8 @@ class HarvesterController:
             cmd.extend(["--d2", str(cfg["d2"])])
         if cfg.get("state"):
             cmd.extend(["--state", str(cfg["state"])])
+        if cfg.get("user_login"):
+            cmd.extend(["--user", str(cfg["user_login"])])
         if cfg.get("phenology_only"):
             cmd.append("--phenology-only")
 
@@ -1470,6 +1476,9 @@ function initHarvesterDom() {
         <label class="hv-field">US State (blank=All)
           <input id="hv-state" type="text" maxlength="2" placeholder="All US" />
         </label>
+        <label class="hv-field">iNat Username (blank=All)
+          <input id="hv-user" type="text" maxlength="64" placeholder="All users" />
+        </label>
         <label class="hv-field">Photo Classifier
           <select id="hv-photo">
             <option value="cnn" selected>cnn (ConvNeXt+DINOv2)</option>
@@ -1553,7 +1562,7 @@ function renderHarvesterStatus(st) {
 
   playBtn.disabled = st.running;
   stopBtn.disabled = !st.running || st.stopping;
-  ['hv-hours','hv-d1','hv-d2','hv-state','hv-photo','hv-batch','hv-rain-every','hv-pheno'].forEach(id => {
+  ['hv-hours','hv-d1','hv-d2','hv-state','hv-user','hv-photo','hv-batch','hv-rain-every','hv-pheno'].forEach(id => {
     const inp = document.getElementById(id);
     if (inp) inp.disabled = st.running;
   });
@@ -1595,6 +1604,7 @@ async function startHarvester() {
     d1: document.getElementById('hv-d1').value.trim(),
     d2: document.getElementById('hv-d2').value.trim(),
     state: document.getElementById('hv-state').value.trim().toUpperCase(),
+    user_login: document.getElementById('hv-user').value.trim().replace(/^@+/, ''),
     photo_provider: document.getElementById('hv-photo').value,
     batch_size: parseInt(document.getElementById('hv-batch').value, 10) || 50,
     enrich_limit: parseInt(document.getElementById('hv-batch').value, 10) || 50,

@@ -415,6 +415,7 @@ class INatIngestor:
         state: str | None = None,
         taxon_id: int = INAT_PLANTAE_TAXON_ID,
         species_name: str | None = None,
+        user_login: str | None = None,
         quality_grade: str = "research",
         d1: str | None = None,
         d2: str | None = None,
@@ -444,9 +445,11 @@ class INatIngestor:
         if order not in ("asc", "desc"):
             raise ValueError("order must be 'asc' or 'desc'")
 
+        clean_user = user_login.strip().lstrip("@") if user_login else None
+        user_part = f":user={clean_user}" if clean_user else ""
         key = cursor_key or (
             f"inat:place={place_id}:taxon={taxon_id}:qg={quality_grade}"
-            f":d1={d1 or '*'}:d2={d2 or '*'}:pheno={int(phenology_only)}:order={order}"
+            f":d1={d1 or '*'}:d2={d2 or '*'}:pheno={int(phenology_only)}:order={order}{user_part}"
         )
 
         if reset_cursor:
@@ -465,6 +468,8 @@ class INatIngestor:
             "order_by": "id",
             "order": order,
         }
+        if clean_user:
+            base_params["user_login"] = clean_user
         if photos_only:
             base_params["photos"] = "true"
         if d1:

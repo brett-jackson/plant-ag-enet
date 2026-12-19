@@ -65,6 +65,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--state", type=str, default=None, help="Optional 2-letter US state code (e.g. CO, CA)")
     p_in.add_argument("--taxon-id", type=int, default=INAT_PLANTAE_TAXON_ID, help="iNat taxon_id (47126 = Plantae)")
     p_in.add_argument("--species", type=str, default=None, help="Optional scientific name to scope ingestion")
+    p_in.add_argument("--user", dest="user_login", type=str, default=None, help="Optional iNaturalist username (user_login) filter")
     p_in.add_argument("--quality-grade", type=str, default="research", choices=["research", "needs_id", "casual"])
     p_in.add_argument("--d1", type=str, default=None, help="Start observed date (YYYY-MM-DD)")
     p_in.add_argument("--d2", type=str, default=None, help="End observed date (YYYY-MM-DD)")
@@ -204,6 +205,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-batches", type=int, default=1)
     p_run.add_argument("--state", type=str, default=None)
     p_run.add_argument("--species", type=str, default=None)
+    p_run.add_argument("--user", dest="user_login", type=str, default=None, help="Optional iNaturalist username filter")
     p_run.add_argument("--phenology-only", action="store_true")
     p_run.add_argument("--order", type=str, default="desc", choices=["asc", "desc"])
     p_run.add_argument("--d1", type=str, default=None)
@@ -225,6 +227,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--state", type=str, default=None)
     p_ov.add_argument("--taxon-id", type=int, default=INAT_PLANTAE_TAXON_ID)
     p_ov.add_argument("--species", type=str, default=None)
+    p_ov.add_argument("--user", dest="user_login", type=str, default=None, help="Optional iNaturalist username (user_login) filter")
     p_ov.add_argument("--phenology-only", action="store_true")
     p_ov.add_argument("--order", type=str, default="desc", choices=["asc", "desc"])
     p_ov.add_argument("--d1", type=str, default=None)
@@ -402,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             state=args.state,
             taxon_id=args.taxon_id,
             species_name=args.species,
+            user_login=args.user_login,
             quality_grade=args.quality_grade,
             d1=args.d1,
             d2=args.d2,
@@ -657,6 +661,7 @@ def main(argv: list[str] | None = None) -> int:
             max_batches=args.max_batches,
             state=args.state,
             species_name=args.species,
+            user_login=args.user_login,
             phenology_only=args.phenology_only,
             order=args.order,
             d1=args.d1,
@@ -699,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
             state=args.state,
             taxon_id=args.taxon_id,
             species_name=args.species,
+            user_login=args.user_login,
             phenology_only=args.phenology_only,
             order=args.order,
             d1=args.d1,

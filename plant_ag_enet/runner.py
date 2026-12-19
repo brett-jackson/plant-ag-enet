@@ -76,6 +76,7 @@ def run_overnight_batches(
     state: str | None = None,
     taxon_id: int = INAT_PLANTAE_TAXON_ID,
     species_name: str | None = None,
+    user_login: str | None = None,
     phenology_only: bool = False,
     order: str = "desc",
     d1: str | None = None,
@@ -132,7 +133,7 @@ def run_overnight_batches(
 
     logger.info(
         "Starting overnight batch runner (pid=%d, hours=%.2f, batch_size=%d, enrich_limit=%d, "
-        "rainfall_every=%d, order=%s, d1=%s, d2=%s, phenology_only=%s, photo_provider=%s, db=%s)",
+        "rainfall_every=%d, order=%s, d1=%s, d2=%s, user=%s, phenology_only=%s, photo_provider=%s, db=%s)",
         os.getpid(),
         hours,
         batch_size,
@@ -141,6 +142,7 @@ def run_overnight_batches(
         order,
         d1 or "*",
         effective_d2,
+        user_login or "*",
         phenology_only,
         photo_provider,
         db.path,
@@ -161,6 +163,7 @@ def run_overnight_batches(
 
             # 1. iNaturalist batch ingest
             ing_obs = 0
+            ing_exhausted = False
             try:
                 ing = ingestor.ingest_batches(
                     batch_size=batch_size,
@@ -169,6 +172,7 @@ def run_overnight_batches(
                     state=state,
                     taxon_id=taxon_id,
                     species_name=species_name,
+                    user_login=user_login,
                     d1=d1,
                     d2=effective_d2,
                     phenology_only=phenology_only,
@@ -176,6 +180,7 @@ def run_overnight_batches(
                     cursor_key=cursor_key,
                 )
                 ing_obs = ing.observations_stored
+                ing_exhausted = ing.exhausted
                 tot_obs += ing_obs
                 logger.info(
                     "[Cycle %d] iNat: +%d obs (+%d photos, +%d phenology, last_id=%d, exhausted=%s)",
@@ -278,6 +283,9 @@ def run_overnight_batches(
                     logger.warning("[Cycle %d] Stats compute error: %s", cycles, exc)
 
             if stop_requested:
+                break
+            if ing_exhausted and (user_login or ing_obs == 0):
+                stop_reason = "cursor_exhausted"
                 break
             if max_cycles is not None and cycles >= max_cycles:
                 stop_reason = "max_cycles"
