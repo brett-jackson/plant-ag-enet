@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from plant_ag_enet.coordinator import weather_cache_size_bytes
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.ingest.coverage import get_db_date_coverage_summary
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
@@ -55,6 +56,21 @@ DEFAULT_HARVESTER_CONFIG: dict[str, Any] = {
 }
 
 SOURCE_DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
+    "coordinated": {
+        **DEFAULT_HARVESTER_CONFIG,
+        "source": "coordinated",
+        "hours": 720.0,
+        "states": "",
+        "start_year": 2018,
+        "end_year": 2025,
+        "sources": ["inaturalist", "seinet", "blm_aim", "usa_npn"],
+        "max_obs_per_year": 5000,
+        "batch_size": 200,
+        "photo_provider": "cnn",
+        "seinet_collid": 102,
+        "phenology_only": True,
+        "prune_rasters": True,
+    },
     "inaturalist": dict(DEFAULT_HARVESTER_CONFIG),
     "seinet": {
         **DEFAULT_HARVESTER_CONFIG,
@@ -94,6 +110,7 @@ SOURCE_DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
 }
 
 HARVESTER_SOURCE_FILES: dict[str, tuple[str, str]] = {
+    "coordinated": ("harvester_coordinated.log", "harvester_coordinated.pid"),
     "inaturalist": ("overnight_summer.log", "overnight_summer.pid"),
     "seinet": ("harvester_seinet.log", "harvester_seinet.pid"),
     "blm_aim": ("harvester_blm_aim.log", "harvester_blm_aim.pid"),
@@ -106,14 +123,18 @@ _RE_START = re.compile(
 _RE_START_HOURS = re.compile(r"hours=([0-9.]+)")
 _RE_START_BASE_SP = re.compile(r"baseline_species=(\d+)")
 _RE_CYCLE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] --- Cycle (\d+) starting ---")
+_RE_COORD_YEAR = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] === Coordinated Year (\d+) ")
 _RE_INGEST_OBS = re.compile(
-    r"\[Cycle \d+\] (?:iNat|SEINet \([^)]+\)|BLM AIM: \d+ plots ->|USA-NPN \([^)]+\)): \+(\d+) obs"
+    r"\[Cycle \d+\] (?:iNat(?: \([^)]+\))?|SEINet \([^)]+\)|BLM AIM(?: \([^)]+\))?: \d+ plots ->|USA-NPN \([^)]+\)): \+(\d+) obs"
 )
 _RE_NOTES = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Notes substrate: (\d+)/")
 _RE_PHOTOS = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Photo substrate \([^)]+\): (\d+)/")
 _RE_GNATSGO = re.compile(r"\[(?:Cycle \d+|Consumer:gNATSGO)\](?: gNATSGO:)? \+(\d+) enriched")
-_RE_RAIN = re.compile(r"\[(?:Cycle \d+|Consumer:Rainfall|Shutdown flush)\] Radar\+GridMET(?: batch)?: \+(\d+) CONUS, \+(\d+) AK/HI/PR")
+_RE_RAIN = re.compile(
+    r"\[(?:Cycle \d+|Consumer:Rainfall|Shutdown flush)\] Radar\+GridMET(?: batch)?(?: \(year=\d+\))?: \+(\d+) CONUS, \+(\d+) AK/HI/PR"
+)
 _RE_STATS = re.compile(r"Stats refreshed: (\d+) species substrate rows, (\d+) rainfall×phenology rows")
+_RE_PRUNE = re.compile(r"\[Prune\] Pruned year (\d+) rasters: (\d+) files, ([0-9.]+) GB freed")
 _RE_PROGRESS = re.compile(
     r"\[Cycle (\d+)\] Progress: total_obs_added=\+(\d+), new_species_added=\+(\d+), db_species=(\d+), db_obs=(\d+)"
 )
@@ -190,6 +211,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     rain_pheno_rows: int | None = None
     last_cycle_at: str | None = None
     stopped_summary: str | None = None
+    current_year: int | None = None
+    pruned_gb: float = 0.0
 
     series_by_cycle: dict[int, dict[str, Any]] = {}
     cur_cycle = 0
@@ -202,6 +225,10 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             last_cycle_at = cur_ts
             cur_cycle = int(m.group(2))
             cycles = max(cycles, cur_cycle)
+        elif m := _RE_COORD_YEAR.match(ln):
+            cur_ts = m.group(1)
+            last_cycle_at = cur_ts
+            current_year = int(m.group(2))
         elif m := _RE_INGEST_OBS.search(ln):
             obs_added += int(m.group(1))
             if cur_cycle > 0 and not has_explicit_progress:
@@ -219,6 +246,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             gnatsgo_enriched += int(m.group(1))
         elif m := _RE_RAIN.search(ln):
             rainfall_enriched += int(m.group(1)) + int(m.group(2))
+        elif m := _RE_PRUNE.search(ln):
+            pruned_gb += float(m.group(3))
         elif m := _RE_STATS.search(ln):
             species_count = int(m.group(1))
             rain_pheno_rows = int(m.group(2))
@@ -235,6 +264,9 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                     }
         elif m := _RE_PROGRESS.search(ln):
             has_explicit_progress = True
+            if len(ln) >= 19 and ln[4] == "-" and ln[7] == "-":
+                cur_ts = ln[:19]
+                last_cycle_at = cur_ts
             c_num = int(m.group(1))
             obs_added = int(m.group(2))
             new_species_added = int(m.group(3))
@@ -268,6 +300,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         "rainfall_enriched": rainfall_enriched,
         "species_count": species_count,
         "rain_pheno_rows": rain_pheno_rows,
+        "current_year": current_year,
+        "pruned_gb": round(pruned_gb, 2),
         "last_cycle_at": last_cycle_at,
         "stopped_summary": stopped_summary,
         "series": ordered_series,
@@ -377,9 +411,79 @@ class HarvesterController:
             cfg["stats_every"] = max(1, min(100, int(raw["stats_every"])))
         if "cycle_sleep" in raw and raw["cycle_sleep"] not in (None, ""):
             cfg["cycle_sleep"] = max(0.5, min(300.0, float(raw["cycle_sleep"])))
+        if "states" in raw:
+            raw_st = str(raw["states"] or "")
+            cleaned_st = [
+                re.sub(r"[^A-Za-z]", "", tok).upper()[:2]
+                for tok in re.split(r"[\s,]+", raw_st.strip())
+                if tok.strip()
+            ]
+            cfg["states"] = ",".join(st for st in cleaned_st if len(st) == 2)
+        if "start_year" in raw and raw["start_year"] not in (None, ""):
+            cfg["start_year"] = max(1900, min(2026, int(raw["start_year"])))
+        if "end_year" in raw and raw["end_year"] not in (None, ""):
+            cfg["end_year"] = max(1900, min(2026, int(raw["end_year"])))
+        if "max_obs_per_year" in raw and raw["max_obs_per_year"] not in (None, ""):
+            cfg["max_obs_per_year"] = max(0, min(5_000_000, int(raw["max_obs_per_year"])))
+        if "prune_rasters" in raw:
+            cfg["prune_rasters"] = bool(raw["prune_rasters"])
+        if raw.get("sources"):
+            valid_src = {"inaturalist", "seinet", "blm_aim", "usa_npn"}
+            if isinstance(raw["sources"], str):
+                cand = [s.strip().lower() for s in raw["sources"].split(",")]
+            elif isinstance(raw["sources"], list):
+                cand = [str(s).strip().lower() for s in raw["sources"]]
+            else:
+                cand = []
+            filtered = [s for s in cand if s in valid_src]
+            if filtered:
+                cfg["sources"] = filtered
         return cfg
 
     def build_command(self, cfg: dict[str, Any]) -> list[str]:
+        if self.source == "coordinated":
+            sources_list = cfg.get("sources") or ["inaturalist", "seinet", "blm_aim", "usa_npn"]
+            cmd = [
+                sys.executable,
+                "-m",
+                "plant_ag_enet.cli",
+                "--db",
+                str(self.db_path),
+                "run-coordinated",
+                "--hours",
+                str(cfg["hours"]),
+                "--start-year",
+                str(cfg.get("start_year", 2018)),
+                "--end-year",
+                str(cfg.get("end_year", 2025)),
+                "--sources",
+                ",".join(sources_list) if isinstance(sources_list, list) else str(sources_list),
+                "--max-obs-per-year",
+                str(cfg.get("max_obs_per_year", 5000)),
+                "--batch-size",
+                str(cfg["batch_size"]),
+                "--photo-provider",
+                str(cfg.get("photo_provider", "cnn")),
+                "--seinet-collid",
+                str(cfg.get("seinet_collid", 102)),
+                "--gnatsgo-interval",
+                str(cfg["gnatsgo_interval"]),
+                "--log-file",
+                str(self.log_file),
+                "--pid-file",
+                str(self.pid_file),
+            ]
+            if cfg.get("states"):
+                cmd.extend(["--states", str(cfg["states"])])
+            if cfg.get("phenology_only"):
+                cmd.append("--phenology-only")
+            if not cfg.get("prune_rasters", True):
+                cmd.append("--no-prune-rasters")
+            caffeinate = shutil.which("caffeinate")
+            if caffeinate:
+                return [caffeinate, "-is", *cmd]
+            return cmd
+
         cmd = [
             sys.executable,
             "-m",
@@ -530,9 +634,12 @@ class MultiSourceHarvesterManager:
     def get_all_status(self, *, tail_lines: int = 120, db: Database | None = None) -> dict[str, Any]:
         statuses = {src: ctrl.get_status(tail_lines=tail_lines) for src, ctrl in self.controllers.items()}
         coverage = get_db_date_coverage_summary(db) if db is not None else {"by_source": {}, "exhausted_ranges": []}
+        cache_dir = (db.path.parent / "weather_rasters") if db is not None else Path("data/weather_rasters")
+        cache_gb = round(weather_cache_size_bytes(cache_dir) / (1024**3), 2)
         return {
             "sources": statuses,
             "coverage": coverage,
+            "weather_cache_gb": cache_gb,
             "any_running": any(s["running"] for s in statuses.values()),
             "any_stopping": any(s["stopping"] for s in statuses.values()),
         }
@@ -1634,14 +1741,22 @@ function fmtDuration(sec) {
 
 function renderLogLine(ln) {
   let cls = '';
-  if (ln.includes('--- Cycle ') || ln.includes('Starting overnight batch runner')) cls = 'ln-cycle';
-  else if (ln.includes('Radar+GridMET') || ln.includes('Stats refreshed')) cls = 'ln-rain';
+  if (ln.includes('--- Cycle ') || ln.includes('=== Coordinated Year ') || ln.includes('Starting overnight batch runner')) cls = 'ln-cycle';
+  else if (ln.includes('Radar+GridMET') || ln.includes('Stats refreshed') || ln.includes('[Prune]')) cls = 'ln-rain';
   else if (ln.includes('[WARNING]') || ln.includes('error')) cls = 'ln-warn';
   else if (ln.includes('Overnight runner stopped') || ln.includes('Shutdown flush') || ln.includes('SIGTERM')) cls = 'ln-stop';
   return `<div class="${cls}">${esc(ln)}</div>`;
 }
 
 const HV_SOURCES = [
+  {
+    key: 'coordinated',
+    label: 'Coordinated (Region × Year)',
+    subtitle: 'Runs all selected sources in lockstep per (Region, Year) chronologically — shares gNATSGO & 1 Radar/GridMET pass per year, caps per-source/year volume, and safely prunes Y-1 rasters.',
+    batchLabel: 'Obs / API Call',
+    defaultBatch: 200,
+    isCoordinated: true,
+  },
   {
     key: 'inaturalist',
     label: 'iNaturalist',
@@ -1681,8 +1796,8 @@ const HV_SOURCES = [
 ];
 
 let HV_FILTER = 'all';
-const HV_AUTO_SCROLL_MAP = { inaturalist: true, seinet: true, blm_aim: true, usa_npn: true };
-const HV_PREV_RUNNING = { inaturalist: false, seinet: false, blm_aim: false, usa_npn: false };
+const HV_AUTO_SCROLL_MAP = { coordinated: true, inaturalist: true, seinet: true, blm_aim: true, usa_npn: true };
+const HV_PREV_RUNNING = { coordinated: false, inaturalist: false, seinet: false, blm_aim: false, usa_npn: false };
 
 function renderProgressChart(srcKey, series, metrics) {
   const m = metrics || {};
@@ -1813,6 +1928,81 @@ function setHarvesterFilter(key) {
   });
 }
 
+function harvesterFieldsHtml(s) {
+  if (s.isCoordinated) {
+    return `
+      <div class="hv-grid">
+        <label class="hv-field">Duration (hours)
+          <input id="hv-${s.key}-hours" type="number" min="0.05" max="2160" step="1" value="720" />
+        </label>
+        <label class="hv-field">Start Year
+          <input id="hv-${s.key}-y0" type="number" min="1900" max="2026" step="1" value="2018" />
+        </label>
+        <label class="hv-field">End Year
+          <input id="hv-${s.key}-y1" type="number" min="1900" max="2026" step="1" value="2025" />
+        </label>
+        <label class="hv-field">States (comma-sep, blank=All US)
+          <input id="hv-${s.key}-states" type="text" placeholder="e.g. CO,NM,UT,AZ" />
+        </label>
+        <label class="hv-field">Max Obs / Source / Year (0=unlim)
+          <input id="hv-${s.key}-maxobs" type="number" min="0" max="5000000" step="500" value="5000" />
+        </label>
+        <label class="hv-field">Photo Classifier
+          <select id="hv-${s.key}-photo">
+            <option value="cnn" selected>cnn (ConvNeXt+DINOv2)</option>
+            <option value="skip">skip</option>
+            <option value="mlx">mlx (Qwen2.5-VL)</option>
+            <option value="auto">auto</option>
+          </select>
+        </label>
+        <label class="hv-field">SEINet Collection
+          <select id="hv-${s.key}-collid">
+            <option value="102" selected>102 — SEINet GenObs (~97k)</option>
+            <option value="1">1 — ASU Herbarium (~69k)</option>
+            <option value="2">2 — ARIZ Herbarium (~55k)</option>
+            <option value="357">357 — BLM New Mexico</option>
+            <option value="480">480 — SW Seed Partnership</option>
+          </select>
+        </label>
+        <label class="hv-field">Obs / API Call
+          <input id="hv-${s.key}-batch" type="number" min="1" max="500" step="10" value="200" />
+        </label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:12px;margin:4px 0 12px;color:var(--text)">
+        <span class="muted" style="font-weight:600">Sources:</span>
+        <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-src-inaturalist" type="checkbox" checked /> iNaturalist</label>
+        <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-src-seinet" type="checkbox" checked /> SEINet</label>
+        <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-src-blm_aim" type="checkbox" checked /> BLM AIM</label>
+        <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-src-usa_npn" type="checkbox" checked /> USA-NPN</label>
+        <span class="muted">|</span>
+        <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-pheno" type="checkbox" checked /> iNat Phenology only</label>
+        <label style="display:inline-flex;align-items:center;gap:5px" title="Deletes Y-1 MRMS/Stage IV/GridMET rasters once Y completes with 0 pending rainfall rows in Y-1 and Y"><input id="hv-${s.key}-prune" type="checkbox" checked /> Prune completed Y-1 weather rasters</label>
+      </div>`;
+  }
+  return `
+    <div class="hv-grid">
+      <label class="hv-field">Duration (hours)
+        <input id="hv-${s.key}-hours" type="number" min="0.05" max="2160" step="1" value="720" />
+      </label>
+      <label class="hv-field">Start Date (d1)
+        <input id="hv-${s.key}-d1" type="text" value="${s.defaultD1}" placeholder="YYYY-MM-DD" />
+      </label>
+      <label class="hv-field">End Date (d2)
+        <input id="hv-${s.key}-d2" type="text" value="${s.defaultD2}" placeholder="YYYY-MM-DD" />
+      </label>
+      <label class="hv-field">US State (blank=All)
+        <input id="hv-${s.key}-state" type="text" maxlength="2" placeholder="All US" />
+      </label>
+      ${sourceSpecificFieldsHtml(s)}
+      <label class="hv-field">${s.batchLabel}
+        <input id="hv-${s.key}-batch" type="number" min="1" max="500" step="5" value="${s.defaultBatch}" />
+      </label>
+      <label class="hv-field">Rainfall Every N Cycles
+        <input id="hv-${s.key}-rain-every" type="number" min="1" max="100" step="1" value="10" />
+      </label>
+    </div>`;
+}
+
 function initHarvesterDom() {
   const el = document.getElementById('tab-harvester');
   if (el.dataset.init) return;
@@ -1834,31 +2024,11 @@ function initHarvesterDom() {
             <div id="hv-${s.key}-subtitle" class="muted" style="font-size:12px;margin-top:4px">${s.subtitle}</div>
           </div>
           <div style="display:flex;gap:10px;align-items:center">
-            <button id="hv-${s.key}-play" class="btn-play" onclick="startHarvester('${s.key}')">&#9654; Start 1-Month Run</button>
+            <button id="hv-${s.key}-play" class="btn-play" onclick="startHarvester('${s.key}')">&#9654; ${s.isCoordinated ? 'Start Coordinated Sweep' : 'Start 1-Month Run'}</button>
             <button id="hv-${s.key}-stop" class="btn-stop" onclick="stopHarvester('${s.key}')" disabled>&#9632; Stop Gracefully</button>
           </div>
         </div>
-        <div class="hv-grid">
-          <label class="hv-field">Duration (hours)
-            <input id="hv-${s.key}-hours" type="number" min="0.05" max="2160" step="1" value="720" />
-          </label>
-          <label class="hv-field">Start Date (d1)
-            <input id="hv-${s.key}-d1" type="text" value="${s.defaultD1}" placeholder="YYYY-MM-DD" />
-          </label>
-          <label class="hv-field">End Date (d2)
-            <input id="hv-${s.key}-d2" type="text" value="${s.defaultD2}" placeholder="YYYY-MM-DD" />
-          </label>
-          <label class="hv-field">US State (blank=All)
-            <input id="hv-${s.key}-state" type="text" maxlength="2" placeholder="All US" />
-          </label>
-          ${sourceSpecificFieldsHtml(s)}
-          <label class="hv-field">${s.batchLabel}
-            <input id="hv-${s.key}-batch" type="number" min="1" max="500" step="5" value="${s.defaultBatch}" />
-          </label>
-          <label class="hv-field">Rainfall Every N Cycles
-            <input id="hv-${s.key}-rain-every" type="number" min="1" max="100" step="1" value="10" />
-          </label>
-        </div>
+        ${harvesterFieldsHtml(s)}
         <div id="hv-${s.key}-error" style="color:#f87171;font-size:12px;margin-bottom:8px;display:none"></div>
 
         <div class="kpis" style="margin-bottom:14px">
@@ -1867,7 +2037,7 @@ function initHarvesterDom() {
           <div class="kpi"><div class="lbl">Total Obs Added</div><div class="val" style="color:#6ee7b7" id="hv-${s.key}-k-obs">+0</div><div class="sub" id="hv-${s.key}-k-notes">0 notes</div></div>
           <div class="kpi"><div class="lbl">New Species Added</div><div class="val" style="color:#7dd3fc" id="hv-${s.key}-k-newspp">+0</div><div class="sub" id="hv-${s.key}-k-species">—</div></div>
           <div class="kpi"><div class="lbl">gNATSGO Soil</div><div class="val" id="hv-${s.key}-k-soil">+0</div><div class="sub" id="hv-${s.key}-k-photos">NRCS SDA</div></div>
-          <div class="kpi"><div class="lbl">Rainfall Enriched</div><div class="val" id="hv-${s.key}-k-rain">+0</div><div class="sub">MRMS/Stage IV + GridMET</div></div>
+          <div class="kpi"><div class="lbl">Rainfall Enriched</div><div class="val" id="hv-${s.key}-k-rain">+0</div><div class="sub" id="hv-${s.key}-k-rainsub">MRMS/Stage IV + GridMET</div></div>
         </div>
 
         <div class="hv-split">
@@ -1950,7 +2120,10 @@ function renderOneHarvester(srcKey, st) {
   // Always reset Start / Stop buttons and inputs cleanly whenever a run completes or stops
   playBtn.disabled = isRunning;
   stopBtn.disabled = !isRunning || Boolean(st.stopping);
-  ['hours','d1','d2','state','user','photo','pheno','collid','npnsp','batch','rain-every'].forEach(sfx => {
+  [
+    'hours','d1','d2','state','user','photo','pheno','collid','npnsp','batch','rain-every',
+    'y0','y1','states','maxobs','prune','src-inaturalist','src-seinet','src-blm_aim','src-usa_npn'
+  ].forEach(sfx => {
     const inp = document.getElementById(`hv-${srcKey}-${sfx}`);
     if (inp) inp.disabled = isRunning;
   });
@@ -1962,14 +2135,24 @@ function renderOneHarvester(srcKey, st) {
   document.getElementById(`hv-${srcKey}-k-elapsed`).textContent = isRunning ? fmtDuration(st.elapsed_seconds) : (m.stopped_summary ? 'Finished' : 'Idle');
   document.getElementById(`hv-${srcKey}-k-pid`).textContent = st.pid ? `PID ${st.pid}` : (st.started_at ? `Last: ${st.started_at}` : 'No active PID');
   document.getElementById(`hv-${srcKey}-k-cycles`).textContent = fmt(m.cycles || 0, 0);
-  document.getElementById(`hv-${srcKey}-k-last`).textContent = m.last_cycle_at ? `Last cycle: ${m.last_cycle_at}` : '—';
+  document.getElementById(`hv-${srcKey}-k-last`).textContent = m.current_year
+    ? `Year ${m.current_year}${m.last_cycle_at ? ' · ' + m.last_cycle_at.slice(11) : ''}`
+    : (m.last_cycle_at ? `Last cycle: ${m.last_cycle_at}` : '—');
   document.getElementById(`hv-${srcKey}-k-obs`).textContent = '+' + fmt(m.obs_added || 0, 0);
   document.getElementById(`hv-${srcKey}-k-notes`).textContent = `${fmt(m.notes_classified || 0, 0)} notes classified`;
   document.getElementById(`hv-${srcKey}-k-newspp`).textContent = '+' + fmt(m.new_species_added || 0, 0);
   document.getElementById(`hv-${srcKey}-k-species`).textContent = m.species_count ? `${fmt(m.species_count,0)} DB species` : '—';
   document.getElementById(`hv-${srcKey}-k-soil`).textContent = '+' + fmt(m.gnatsgo_enriched || 0, 0);
-  document.getElementById(`hv-${srcKey}-k-photos`).textContent = srcKey === 'inaturalist' ? `+${fmt(m.photos_classified || 0, 0)} CNN photos` : 'NRCS SDA enriched';
+  document.getElementById(`hv-${srcKey}-k-photos`).textContent = (srcKey === 'inaturalist' || srcKey === 'coordinated')
+    ? `+${fmt(m.photos_classified || 0, 0)} CNN photos`
+    : 'NRCS SDA enriched';
   document.getElementById(`hv-${srcKey}-k-rain`).textContent = '+' + fmt(m.rainfall_enriched || 0, 0);
+  const rainSubEl = document.getElementById(`hv-${srcKey}-k-rainsub`);
+  if (rainSubEl) {
+    rainSubEl.textContent = (srcKey === 'coordinated' && m.pruned_gb > 0)
+      ? `Pruned ${fmt(m.pruned_gb, 2)} GB rasters`
+      : 'MRMS/Stage IV + GridMET';
+  }
   document.getElementById(`hv-${srcKey}-logfile`).textContent = st.log_file || '—';
 
   const logEl = document.getElementById(`hv-${srcKey}-log`);
@@ -1986,11 +2169,17 @@ function renderAllHarvesters(allPayload) {
   updateNavDots(allPayload);
   const srcs = allPayload.sources || {};
   const covBySrc = (allPayload.coverage || {}).by_source || {};
+  const cacheGb = allPayload.weather_cache_gb;
   HV_SOURCES.forEach(s => {
     renderOneHarvester(s.key, srcs[s.key]);
     const covEl = document.getElementById(`hv-${s.key}-cov`);
-    const c = covBySrc[s.key];
-    if (covEl) {
+    if (!covEl) return;
+    if (s.key === 'coordinated') {
+      const m = (srcs[s.key] || {}).metrics || {};
+      const yrTxt = m.current_year ? `Active Year: ${m.current_year} · ` : '';
+      covEl.textContent = `${yrTxt}Weather Cache: ${cacheGb != null ? fmt(cacheGb, 2) + ' GB' : '—'}`;
+    } else {
+      const c = covBySrc[s.key];
       covEl.textContent = c && c.n_obs
         ? `In DB: ${c.min_date || '?'} .. ${c.max_date || '?'} (${fmt(c.n_obs, 0)} obs)`
         : 'In DB: 0 obs';
@@ -2011,25 +2200,50 @@ async function loadHarvester() {
 async function startHarvester(srcKey) {
   const errEl = document.getElementById(`hv-${srcKey}-error`);
   if (errEl) errEl.style.display = 'none';
-  const batchVal = parseInt(document.getElementById(`hv-${srcKey}-batch`).value, 10) || 50;
-  const payload = {
-    source: srcKey,
-    hours: parseFloat(document.getElementById(`hv-${srcKey}-hours`).value) || 720,
-    d1: document.getElementById(`hv-${srcKey}-d1`).value.trim(),
-    d2: document.getElementById(`hv-${srcKey}-d2`).value.trim(),
-    state: document.getElementById(`hv-${srcKey}-state`).value.trim().toUpperCase(),
-    batch_size: batchVal,
-    enrich_limit: srcKey === 'blm_aim' ? Math.max(150, batchVal * 20) : batchVal,
-    rainfall_every: parseInt(document.getElementById(`hv-${srcKey}-rain-every`).value, 10) || 10,
-  };
-  if (srcKey === 'inaturalist') {
-    payload.user_login = document.getElementById(`hv-${srcKey}-user`).value.trim().replace(/^@+/, '');
-    payload.photo_provider = document.getElementById(`hv-${srcKey}-photo`).value;
-    payload.phenology_only = document.getElementById(`hv-${srcKey}-pheno`).checked;
-  } else if (srcKey === 'seinet') {
-    payload.seinet_collid = parseInt(document.getElementById(`hv-${srcKey}-collid`).value, 10) || 102;
-  } else if (srcKey === 'usa_npn') {
-    payload.npn_species_ids = document.getElementById(`hv-${srcKey}-npnsp`).value.trim();
+  const batchVal = parseInt(document.getElementById(`hv-${srcKey}-batch`).value, 10) || 200;
+  let payload;
+  if (srcKey === 'coordinated') {
+    const chosenSources = ['inaturalist', 'seinet', 'blm_aim', 'usa_npn'].filter(
+      k => document.getElementById(`hv-${srcKey}-src-${k}`)?.checked
+    );
+    if (!chosenSources.length) {
+      if (errEl) { errEl.style.display = ''; errEl.textContent = 'Select at least one data source.'; }
+      return;
+    }
+    payload = {
+      source: 'coordinated',
+      hours: parseFloat(document.getElementById(`hv-${srcKey}-hours`).value) || 720,
+      start_year: parseInt(document.getElementById(`hv-${srcKey}-y0`).value, 10) || 2018,
+      end_year: parseInt(document.getElementById(`hv-${srcKey}-y1`).value, 10) || 2025,
+      states: document.getElementById(`hv-${srcKey}-states`).value.trim().toUpperCase(),
+      max_obs_per_year: Math.max(0, parseInt(document.getElementById(`hv-${srcKey}-maxobs`).value, 10) || 0),
+      batch_size: batchVal,
+      photo_provider: document.getElementById(`hv-${srcKey}-photo`).value,
+      seinet_collid: parseInt(document.getElementById(`hv-${srcKey}-collid`).value, 10) || 102,
+      sources: chosenSources,
+      phenology_only: document.getElementById(`hv-${srcKey}-pheno`).checked,
+      prune_rasters: document.getElementById(`hv-${srcKey}-prune`).checked,
+    };
+  } else {
+    payload = {
+      source: srcKey,
+      hours: parseFloat(document.getElementById(`hv-${srcKey}-hours`).value) || 720,
+      d1: document.getElementById(`hv-${srcKey}-d1`).value.trim(),
+      d2: document.getElementById(`hv-${srcKey}-d2`).value.trim(),
+      state: document.getElementById(`hv-${srcKey}-state`).value.trim().toUpperCase(),
+      batch_size: batchVal,
+      enrich_limit: srcKey === 'blm_aim' ? Math.max(150, batchVal * 20) : batchVal,
+      rainfall_every: parseInt(document.getElementById(`hv-${srcKey}-rain-every`).value, 10) || 10,
+    };
+    if (srcKey === 'inaturalist') {
+      payload.user_login = document.getElementById(`hv-${srcKey}-user`).value.trim().replace(/^@+/, '');
+      payload.photo_provider = document.getElementById(`hv-${srcKey}-photo`).value;
+      payload.phenology_only = document.getElementById(`hv-${srcKey}-pheno`).checked;
+    } else if (srcKey === 'seinet') {
+      payload.seinet_collid = parseInt(document.getElementById(`hv-${srcKey}-collid`).value, 10) || 102;
+    } else if (srcKey === 'usa_npn') {
+      payload.npn_species_ids = document.getElementById(`hv-${srcKey}-npnsp`).value.trim();
+    }
   }
   try {
     const st = await api('/api/harvester/start', {

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from plant_ag_enet import __version__
 from plant_ag_enet.config import DEFAULT_DB_PATH, INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
+from plant_ag_enet.coordinator import run_coordinated_sweep
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
 from plant_ag_enet.export import EXPORTABLE_RELATIONS, export_relation
@@ -252,6 +253,41 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--stats-every", type=int, default=2, help="Refresh species stats every N cycles")
     p_ov.add_argument("--log-file", type=Path, default=Path("data/overnight.log"))
     p_ov.add_argument("--pid-file", type=Path, default=Path("data/overnight.pid"))
+
+    # run-coordinated
+    p_co = sub.add_parser(
+        "run-coordinated",
+        help="Run coordinated Region × Year multi-source sweep sharing gNATSGO & weather rasters with safe rolling pruning",
+    )
+    p_co.add_argument("--hours", type=float, default=720.0, help="Duration in hours before stopping cleanly (0 = unlimited)")
+    p_co.add_argument("--states", type=str, default=None, help="Optional comma-separated 2-letter US states (blank = All US)")
+    p_co.add_argument("--start-year", type=int, default=2018, help="First year to harvest chronologically")
+    p_co.add_argument("--end-year", type=int, default=2025, help="Last year to harvest chronologically")
+    p_co.add_argument(
+        "--sources",
+        type=str,
+        default="inaturalist,seinet,blm_aim,usa_npn",
+        help="Comma-separated sources to run in lockstep per (Region, Year)",
+    )
+    p_co.add_argument(
+        "--max-obs-per-year",
+        type=int,
+        default=5000,
+        help="Cap observations per source per year so iNat doesn't block fast sources (0 = unlimited)",
+    )
+    p_co.add_argument("--batch-size", type=int, default=200, help="Records per API request (iNat max 200)")
+    p_co.add_argument(
+        "--photo-provider",
+        type=str,
+        default="cnn",
+        choices=["auto", "cnn", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"],
+    )
+    p_co.add_argument("--seinet-collid", type=int, default=102, help="SEINet collection ID")
+    p_co.add_argument("--phenology-only", action="store_true", help="Restrict iNat to observations with phenology annotations")
+    p_co.add_argument("--gnatsgo-interval", type=float, default=0.45)
+    p_co.add_argument("--no-prune-rasters", action="store_true", help="Keep all downloaded weather rasters on disk")
+    p_co.add_argument("--log-file", type=Path, default=Path("data/harvester_coordinated.log"))
+    p_co.add_argument("--pid-file", type=Path, default=Path("data/harvester_coordinated.pid"))
 
     # status
     p_status = sub.add_parser("status", help="Show database counts, cursors, and substrate coverage")
@@ -763,6 +799,32 @@ def main(argv: list[str] | None = None) -> int:
             gnatsgo_interval_s=args.gnatsgo_interval,
             rainfall_every_n_cycles=args.rainfall_every,
             stats_every_n_cycles=args.stats_every,
+            log_file=args.log_file,
+            pid_file=args.pid_file,
+        )
+        return 0
+
+    if args.command == "run-coordinated":
+        state_list = (
+            [s.strip().upper() for s in args.states.split(",") if s.strip()]
+            if args.states
+            else None
+        )
+        source_list = [s.strip().lower() for s in args.sources.split(",") if s.strip()]
+        run_coordinated_sweep(
+            db,
+            states=state_list,
+            start_year=args.start_year,
+            end_year=args.end_year,
+            sources=source_list,
+            hours=args.hours,
+            max_obs_per_source_per_year=args.max_obs_per_year,
+            batch_size=args.batch_size,
+            photo_provider=args.photo_provider,
+            phenology_only=args.phenology_only,
+            seinet_collid=args.seinet_collid,
+            gnatsgo_interval_s=args.gnatsgo_interval,
+            prune_rasters=not args.no_prune_rasters,
             log_file=args.log_file,
             pid_file=args.pid_file,
         )

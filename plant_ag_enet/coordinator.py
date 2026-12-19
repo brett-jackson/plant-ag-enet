@@ -1,0 +1,661 @@
+"""Spatio-temporal coordinated harvester (Region × Year) with rolling weather raster pruning.
+
+Runs all selected observation sources (iNaturalist, SEINet, BLM AIM, USA-NPN)
+together for each `(region/state, year)` window chronologically (`start_year ->
+end_year`) so that:
+  1. All 4 sources share the same local gNATSGO mapunit/point cache in each region.
+  2. All 4 sources share a single year-targeted MRMS/Stage IV + GridMET rainfall
+     decode pass per year (zero redundant GRIB2 decoding).
+  3. An optional `max_obs_per_source_per_year` cap prevents mega-volume sources
+     (iNat) from stalling faster sources for days while preserving exact cursors.
+  4. Once year `Y` finishes rainfall enrichment (and 0 pending rainfall rows remain
+     in `Y-1` or `Y`), year `Y-1`'s cached weather rasters can be pruned safely,
+     capping disk usage at ~2 years of rasters (~5–7 GB) across multi-decade sweeps.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from plant_ag_enet.config import INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
+from plant_ag_enet.db.schema import Database
+from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
+from plant_ag_enet.enrich.radar_weather import DEFAULT_RASTER_CACHE_DIR, RadarGridmetEnricher
+from plant_ag_enet.ingest.blm_aim import BlmAimIngestor
+from plant_ag_enet.ingest.coverage import (
+    make_scope_key,
+    record_covered_range,
+    subtract_covered_ranges,
+)
+from plant_ag_enet.ingest.inat import INatIngestor
+from plant_ag_enet.ingest.seinet import SEINetIngestor
+from plant_ag_enet.ingest.usa_npn import UsaNpnIngestor
+from plant_ag_enet.runner import (
+    SUPPORTED_HARVEST_SOURCES,
+    _count_db_species_and_obs,
+    _try_file_lock,
+)
+from plant_ag_enet.stats.compute import compute_all_stats
+from plant_ag_enet.substrate.notes import classify_notes_batch
+from plant_ag_enet.substrate.vision import classify_photos_batch, get_photo_classifier
+
+
+@dataclass(slots=True)
+class CoordinatedSummary:
+    years_completed: int
+    cycles_completed: int
+    total_obs_ingested: int
+    total_notes_classified: int
+    total_photos_classified: int
+    total_gnatsgo_enriched: int
+    total_rainfall_enriched: int
+    files_pruned: int
+    bytes_freed: int
+    elapsed_seconds: float
+    stop_reason: str
+
+
+def _configure_coord_logger(log_file: Path | None) -> logging.Logger:
+    logger = logging.getLogger("plant_ag_enet.coordinated")
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(formatter)
+    logger.addHandler(sh)
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setFormatter(formatter)
+        logger.addHandler(fh)
+    return logger
+
+
+def weather_cache_size_bytes(cache_dir: Path = DEFAULT_RASTER_CACHE_DIR) -> int:
+    """Return total size in bytes of cached weather rasters."""
+    if not cache_dir.exists():
+        return 0
+    total = 0
+    for p in cache_dir.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def prune_weather_rasters_for_year(
+    cache_dir: Path,
+    year: int,
+) -> tuple[int, int]:
+    """Delete cached MRMS / Stage IV / GridMET raster files strictly belonging to `year`."""
+    if not cache_dir.exists():
+        return (0, 0)
+    yr_s = str(year)
+    # Match YYYYMMDD date stamps in radar filenames or _YYYY.nc in GridMET filenames
+    radar_re = re.compile(rf"(?:^|[_\-\.]){yr_s}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+    gridmet_re = re.compile(rf"_{yr_s}\.nc$")
+
+    deleted = 0
+    freed = 0
+    for p in cache_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        name = p.name
+        if radar_re.search(name) or gridmet_re.search(name):
+            try:
+                sz = p.stat().st_size
+                p.unlink()
+                deleted += 1
+                freed += sz
+            except OSError:
+                pass
+    return (deleted, freed)
+
+
+def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
+    if not years:
+        return 0
+    yr_strs = [str(y) for y in years]
+    qm = ",".join("?" for _ in yr_strs)
+    with db.session() as conn:
+        return int(
+            conn.execute(
+                f"""
+                SELECT COUNT(*) FROM observations o
+                WHERE o.latitude IS NOT NULL
+                  AND o.longitude IS NOT NULL
+                  AND o.observed_on IS NOT NULL
+                  AND substr(o.observed_on, 1, 4) IN ({qm})
+                  AND NOT EXISTS (
+                      SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id
+                  )
+                """,
+                yr_strs,
+            ).fetchone()[0]
+        )
+
+
+def run_coordinated_sweep(
+    db: Database,
+    *,
+    states: list[str] | None = None,
+    start_year: int = 2018,
+    end_year: int = 2025,
+    sources: list[str] | None = None,
+    hours: float = 720.0,
+    max_obs_per_source_per_year: int = 5000,
+    batch_size: int = 200,
+    photo_provider: str = "cnn",
+    phenology_only: bool = True,
+    seinet_collid: int = 102,
+    gnatsgo_interval_s: float = 0.45,
+    prune_rasters: bool = True,
+    weather_cache_dir: Path = DEFAULT_RASTER_CACHE_DIR,
+    log_file: Path | None = None,
+    pid_file: Path | None = None,
+) -> CoordinatedSummary:
+    """Run all selected harvesters in lockstep per `(Region, Year)` with rolling raster pruning."""
+    db.init_db()
+    logger = _configure_coord_logger(log_file)
+
+    selected_sources = [
+        s.strip().lower()
+        for s in (sources or list(SUPPORTED_HARVEST_SOURCES))
+        if s.strip().lower() in SUPPORTED_HARVEST_SOURCES
+    ]
+    if not selected_sources:
+        raise ValueError("At least one valid source must be selected.")
+
+    clean_states: list[str | None]
+    if states:
+        parsed = [st.strip().upper()[:2] for st in states if st.strip()]
+        clean_states = parsed if parsed else [None]
+    else:
+        clean_states = [None]
+
+    y0 = min(int(start_year), int(end_year))
+    y1 = max(int(start_year), int(end_year))
+    years = list(range(y0, y1 + 1))
+
+    stop_event = threading.Event()
+    sweep_done = threading.Event()
+    work_available = threading.Event()
+    counters_lock = threading.Lock()
+    stop_reason = "completed"
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal stop_reason
+        sig_name = signal.Signals(signum).name
+        logger.info("Received %s; stopping coordinated sweep cleanly...", sig_name)
+        stop_reason = f"signal:{sig_name}"
+        stop_event.set()
+        work_available.set()
+
+    prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
+    if pid_file is not None:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    start_ts = time.monotonic()
+    deadline = start_ts + max(0.0, hours * 3600.0)
+    today_limit = date.today() - timedelta(days=2)
+
+    photo_clf = (
+        None
+        if ("inaturalist" not in selected_sources or photo_provider == "skip")
+        else get_photo_classifier(photo_provider)
+    )
+    baseline_species, _ = _count_db_species_and_obs(db)
+
+    totals = {
+        "years": 0,
+        "cycles": 0,
+        "obs": 0,
+        "notes": 0,
+        "photos": 0,
+        "gnatsgo": 0,
+        "rain": 0,
+        "pruned_files": 0,
+        "pruned_bytes": 0,
+    }
+
+    region_label = ",".join(s or "ALL_US" for s in clean_states)
+    logger.info(
+        "Starting overnight batch runner (mode=coordinated, source=coordinated, pid=%d, hours=%.2f, "
+        "regions=%s, years=%d..%d, sources=%s, max_obs_per_year=%d, prune_rasters=%s, "
+        "photo_provider=%s, baseline_species=%d, cache_gb=%.2f, db=%s)",
+        os.getpid(),
+        hours,
+        region_label,
+        y0,
+        y1,
+        ",".join(selected_sources),
+        max_obs_per_source_per_year,
+        prune_rasters,
+        photo_provider,
+        baseline_species,
+        weather_cache_size_bytes(weather_cache_dir) / (1024**3),
+        db.path,
+    )
+
+    rain_lock_path = db.path.parent / "rainfall.lock"
+    stats_lock_path = db.path.parent / "stats.lock"
+
+    # Background Consumer 1: ML Worker (Notes ML + Photo CNN)
+    def _ml_consumer() -> None:
+        ml_batch = max(200, batch_size)
+        while not stop_event.is_set():
+            was_done = sweep_done.is_set()
+            did = False
+            try:
+                n_proc, n_cls = classify_notes_batch(db, limit=ml_batch * 2)
+                if n_cls > 0:
+                    did = True
+                    with counters_lock:
+                        totals["notes"] += n_cls
+                    logger.info("[Consumer:ML] Notes substrate: %d/%d classified", n_cls, n_proc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Consumer:ML] Notes error: %s", exc)
+            if stop_event.is_set():
+                break
+            if photo_clf is not None:
+                try:
+                    p_att, p_ok = classify_photos_batch(db, photo_clf, limit=ml_batch)
+                    if p_att > 0:
+                        did = True
+                        with counters_lock:
+                            totals["photos"] += p_ok
+                        logger.info(
+                            "[Consumer:ML] Photo substrate (%s): %d/%d classified",
+                            photo_clf.model_name,
+                            p_ok,
+                            p_att,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[Consumer:ML] Photo error: %s", exc)
+            if was_done or (not did and sweep_done.is_set()):
+                break
+            if not did:
+                work_available.wait(timeout=3.0)
+
+    # Background Consumer 2: 25-pt Batched gNATSGO Soil Worker
+    def _gnatsgo_consumer() -> None:
+        enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
+        soil_batch = max(200, batch_size)
+        while not stop_event.is_set():
+            was_done = sweep_done.is_set()
+            did = False
+            try:
+                g_res = enricher.enrich_batch(limit=soil_batch, spatial_batch_size=25)
+                if g_res.processed > 0:
+                    did = True
+                    with counters_lock:
+                        totals["gnatsgo"] += g_res.enriched
+                    logger.info(
+                        "[Consumer:gNATSGO] +%d enriched (%d cache hits, %d no_cov, %d errors)",
+                        g_res.enriched,
+                        g_res.cache_hits,
+                        g_res.no_coverage,
+                        g_res.errors,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[Consumer:gNATSGO] Error: %s", exc)
+            if was_done or (not did and sweep_done.is_set()):
+                break
+            if not did:
+                work_available.wait(timeout=3.0)
+
+    def _emit_progress(cycle_num: int) -> None:
+        try:
+            cur_sp, cur_obs = _count_db_species_and_obs(db)
+            new_sp = max(0, cur_sp - baseline_species)
+            with counters_lock:
+                obs_tot = totals["obs"]
+            logger.info(
+                "[Cycle %d] Progress: total_obs_added=+%d, new_species_added=+%d, db_species=%d, db_obs=%d",
+                cycle_num,
+                obs_tot,
+                new_sp,
+                cur_sp,
+                cur_obs,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[Cycle %d] Progress metric error: %s", cycle_num, exc)
+
+    def _harvest_one_source_slice(src: str, state: str | None, yr_d1: str, yr_d2: str) -> None:
+        scope = make_scope_key(
+            src,
+            state=state,
+            phenology_only=phenology_only if src == "inaturalist" else False,
+            seinet_collid=seinet_collid if src == "seinet" else None,
+        )
+        gaps = subtract_covered_ranges(db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2)
+        if not gaps:
+            logger.info("[Coord %s %s %s..%s] Already covered in DB — skipping.", src, state or "US", yr_d1, yr_d2)
+            return
+
+        src_ingested_in_year = 0
+        cap = max_obs_per_source_per_year if max_obs_per_source_per_year > 0 else None
+
+        inat = INatIngestor(db) if src == "inaturalist" else None
+        seinet = SEINetIngestor(db) if src == "seinet" else None
+        aim = BlmAimIngestor(db) if src == "blm_aim" else None
+        npn = UsaNpnIngestor(db) if src == "usa_npn" else None
+
+        for gap_d1, gap_d2 in gaps:
+            if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
+                break
+            if cap is not None and src_ingested_in_year >= cap:
+                break
+
+            npn_cur = date.fromisoformat(gap_d1) if src == "usa_npn" else None
+            npn_end = date.fromisoformat(gap_d2) if src == "usa_npn" else None
+            gap_obs = 0
+
+            while not stop_event.is_set():
+                if hours > 0 and time.monotonic() >= deadline:
+                    break
+                if cap is not None and src_ingested_in_year >= cap:
+                    logger.info(
+                        "[Coord %s %s %s..%s] Reached per-year cap (%d obs); cursor saved.",
+                        src, state or "US", yr_d1, yr_d2, cap,
+                    )
+                    break
+
+                with counters_lock:
+                    totals["cycles"] += 1
+                    c_num = totals["cycles"]
+
+                rem = (cap - src_ingested_in_year) if cap is not None else batch_size
+                ing_obs = 0
+                exhausted = False
+                try:
+                    if src == "inaturalist" and inat is not None:
+                        take = min(200, max(1, min(batch_size, rem)))
+                        r = inat.ingest_batches(
+                            batch_size=take,
+                            max_batches=1,
+                            place_id=INAT_US_PLACE_ID,
+                            state=state,
+                            taxon_id=INAT_PLANTAE_TAXON_ID,
+                            d1=gap_d1,
+                            d2=gap_d2,
+                            phenology_only=phenology_only,
+                            order="desc",
+                        )
+                        ing_obs = r.observations_stored
+                        exhausted = r.exhausted
+                        logger.info(
+                            "[Cycle %d] iNat (%s %s..%s): +%d obs (+%d photos, last_id=%d, exhausted=%s)",
+                            c_num, state or "US", gap_d1, gap_d2, r.observations_stored, r.photos_stored, r.last_inat_id, r.exhausted,
+                        )
+                    elif src == "seinet" and seinet is not None:
+                        take = min(300, max(1, min(batch_size, rem)))
+                        r_s = seinet.ingest_collection(
+                            collid=seinet_collid,
+                            d1=gap_d1,
+                            d2=gap_d2,
+                            state=state,
+                            page_size=take,
+                            max_records=take,
+                        )
+                        ing_obs = r_s.observations_stored
+                        exhausted = r_s.exhausted
+                        logger.info(
+                            "[Cycle %d] SEINet (collid=%d %s %s..%s): +%d obs (%d USDA, offset=%d, exhausted=%s)",
+                            c_num, seinet_collid, state or "US", gap_d1, gap_d2, r_s.observations_stored, r_s.species_matched, r_s.next_offset, r_s.exhausted,
+                        )
+                    elif src == "blm_aim" and aim is not None:
+                        plots_take = min(25, max(1, batch_size // 10))
+                        r_a = aim.ingest_plots(
+                            state=state,
+                            d1=gap_d1,
+                            d2=gap_d2,
+                            page_size=plots_take,
+                            max_plots=plots_take,
+                        )
+                        ing_obs = r_a.observations_stored
+                        exhausted = r_a.exhausted
+                        logger.info(
+                            "[Cycle %d] BLM AIM (%s %s..%s): %d plots -> +%d obs (offset=%d, exhausted=%s)",
+                            c_num, state or "US", gap_d1, gap_d2, r_a.records_fetched, r_a.observations_stored, r_a.next_offset, r_a.exhausted,
+                        )
+                    elif src == "usa_npn" and npn is not None and npn_cur is not None and npn_end is not None:
+                        if npn_cur > npn_end:
+                            exhausted = True
+                        else:
+                            w_start = npn_cur
+                            w_end = min(npn_end, w_start + timedelta(days=6))
+                            r_n = npn.ingest_range(
+                                d1=w_start.isoformat(),
+                                d2=w_end.isoformat(),
+                                state=state,
+                                max_observations=max(1, min(500, rem)),
+                            )
+                            ing_obs = r_n.observations_stored
+                            record_covered_range(
+                                db,
+                                data_source=src,
+                                scope_key=scope,
+                                d1=w_start.isoformat(),
+                                d2=w_end.isoformat(),
+                                obs_count=ing_obs,
+                                status="exhausted",
+                            )
+                            npn_cur = w_end + timedelta(days=1)
+                            exhausted = npn_cur > npn_end
+                            logger.info(
+                                "[Cycle %d] USA-NPN (%s %s..%s): +%d obs (+%d phenology, exhausted=%s)",
+                                c_num, state or "US", w_start.isoformat(), w_end.isoformat(), r_n.observations_stored, r_n.phenology_stored, exhausted,
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[Cycle %d] %s error (%s %s..%s): %s", c_num, src, state or "US", gap_d1, gap_d2, exc)
+                    stop_event.wait(timeout=3.0)
+                    continue
+
+                src_ingested_in_year += ing_obs
+                gap_obs += ing_obs
+                with counters_lock:
+                    totals["obs"] += ing_obs
+                work_available.set()
+                _emit_progress(c_num)
+
+                if exhausted:
+                    if src != "usa_npn":
+                        record_covered_range(
+                            db,
+                            data_source=src,
+                            scope_key=scope,
+                            d1=gap_d1,
+                            d2=gap_d2,
+                            obs_count=gap_obs,
+                            status="exhausted",
+                        )
+                    break
+                stop_event.wait(timeout=1.2)
+
+    consumers = [
+        threading.Thread(target=_ml_consumer, name="coord-ml-consumer", daemon=True),
+        threading.Thread(target=_gnatsgo_consumer, name="coord-gnatsgo-consumer", daemon=True),
+    ]
+    for w in consumers:
+        w.start()
+
+    radar = RadarGridmetEnricher(db, cache_dir=weather_cache_dir)
+
+    try:
+        for yr in years:
+            if stop_event.is_set():
+                break
+            if hours > 0 and time.monotonic() >= deadline:
+                stop_reason = "time_limit"
+                break
+
+            yr_start_d = date(yr, 1, 1)
+            yr_end_d = min(date(yr, 12, 31), today_limit)
+            if yr_start_d > yr_end_d:
+                continue
+            yr_d1 = yr_start_d.isoformat()
+            yr_d2 = yr_end_d.isoformat()
+
+            logger.info("=== Coordinated Year %d (%s..%s) starting across regions=[%s] sources=[%s] ===", yr, yr_d1, yr_d2, region_label, ",".join(selected_sources))
+
+            for st in clean_states:
+                if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
+                    break
+                # Launch all selected sources in parallel for this (Region, Year)
+                prod_threads = [
+                    threading.Thread(
+                        target=_harvest_one_source_slice,
+                        args=(src, st, yr_d1, yr_d2),
+                        name=f"coord-{src}-{st or 'US'}-{yr}",
+                    )
+                    for src in selected_sources
+                ]
+                for pt in prod_threads:
+                    pt.start()
+                for pt in prod_threads:
+                    pt.join()
+
+            if stop_event.is_set():
+                break
+
+            # Single shared year-targeted Rainfall + GridMET pass for ALL 4 sources in `yr`!
+            with _try_file_lock(rain_lock_path) as got_rain_lock:
+                if got_rain_lock:
+                    try:
+                        r_res = radar.enrich_batch(limit=50_000, target_year=yr, group_by_year=False)
+                        added_r = r_res.conus_enriched + r_res.non_conus_enriched
+                        with counters_lock:
+                            totals["rain"] += added_r
+                        logger.info(
+                            "[Consumer:Rainfall] Radar+GridMET batch (year=%d): +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
+                            yr,
+                            r_res.conus_enriched,
+                            r_res.non_conus_enriched,
+                            r_res.radar_days_downloaded,
+                            r_res.radar_days_cached,
+                            r_res.gridmet_files_downloaded,
+                            r_res.errors,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[Consumer:Rainfall] Year %d error: %s", yr, exc)
+
+            # Refresh species stats at end of year
+            with _try_file_lock(stats_lock_path) as got_stats_lock:
+                if got_stats_lock:
+                    try:
+                        s_res = compute_all_stats(db)
+                        logger.info(
+                            "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
+                            s_res.species_substrate_rows,
+                            s_res.species_rainfall_phenology_rows,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[Consumer:Stats] Error: %s", exc)
+
+            with counters_lock:
+                totals["years"] += 1
+
+            # Safe rolling pruning: after Year `yr` is rainfall-enriched, we can prune `yr - 1`
+            # ONLY if 0 pending rainfall rows remain in `yr - 1` AND `yr` (since `yr` needed `yr - 1` lookback,
+            # and `yr + 1` will only look back into `yr`!).
+            if prune_rasters and yr > y0:
+                prune_yr = yr - 1
+                pending_prev = _count_pending_rainfall_for_years(db, [prune_yr, yr])
+                if pending_prev == 0:
+                    n_del, b_freed = prune_weather_rasters_for_year(weather_cache_dir, prune_yr)
+                    with counters_lock:
+                        totals["pruned_files"] += n_del
+                        totals["pruned_bytes"] += b_freed
+                    rem_gb = weather_cache_size_bytes(weather_cache_dir) / (1024**3)
+                    logger.info(
+                        "[Prune] Pruned year %d rasters: %d files, %.2f GB freed (weather cache now %.2f GB)",
+                        prune_yr,
+                        n_del,
+                        b_freed / (1024**3),
+                        rem_gb,
+                    )
+                else:
+                    logger.info(
+                        "[Prune] Kept year %d rasters (%d pending rainfall obs remain in %d/%d).",
+                        prune_yr,
+                        pending_prev,
+                        prune_yr,
+                        yr,
+                    )
+
+        sweep_done.set()
+        work_available.set()
+        for w in consumers:
+            w.join(timeout=180.0 if not stop_event.is_set() else 20.0)
+
+        # Final stats refresh on exit
+        if totals["cycles"] > 0:
+            with _try_file_lock(stats_lock_path) as got_stats_lock:
+                if got_stats_lock:
+                    try:
+                        s_res = compute_all_stats(db)
+                        logger.info(
+                            "[Shutdown flush] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
+                            s_res.species_substrate_rows,
+                            s_res.species_rainfall_phenology_rows,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Final stats error: %s", exc)
+    finally:
+        stop_event.set()
+        sweep_done.set()
+        work_available.set()
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if pid_file is not None and pid_file.exists():
+            try:
+                pid_file.unlink()
+            except OSError:
+                pass
+
+    elapsed = time.monotonic() - start_ts
+    logger.info(
+        "Overnight runner stopped (%s): %d cycles (%d years) in %.1f min | "
+        "+%d obs, +%d notes, +%d photos, +%d gNATSGO, +%d rainfall | pruned %.2f GB",
+        stop_reason,
+        totals["cycles"],
+        totals["years"],
+        elapsed / 60.0,
+        totals["obs"],
+        totals["notes"],
+        totals["photos"],
+        totals["gnatsgo"],
+        totals["rain"],
+        totals["pruned_bytes"] / (1024**3),
+    )
+    return CoordinatedSummary(
+        years_completed=totals["years"],
+        cycles_completed=totals["cycles"],
+        total_obs_ingested=totals["obs"],
+        total_notes_classified=totals["notes"],
+        total_photos_classified=totals["photos"],
+        total_gnatsgo_enriched=totals["gnatsgo"],
+        total_rainfall_enriched=totals["rain"],
+        files_pruned=totals["pruned_files"],
+        bytes_freed=totals["pruned_bytes"],
+        elapsed_seconds=round(elapsed, 2),
+        stop_reason=stop_reason,
+    )

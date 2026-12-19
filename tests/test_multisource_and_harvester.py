@@ -268,12 +268,20 @@ def test_harvester_controller_and_http_endpoints(tmp_path: Path) -> None:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/harvester/all") as resp:
             assert resp.status == 200
             all_data = json.loads(resp.read().decode("utf-8"))
-            assert set(all_data["sources"].keys()) == {"inaturalist", "seinet", "blm_aim", "usa_npn"}
+            assert set(all_data["sources"].keys()) == {
+                "coordinated",
+                "inaturalist",
+                "seinet",
+                "blm_aim",
+                "usa_npn",
+            }
+            assert "weather_cache_gb" in all_data
             assert all_data["any_running"] is False
 
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
             html = resp.read().decode("utf-8")
             assert "Start 1-Month Run" in html
+            assert "Start Coordinated Sweep" in html
             assert "Run Progress Graph" in html
             assert "SEINet" in html and "BLM AIM" in html and "USA-NPN" in html
     finally:
@@ -508,3 +516,77 @@ def test_date_coverage_gap_subtraction_and_batched_gnatsgo(tmp_path: Path) -> No
             assert second is False
     with _try_file_lock(lock_file) as after:
         assert after is True
+
+
+def test_coordinated_pruning_command_and_metrics(tmp_path: Path) -> None:
+    """Verify safe year-strict weather raster pruning, coordinated CLI builder, and log metrics."""
+    from plant_ag_enet.coordinator import (
+        prune_weather_rasters_for_year,
+        weather_cache_size_bytes,
+    )
+
+    cache_dir = tmp_path / "weather_rasters"
+    (cache_dir / "mrms_aws_24h" / "CONUS").mkdir(parents=True)
+    (cache_dir / "stage4_24h").mkdir(parents=True)
+    (cache_dir / "gridmet").mkdir(parents=True)
+
+    f_2018_mrms = cache_dir / "mrms_aws_24h" / "CONUS" / "MultiSensor_QPE_24H_Pass2_00.00_20180704-120000.grib2.gz"
+    f_2018_st4 = cache_dir / "stage4_24h" / "st4_2018070412.24h.grib2"
+    f_2018_gm = cache_dir / "gridmet" / "tmmx_2018.nc"
+    f_2019_mrms = cache_dir / "mrms_aws_24h" / "CONUS" / "MultiSensor_QPE_24H_Pass2_00.00_20190704-120000.grib2.gz"
+    f_2019_gm = cache_dir / "gridmet" / "tmmx_2019.nc"
+
+    for f in (f_2018_mrms, f_2018_st4, f_2018_gm, f_2019_mrms, f_2019_gm):
+        f.write_bytes(b"x" * 1024)
+
+    assert weather_cache_size_bytes(cache_dir) == 5 * 1024
+    deleted, freed = prune_weather_rasters_for_year(cache_dir, 2018)
+    assert deleted == 3
+    assert freed == 3 * 1024
+    assert not f_2018_mrms.exists()
+    assert not f_2018_st4.exists()
+    assert not f_2018_gm.exists()
+    assert f_2019_mrms.exists()
+    assert f_2019_gm.exists()
+    assert weather_cache_size_bytes(cache_dir) == 2 * 1024
+
+    # Verify HarvesterController builds run-coordinated command cleanly
+    ctrl = HarvesterController(tmp_path / "coord.db", source="coordinated")
+    cfg = ctrl._sanitize_config(
+        {
+            "states": "co, nm, az",
+            "start_year": 2019,
+            "end_year": 2022,
+            "sources": ["inaturalist", "seinet", "blm_aim"],
+            "max_obs_per_year": 2500,
+            "prune_rasters": False,
+        }
+    )
+    assert cfg["states"] == "CO,NM,AZ"
+    cmd = ctrl.build_command(cfg)
+    assert "run-coordinated" in cmd
+    assert "--states" in cmd and "CO,NM,AZ" in cmd
+    assert "--start-year" in cmd and "2019" in cmd
+    assert "--end-year" in cmd and "2022" in cmd
+    assert "--sources" in cmd and "inaturalist,seinet,blm_aim" in cmd
+    assert "--max-obs-per-year" in cmd and "2500" in cmd
+    assert "--no-prune-rasters" in cmd
+
+    # Verify coordinated log lines parse into live metrics & chart series
+    m = _parse_run_metrics(
+        [
+            "2026-12-19 16:00:00 [INFO] Starting overnight batch runner (mode=coordinated, source=coordinated, pid=42, hours=720.00, regions=CO,NM, years=2018..2020, baseline_species=11915)",
+            "2026-12-19 16:00:01 [INFO] === Coordinated Year 2019 (2019-01-01..2019-12-31) starting across regions=[CO,NM] sources=[inaturalist,seinet] ===",
+            "2026-12-19 16:00:05 [INFO] [Cycle 1] iNat (CO 2019-01-01..2019-12-31): +200 obs (+350 photos, last_id=999, exhausted=False)",
+            "2026-12-19 16:00:06 [INFO] [Cycle 2] BLM AIM (CO 2019-01-01..2019-12-31): 20 plots -> +340 obs (offset=20, exhausted=False)",
+            "2026-12-19 16:00:07 [INFO] [Cycle 2] Progress: total_obs_added=+540, new_species_added=+19, db_species=11934, db_obs=146540",
+            "2026-12-19 16:01:00 [INFO] [Consumer:Rainfall] Radar+GridMET batch (year=2019): +520 CONUS, +0 AK/HI/PR (radar dl=2 cached=363, gridmet dl=0, err=0)",
+            "2026-12-19 16:01:05 [INFO] [Prune] Pruned year 2018 rasters: 367 files, 2.45 GB freed (weather cache now 3.10 GB)",
+        ]
+    )
+    assert m["current_year"] == 2019
+    assert m["obs_added"] == 540
+    assert m["new_species_added"] == 19
+    assert m["rainfall_enriched"] == 520
+    assert m["pruned_gb"] == 2.45
+    assert len(m["series"]) == 2
