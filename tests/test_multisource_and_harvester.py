@@ -558,8 +558,45 @@ def test_coordinated_pruning_command_and_metrics(tmp_path: Path) -> None:
     assert f_2019_gm.exists()
     assert weather_cache_size_bytes(cache_dir) == 2 * 1024
 
-    # Verify HarvesterController builds run-coordinated command cleanly
-    ctrl = HarvesterController(tmp_path / "coord.db", source="coordinated")
+    # Verify HarvesterController builds run-coordinated command cleanly (explicit + auto + nationwide)
+    coord_db = Database(tmp_path / "coord.db")
+    _seed_species(coord_db)
+    now = utc_now_iso()
+    with coord_db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on, state_code, data_source, ingested_at
+            ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2024-06-01', ?, 'inaturalist', ?)
+            """,
+            [(1, "https://x/1", "CA", now), (2, "https://x/2", "CA", now), (3, "https://x/3", "CO", now)],
+        )
+    from plant_ag_enet.coordinator import plan_auto_states
+
+    auto_order = plan_auto_states(coord_db)
+    assert len(auto_order) == 51
+    assert auto_order[-1] == "CA"  # most sampled state goes last
+    assert auto_order[-2] == "CO"
+    assert auto_order[0] == "AK"  # 0-obs states come first alphabetically
+
+    # Verify SEINet translates 2-letter state code -> full state name for Symbiota stateProvince
+    seen_seinet: dict[str, Any] = {}
+    sei = SEINetIngestor(coord_db, min_interval_s=0.0)
+
+    def _fake_seinet(path: str, params: dict[str, Any]) -> dict[str, Any]:
+        seen_seinet.update(params)
+        return {"endOfRecords": True, "results": []}
+
+    sei._get_json = _fake_seinet  # type: ignore[method-assign]
+    sei.ingest_collection(collid=102, state="AZ", max_records=10)
+    assert seen_seinet["stateProvince"] == "Arizona"
+
+    ctrl = HarvesterController(coord_db.path, source="coordinated")
+    cmd_auto = ctrl.build_command(ctrl._sanitize_config({"states": "", "auto_states": True}))
+    assert "--states" not in cmd_auto and "--no-auto-states" not in cmd_auto
+    cmd_all_us = ctrl.build_command(ctrl._sanitize_config({"states": "", "auto_states": False}))
+    assert "--no-auto-states" in cmd_all_us
+
     cfg = ctrl._sanitize_config(
         {
             "states": "co, nm, az",

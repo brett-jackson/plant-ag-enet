@@ -26,6 +26,10 @@ US_STATE_NAME_TO_CODE: dict[str, str] = {
     "puerto rico": "PR", "virgin islands": "VI", "guam": "GU",
 }
 VALID_US_STATE_CODES: frozenset[str] = frozenset(US_STATE_NAME_TO_CODE.values())
+US_STATE_CODE_TO_NAME: dict[str, str] = {
+    code: ("District of Columbia" if code == "DC" else name.title())
+    for name, code in US_STATE_NAME_TO_CODE.items()
+}
 
 _ISO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 _PHENO_RULES: tuple[tuple[re.Pattern[str], PhenologyStage, str], ...] = (

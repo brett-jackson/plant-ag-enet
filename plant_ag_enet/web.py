@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from plant_ag_enet.coordinator import weather_cache_size_bytes
+from plant_ag_enet.coordinator import plan_auto_states, weather_cache_size_bytes
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.ingest.coverage import get_db_date_coverage_summary
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
@@ -62,6 +62,7 @@ SOURCE_DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
         "source": "coordinated",
         "hours": 720.0,
         "states": "",
+        "auto_states": True,
         "start_year": 2018,
         "end_year": 2025,
         "sources": ["inaturalist", "seinet", "blm_aim", "usa_npn"],
@@ -495,6 +496,8 @@ class HarvesterController:
             cfg["max_obs_per_year"] = max(0, min(5_000_000, int(raw["max_obs_per_year"])))
         if "prune_rasters" in raw:
             cfg["prune_rasters"] = bool(raw["prune_rasters"])
+        if "auto_states" in raw:
+            cfg["auto_states"] = bool(raw["auto_states"])
         if raw.get("sources"):
             valid_src = {"inaturalist", "seinet", "blm_aim", "usa_npn"}
             if isinstance(raw["sources"], str):
@@ -543,6 +546,8 @@ class HarvesterController:
             ]
             if cfg.get("states"):
                 cmd.extend(["--states", str(cfg["states"])])
+            elif not cfg.get("auto_states", True):
+                cmd.append("--no-auto-states")
             if cfg.get("phenology_only"):
                 cmd.append("--phenology-only")
             if not cfg.get("prune_rasters", True):
@@ -704,10 +709,12 @@ class MultiSourceHarvesterManager:
         coverage = get_db_date_coverage_summary(db) if db is not None else {"by_source": {}, "exhausted_ranges": []}
         cache_dir = (db.path.parent / "weather_rasters") if db is not None else Path("data/weather_rasters")
         cache_gb = round(weather_cache_size_bytes(cache_dir) / (1024**3), 2)
+        auto_order = plan_auto_states(db) if db is not None else []
         return {
             "sources": statuses,
             "coverage": coverage,
             "weather_cache_gb": cache_gb,
+            "auto_state_order": auto_order,
             "any_running": any(s["running"] for s in statuses.values()),
             "any_stopping": any(s["stopping"] for s in statuses.values()),
         }
@@ -1930,11 +1937,26 @@ function getDesiredRegionInfo(srcKey, st) {
   if (srcKey === 'coordinated') {
     const rawStates = (document.getElementById('hv-coordinated-states')?.value || '').trim().toUpperCase();
     const parsed = rawStates ? rawStates.split(/[\\s,]+/).map(s => s.replace(/[^A-Z]/g, '').slice(0, 2)).filter(s => s.length === 2) : [];
+    const autoStates = document.getElementById('hv-coordinated-autostates')?.checked ?? true;
     const y0 = document.getElementById('hv-coordinated-y0')?.value || '2018';
     const y1 = document.getElementById('hv-coordinated-y1')?.value || '2025';
     const chosen = ['inaturalist', 'seinet', 'blm_aim', 'usa_npn']
       .filter(k => document.getElementById(`hv-coordinated-src-${k}`)?.checked)
       .map(k => srcNames[k]);
+    const autoOrder = HV_LAST_STATUS?.auto_state_order || [];
+    if (!parsed.length && autoStates && autoOrder.length) {
+      const firstSt = autoOrder[0];
+      const firstName = US_MAP_DATA?.states?.[firstSt]?.name || firstSt;
+      return {
+        active: [firstSt],
+        planned: autoOrder.slice(1),
+        completed: [],
+        regionTitle: `Auto Next: ${firstName} (1/${autoOrder.length})`,
+        dataLbl: `${y0}–${y1} · ${chosen.join(' + ') || 'No sources'}`,
+        isRunning: false,
+        statusTag: 'AUTO QUEUE',
+      };
+    }
     const active = parsed.length ? parsed : ['ALL_US'];
     const regionTitle = active[0] === 'ALL_US'
       ? 'All US'
@@ -1988,6 +2010,13 @@ function renderHarvestMap(srcKey, st) {
       activePaths.push(
         `<path d="${s.d}" fill="${isAllUs ? 'rgba(52,211,153,0.18)' : 'rgba(52,211,153,0.34)'}" stroke="#34d399" stroke-width="${isAllUs ? '1.6' : '3.2'}" stroke-linejoin="round" />`
       );
+      if (!isAllUs && (s.bbox[2] - s.bbox[0] < 18 || s.bbox[3] - s.bbox[1] < 18)) {
+        const sx = ((s.bbox[0] + s.bbox[2]) / 2).toFixed(1);
+        const sy = ((s.bbox[1] + s.bbox[3]) / 2).toFixed(1);
+        activePaths.push(
+          `<circle cx="${sx}" cy="${sy}" r="11" fill="rgba(52,211,153,0.26)" stroke="#34d399" stroke-width="2.4" />`
+        );
+      }
     } else if (doneSet.has(code)) {
       donePaths.push(
         `<path d="${s.d}" fill="rgba(16,185,129,0.20)" stroke="#10b981" stroke-width="1.5" stroke-linejoin="round" />`
@@ -2210,8 +2239,8 @@ function harvesterFieldsHtml(s) {
         <label class="hv-field">End Year
           <input id="hv-${s.key}-y1" type="number" min="1900" max="2026" step="1" value="2025" />
         </label>
-        <label class="hv-field">States (comma-sep, blank=All US)
-          <input id="hv-${s.key}-states" type="text" placeholder="e.g. CO,NM,UT,AZ" />
+        <label class="hv-field">States (blank=Auto)
+          <input id="hv-${s.key}-states" type="text" placeholder="Auto or CO,NM,UT,AZ" />
         </label>
         <label class="hv-field">Max Obs / Source / Year (0=unlim)
           <input id="hv-${s.key}-maxobs" type="number" min="0" max="5000000" step="500" value="5000" />
@@ -2244,6 +2273,7 @@ function harvesterFieldsHtml(s) {
         <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-src-blm_aim" type="checkbox" checked /> BLM AIM</label>
         <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-src-usa_npn" type="checkbox" checked /> USA-NPN</label>
         <span class="muted">|</span>
+        <label style="display:inline-flex;align-items:center;gap:5px" title="When States is blank, automatically steps through all 51 US states (least-sampled in DB first) so all sources share the same state and year"><input id="hv-${s.key}-autostates" type="checkbox" checked /> Auto state-by-state</label>
         <label style="display:inline-flex;align-items:center;gap:5px"><input id="hv-${s.key}-pheno" type="checkbox" checked /> iNat Phenology only</label>
         <label style="display:inline-flex;align-items:center;gap:5px" title="Deletes Y-1 MRMS/Stage IV/GridMET rasters once Y completes with 0 pending rainfall rows in Y-1 and Y"><input id="hv-${s.key}-prune" type="checkbox" checked /> Prune completed Y-1 weather rasters</label>
       </div>`;
@@ -2348,7 +2378,7 @@ function initHarvesterDom() {
     const chk = document.getElementById(`hv-${s.key}-autoscroll`);
     if (chk) chk.onchange = e => { HV_AUTO_SCROLL_MAP[s.key] = e.target.checked; };
     const previewInputs = s.isCoordinated
-      ? ['states', 'y0', 'y1', 'src-inaturalist', 'src-seinet', 'src-blm_aim', 'src-usa_npn']
+      ? ['states', 'autostates', 'y0', 'y1', 'src-inaturalist', 'src-seinet', 'src-blm_aim', 'src-usa_npn']
       : ['state', 'd1', 'd2'];
     previewInputs.forEach(sfx => {
       const inp = document.getElementById(`hv-${s.key}-${sfx}`);
@@ -2414,7 +2444,7 @@ function renderOneHarvester(srcKey, st) {
   stopBtn.disabled = !isRunning || Boolean(st.stopping);
   [
     'hours','d1','d2','state','user','photo','pheno','collid','npnsp','batch','rain-every',
-    'y0','y1','states','maxobs','prune','src-inaturalist','src-seinet','src-blm_aim','src-usa_npn'
+    'y0','y1','states','autostates','maxobs','prune','src-inaturalist','src-seinet','src-blm_aim','src-usa_npn'
   ].forEach(sfx => {
     const inp = document.getElementById(`hv-${srcKey}-${sfx}`);
     if (inp) inp.disabled = isRunning;
@@ -2511,6 +2541,7 @@ async function startHarvester(srcKey) {
       start_year: parseInt(document.getElementById(`hv-${srcKey}-y0`).value, 10) || 2018,
       end_year: parseInt(document.getElementById(`hv-${srcKey}-y1`).value, 10) || 2025,
       states: document.getElementById(`hv-${srcKey}-states`).value.trim().toUpperCase(),
+      auto_states: document.getElementById(`hv-${srcKey}-autostates`).checked,
       max_obs_per_year: Math.max(0, parseInt(document.getElementById(`hv-${srcKey}-maxobs`).value, 10) || 0),
       batch_size: batchVal,
       photo_provider: document.getElementById(`hv-${srcKey}-photo`).value,

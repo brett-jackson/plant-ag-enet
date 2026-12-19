@@ -27,7 +27,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from plant_ag_enet.config import INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID
+from plant_ag_enet.config import INAT_PLANTAE_TAXON_ID, INAT_US_PLACE_ID, US_STATE_INAT_PLACE_IDS
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
 from plant_ag_enet.enrich.radar_weather import DEFAULT_RASTER_CACHE_DIR, RadarGridmetEnricher
@@ -149,10 +149,31 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
         )
 
 
+def plan_auto_states(db: Database) -> list[str]:
+    """Return all 51 US states (+DC) ordered from fewest to most observations in the DB."""
+    db.init_db()
+    with db.session() as conn:
+        counts = dict(
+            conn.execute(
+                """
+                SELECT state_code, COUNT(*)
+                FROM observations
+                WHERE state_code IS NOT NULL AND state_code != ''
+                GROUP BY state_code
+                """
+            ).fetchall()
+        )
+    return sorted(
+        US_STATE_INAT_PLACE_IDS.keys(),
+        key=lambda st: (int(counts.get(st, 0)), st),
+    )
+
+
 def run_coordinated_sweep(
     db: Database,
     *,
     states: list[str] | None = None,
+    auto_states: bool = True,
     start_year: int = 2018,
     end_year: int = 2025,
     sources: list[str] | None = None,
@@ -181,11 +202,27 @@ def run_coordinated_sweep(
         raise ValueError("At least one valid source must be selected.")
 
     clean_states: list[str | None]
+    state_mode = "explicit"
     if states:
-        parsed = [st.strip().upper()[:2] for st in states if st.strip()]
-        clean_states = parsed if parsed else [None]
+        parsed = [
+            st.strip().upper()[:2]
+            for st in states
+            if st.strip() and st.strip().upper()[:2] in US_STATE_INAT_PLACE_IDS
+        ]
+        if parsed:
+            clean_states = parsed
+        elif auto_states:
+            clean_states = list(plan_auto_states(db))
+            state_mode = "auto_least_sampled"
+        else:
+            clean_states = [None]
+            state_mode = "all_us"
+    elif auto_states:
+        clean_states = list(plan_auto_states(db))
+        state_mode = "auto_least_sampled"
     else:
         clean_states = [None]
+        state_mode = "all_us"
 
     y0 = min(int(start_year), int(end_year))
     y1 = max(int(start_year), int(end_year))
@@ -237,9 +274,10 @@ def run_coordinated_sweep(
 
     region_label = ",".join(s or "ALL_US" for s in clean_states)
     logger.info(
-        "Starting overnight batch runner (mode=coordinated, source=coordinated, pid=%d, hours=%.2f, "
+        "Starting overnight batch runner (mode=coordinated, source=coordinated, state_mode=%s, pid=%d, hours=%.2f, "
         "regions=%s, years=%d..%d, sources=%s, max_obs_per_year=%d, prune_rasters=%s, "
         "photo_provider=%s, baseline_species=%d, cache_gb=%.2f, db=%s)",
+        state_mode,
         os.getpid(),
         hours,
         region_label,
@@ -540,6 +578,43 @@ def run_coordinated_sweep(
                     pt.start()
                 for pt in prod_threads:
                     pt.join()
+
+                # Mid-year incremental rainfall & stats flush when sweeping many states in one year
+                if (
+                    not stop_event.is_set()
+                    and len(clean_states) > 1
+                    and _count_pending_rainfall_for_years(db, [yr]) >= 2500
+                ):
+                    with _try_file_lock(rain_lock_path) as got_rain_lock:
+                        if got_rain_lock:
+                            try:
+                                r_mid = radar.enrich_batch(limit=15_000, target_year=yr, group_by_year=False)
+                                added_mid = r_mid.conus_enriched + r_mid.non_conus_enriched
+                                with counters_lock:
+                                    totals["rain"] += added_mid
+                                logger.info(
+                                    "[Consumer:Rainfall] Radar+GridMET batch (year=%d): +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
+                                    yr,
+                                    r_mid.conus_enriched,
+                                    r_mid.non_conus_enriched,
+                                    r_mid.radar_days_downloaded,
+                                    r_mid.radar_days_cached,
+                                    r_mid.gridmet_files_downloaded,
+                                    r_mid.errors,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("[Consumer:Rainfall] Mid-year %d error: %s", yr, exc)
+                    with _try_file_lock(stats_lock_path) as got_stats_lock:
+                        if got_stats_lock:
+                            try:
+                                s_mid = compute_all_stats(db)
+                                logger.info(
+                                    "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
+                                    s_mid.species_substrate_rows,
+                                    s_mid.species_rainfall_phenology_rows,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("[Consumer:Stats] Mid-year error: %s", exc)
 
             if stop_event.is_set():
                 break

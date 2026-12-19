@@ -18,6 +18,7 @@ import requests
 from plant_ag_enet.config import USER_AGENT
 from plant_ag_enet.db.schema import Database, make_external_obs_id, utc_now_iso
 from plant_ag_enet.ingest.common import (
+    US_STATE_CODE_TO_NAME,
     ExternalIngestResult,
     SpeciesMatcher,
     normalize_state_code,
@@ -146,7 +147,10 @@ class SEINetIngestor:
                 "offset": offset,
             }
             if state:
-                params["stateProvince"] = state
+                # Symbiota v2 stateProvince requires full state name (e.g. "Arizona", not "AZ")
+                params["stateProvince"] = (
+                    US_STATE_CODE_TO_NAME.get(state_norm, state) if state_norm else state
+                )
 
             payload = self._get_json("occurrence", params)
             rows = payload.get("results") or []

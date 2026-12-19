@@ -260,7 +260,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run coordinated Region × Year multi-source sweep sharing gNATSGO & weather rasters with safe rolling pruning",
     )
     p_co.add_argument("--hours", type=float, default=720.0, help="Duration in hours before stopping cleanly (0 = unlimited)")
-    p_co.add_argument("--states", type=str, default=None, help="Optional comma-separated 2-letter US states (blank = All US)")
+    p_co.add_argument("--states", type=str, default=None, help="Optional comma-separated 2-letter US states (blank = auto least-sampled first)")
+    p_co.add_argument("--no-auto-states", action="store_true", help="When --states is blank, sweep nationwide (All US) instead of auto state-by-state")
     p_co.add_argument("--start-year", type=int, default=2018, help="First year to harvest chronologically")
     p_co.add_argument("--end-year", type=int, default=2025, help="Last year to harvest chronologically")
     p_co.add_argument(
@@ -814,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
         run_coordinated_sweep(
             db,
             states=state_list,
+            auto_states=not args.no_auto_states,
             start_year=args.start_year,
             end_year=args.end_year,
             sources=source_list,
