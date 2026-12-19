@@ -24,6 +24,8 @@ data/*.log
 data/*.pid
 data/weather_rasters/
 data/training*/
+data/text_training*/
+data/text_substrate*/
 data/lora_*/
 data/cnn_*/
 !data/.gitkeep

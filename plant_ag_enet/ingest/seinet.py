@@ -116,6 +116,15 @@ class SEINetIngestor:
         offset = int(cursor["last_inat_id"]) if cursor else 0
 
         extractor = NotesSubstrateExtractor() if classify_habitat else None
+        ml_text_clf = None
+        if classify_habitat:
+            from pathlib import Path
+
+            default_mpath = Path("data/text_substrate/model.joblib")
+            if default_mpath.exists():
+                from plant_ag_enet.substrate.text_ml import TextSubstrateClassifier
+
+                ml_text_clf = TextSubstrateClassifier.load(default_mpath)
 
         with self.db.session() as conn:
             matcher = SpeciesMatcher(conn)
@@ -148,6 +157,8 @@ class SEINetIngestor:
             fetched += len(rows)
             offset += len(rows)
             now = utc_now_iso()
+
+            pending_text_items: list[tuple[int, str, str | None]] = []
 
             with self.db.session() as conn:
                 for rec in rows:
@@ -267,38 +278,54 @@ class SEINetIngestor:
                         )
                         pheno_stored += 1
 
-                    # Immediate substrate extraction from botanist `substrate` + `habitat` + `occurrenceRemarks`
-                    if extractor is not None and (substrate_raw or habitat or remarks):
+                    # Queue botanist `substrate` + `habitat` + `occurrenceRemarks` for batch classification
+                    if classify_habitat and (substrate_raw or habitat or remarks):
                         combined = " ; ".join(p for p in (substrate_raw, habitat, remarks) if p)
-                        res = extractor.extract(combined, place_guess=locality)
-                        if res is not None:
-                            conn.execute(
-                                """
-                                INSERT INTO observation_substrates (
-                                    inat_id, source, substrate_code, substrate_group,
-                                    secondary_code, confidence, model_name, evidence_text,
-                                    photo_id, classified_at
-                                )
-                                VALUES (?, 'notes_nlp', ?, ?, ?, ?, 'seinet-habitat-v1', ?, 0, ?)
-                                ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
-                                    substrate_code = excluded.substrate_code,
-                                    substrate_group = excluded.substrate_group,
-                                    secondary_code = excluded.secondary_code,
-                                    confidence = excluded.confidence,
-                                    evidence_text = excluded.evidence_text,
-                                    classified_at = excluded.classified_at
-                                """,
-                                (
-                                    obs_pk,
-                                    res.primary_code.value,
-                                    res.primary_code.group.value,
-                                    res.secondary_code.value if res.secondary_code else None,
-                                    res.confidence,
-                                    res.evidence_text,
-                                    now,
-                                ),
+                        pending_text_items.append((obs_pk, combined, locality))
+
+                if pending_text_items:
+                    if ml_text_clf is not None:
+                        text_preds = ml_text_clf.predict_batch([t for _, t, _ in pending_text_items])
+                        sub_model_name = ml_text_clf.model_name
+                    else:
+                        text_preds = [
+                            extractor.extract(t, place_guess=loc) if extractor else None
+                            for _, t, loc in pending_text_items
+                        ]
+                        sub_model_name = "seinet-habitat-v1"
+
+                    for (p_obs_pk, _, _), res in zip(pending_text_items, text_preds, strict=True):
+                        if res is None:
+                            continue
+                        conn.execute(
+                            """
+                            INSERT INTO observation_substrates (
+                                inat_id, source, substrate_code, substrate_group,
+                                secondary_code, confidence, model_name, evidence_text,
+                                photo_id, classified_at
                             )
-                            subs_stored += 1
+                            VALUES (?, 'notes_nlp', ?, ?, ?, ?, ?, ?, 0, ?)
+                            ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
+                                substrate_code = excluded.substrate_code,
+                                substrate_group = excluded.substrate_group,
+                                secondary_code = excluded.secondary_code,
+                                confidence = excluded.confidence,
+                                model_name = excluded.model_name,
+                                evidence_text = excluded.evidence_text,
+                                classified_at = excluded.classified_at
+                            """,
+                            (
+                                p_obs_pk,
+                                res.primary_code.value,
+                                res.primary_code.group.value,
+                                res.secondary_code.value if res.secondary_code else None,
+                                res.confidence,
+                                sub_model_name,
+                                res.evidence_text,
+                                now,
+                            ),
+                        )
+                        subs_stored += 1
 
             self.db.upsert_cursor(
                 cursor_key=cursor_key,

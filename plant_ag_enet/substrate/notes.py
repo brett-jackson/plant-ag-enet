@@ -307,12 +307,30 @@ def classify_notes_batch(
     *,
     limit: int = 1000,
     reclassify: bool = False,
+    backend: str = "auto",
+    model_path: str | None = None,
 ) -> tuple[int, int]:
-    """Run NotesSubstrateExtractor across observations with notes/tags.
+    """Classify substrate from observer/herbarium notes, habitat_text, substrate_raw, and tags.
+
+    Args:
+        backend: `'auto'` (uses trained `data/text_substrate/model.joblib` if present,
+            else regex), `'ml'` (requires trained model), or `'regex'`.
 
     Returns:
         (processed_count, classified_count)
     """
+    from pathlib import Path
+
+    ml_clf = None
+    if backend in ("auto", "ml"):
+        mpath = Path(model_path) if model_path else Path("data/text_substrate/model.joblib")
+        if mpath.exists():
+            from plant_ag_enet.substrate.text_ml import TextSubstrateClassifier
+
+            ml_clf = TextSubstrateClassifier.load(mpath)
+        elif backend == "ml":
+            raise FileNotFoundError(f"Trained text substrate model not found at {mpath}")
+
     extractor = NotesSubstrateExtractor()
     where_extra = "" if reclassify else """
         AND NOT EXISTS (
@@ -343,17 +361,48 @@ def classify_notes_batch(
     classified = 0
     now = utc_now_iso()
 
+    combined_texts: list[str] = []
+    parsed_tags: list[list[str] | None] = []
+    for row in rows:
+        tags = json.loads(row["tags_json"]) if row["tags_json"] else None
+        parsed_tags.append(tags)
+        text_parts = [
+            part.strip()
+            for part in (row["substrate_raw"], row["habitat_text"], row["description"])
+            if part and str(part).strip()
+        ]
+        base = " ; ".join(text_parts)
+        if tags:
+            base = f"{base} | tags: {', '.join(str(t) for t in tags)}" if base else f"tags: {', '.join(str(t) for t in tags)}"
+        combined_texts.append(base)
+
+    if ml_clf is not None:
+        predictions = ml_clf.predict_batch(combined_texts)
+        model_label = ml_clf.model_name
+    else:
+        predictions = [
+            extractor.extract(
+                " ; ".join(
+                    part.strip()
+                    for part in (row["substrate_raw"], row["habitat_text"], row["description"])
+                    if part and str(part).strip()
+                )
+                or None,
+                tags=tags,
+                place_guess=row["place_guess"],
+            )
+            for row, tags in zip(rows, parsed_tags, strict=True)
+        ]
+        model_label = "notes-regex-v1"
+
     with db.session() as conn:
-        for row in rows:
-            tags = json.loads(row["tags_json"]) if row["tags_json"] else None
-            text_parts = [
-                part.strip()
-                for part in (row["substrate_raw"], row["habitat_text"], row["description"])
-                if part and str(part).strip()
-            ]
-            combined_text = " ; ".join(text_parts) if text_parts else None
-            res = extractor.extract(combined_text, tags=tags, place_guess=row["place_guess"])
+        for row, res in zip(rows, predictions, strict=True):
             if res is None:
+                if reclassify:
+                    conn.execute(
+                        "DELETE FROM observation_substrates WHERE inat_id = ? AND source = 'notes_nlp' AND photo_id = 0",
+                        (row["inat_id"],),
+                    )
                 continue
             conn.execute(
                 """
@@ -362,12 +411,13 @@ def classify_notes_batch(
                     secondary_code, confidence, model_name, evidence_text,
                     photo_id, classified_at
                 )
-                VALUES (?, 'notes_nlp', ?, ?, ?, ?, 'notes-regex-v1', ?, 0, ?)
+                VALUES (?, 'notes_nlp', ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
                     substrate_code = excluded.substrate_code,
                     substrate_group = excluded.substrate_group,
                     secondary_code = excluded.secondary_code,
                     confidence = excluded.confidence,
+                    model_name = excluded.model_name,
                     evidence_text = excluded.evidence_text,
                     classified_at = excluded.classified_at
                 """,
@@ -377,6 +427,7 @@ def classify_notes_batch(
                     res.primary_code.group.value,
                     res.secondary_code.value if res.secondary_code else None,
                     res.confidence,
+                    model_label,
                     res.evidence_text,
                     now,
                 ),

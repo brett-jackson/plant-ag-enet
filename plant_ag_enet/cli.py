@@ -103,9 +103,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_npn.add_argument("--max-records", type=int, default=2000, help="Max grouped plant-date observations to store")
 
     # classify-notes
-    p_cn = sub.add_parser("classify-notes", help="Extract substrate enums from observer notes and tags")
+    p_cn = sub.add_parser("classify-notes", help="Extract substrate enums from observer/herbarium notes, habitat_text, and tags")
     p_cn.add_argument("--limit", type=int, default=1000, help="Max observations to process")
+    p_cn.add_argument("--backend", type=str, default="auto", choices=["auto", "ml", "regex"], help="Classifier backend ('auto' uses trained ML text model if available)")
+    p_cn.add_argument("--model", type=str, default=None, help="Path to trained text model (default: data/text_substrate/model.joblib)")
     p_cn.add_argument("--reclassify", action="store_true", help="Re-run even on previously classified notes")
+
+    # train-text-model
+    p_tm = sub.add_parser("train-text-model", help="Train calibrated local ML text substrate classifier (BGE-small + TF-IDF + regex prior)")
+    p_tm.add_argument("--labels", type=Path, default=Path("data/text_training/teacher_labels_600.jsonl"))
+    p_tm.add_argument("--output-dir", type=Path, default=Path("data/text_substrate"))
+    p_tm.add_argument("--val-fraction", type=float, default=0.2)
+    p_tm.add_argument("--no-embeddings", action="store_true", help="Train TF-IDF + regex prior only (skip BGE-small embeddings)")
+    p_tm.add_argument("--seed", type=int, default=42)
 
     # classify-photos
     p_cp = sub.add_parser("classify-photos", help="Classify visible substrate in observation photos")
@@ -486,8 +496,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "classify-notes":
         db.init_db()
-        proc, cls = classify_notes_batch(db, limit=args.limit, reclassify=args.reclassify)
-        print(f"Notes substrate extraction: processed {proc} observations with notes, classified {cls}.")
+        proc, cls = classify_notes_batch(
+            db,
+            limit=args.limit,
+            reclassify=args.reclassify,
+            backend=args.backend,
+            model_path=args.model,
+        )
+        print(f"Notes substrate extraction ({args.backend}): processed {proc} observations with notes, classified {cls}.")
+        return 0
+
+    if args.command == "train-text-model":
+        from plant_ag_enet.substrate.text_ml import train_text_classifier
+
+        res = train_text_classifier(
+            args.labels,
+            output_dir=args.output_dir,
+            val_fraction=args.val_fraction,
+            use_embeddings=not args.no_embeddings,
+            seed=args.seed,
+        )
+        print(
+            f"Trained {res.model_name} ({res.n_train} train / {res.n_val} val, {res.elapsed_seconds}s) -> {res.model_path}\n"
+            f"  Exact 22-class: {res.exact_accuracy:.1%} (vs regex {res.regex_exact_accuracy:.1%})\n"
+            f"  6-Group acc:    {res.group_accuracy:.1%} (vs regex {res.regex_group_accuracy:.1%})\n"
+            f"  UNKN P / R:     {res.unkn_precision:.1%} / {res.unkn_recall:.1%} (vis_thr={res.vis_threshold})\n"
+            f"  Conf >= 0.60:   {res.high_conf_accuracy:.1%} acc (cov={res.high_conf_coverage:.1%}) | "
+            f"mean conf right={res.mean_conf_right:.3f} vs wrong={res.mean_conf_wrong:.3f}"
+        )
+        if res.top_confusions:
+            print("  Top confusions (truth -> pred: count):", res.top_confusions[:8])
         return 0
 
     if args.command == "classify-photos":

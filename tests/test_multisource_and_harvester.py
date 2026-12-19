@@ -337,3 +337,83 @@ def test_harvester_button_reset_on_natural_completion(tmp_path: Path) -> None:
         if not ctrl.get_status()["running"]:
             break
     assert ctrl.get_status()["running"] is False
+
+
+def test_text_ml_classifier_train_and_classify_notes_batch(tmp_path: Path) -> None:
+    """Train the local two-head text ML model (TF-IDF+regex mode) and run classify_notes_batch."""
+    from plant_ag_enet.substrate.notes import classify_notes_batch
+    from plant_ag_enet.substrate.text_ml import train_text_classifier
+
+    samples = [
+        ("granite rock crevice on cliff face", "CRAG"),
+        ("steep granite outcrop ledges", "CRAG"),
+        ("rocky talus boulder slope", "TALU"),
+        ("loose basalt talus scree", "TALU"),
+        ("sandy desert wash and dunes", "SAND"),
+        ("deep loose beach sand", "SAND"),
+        ("limestone calcareous outcrop hills", "CALC"),
+        ("gypsum flats and caliche soil", "CALC"),
+        ("roadside ditch along dirt road", "ROAD"),
+        ("highway shoulder gravel verge", "ROAD"),
+        ("moist streambank riparian margin", "WETB"),
+        ("creekside wet seep meadow", "WETB"),
+        ("Saw this pretty wildflower on my walk", "UNKN"),
+        ("Growing with Larrea tridentata and Yucca", "UNKN"),
+        ("Nice afternoon hike, blooming nicely", "UNKN"),
+        ("Associated with Pinus ponderosa and Quercus", "UNKN"),
+    ] * 3  # 48 samples across 7 classes
+    labels_file = tmp_path / "labels.jsonl"
+    with labels_file.open("w", encoding="utf-8") as fh:
+        for idx, (txt, code) in enumerate(samples):
+            fh.write(json.dumps({"inat_id": idx + 1, "combined_text": f"{txt} #{idx}", "substrate_code": code}) + "\n")
+
+    out_dir = tmp_path / "text_model"
+    summary = train_text_classifier(labels_file, output_dir=out_dir, use_embeddings=False, seed=42)
+    assert summary.model_path.exists()
+    assert summary.exact_accuracy >= 0.70
+
+    db = Database(tmp_path / "notes_ml.db")
+    _seed_species(db)
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                habitat_text, data_source, ingested_at
+            ) VALUES (
+                -101, 'https://example.org/1', 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01',
+                'granite rock crevice on steep cliff face', 'seinet', ?
+            )
+            """,
+            (now,),
+        )
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                description, data_source, ingested_at
+            ) VALUES (
+                -102, 'https://example.org/2', 'ACRU', 'Acer rubrum', '2024-05-01',
+                'Saw this pretty wildflower on my walk', 'inaturalist', ?
+            )
+            """,
+            (now,),
+        )
+
+    proc, cls = classify_notes_batch(
+        db,
+        limit=10,
+        reclassify=True,
+        backend="ml",
+        model_path=str(summary.model_path),
+    )
+    assert proc == 2
+    assert cls == 1
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT substrate_code, model_name FROM observation_substrates WHERE inat_id = -101 AND source = 'notes_nlp'"
+        ).fetchone()
+        assert row is not None
+        assert row["substrate_code"] == "CRAG"
+        assert row["model_name"] == "text-ml:tfidf"
