@@ -278,10 +278,18 @@ def test_harvester_controller_and_http_endpoints(tmp_path: Path) -> None:
             assert "weather_cache_gb" in all_data
             assert all_data["any_running"] is False
 
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/us_map") as resp:
+            assert resp.status == 200
+            map_data = json.loads(resp.read().decode("utf-8"))
+            assert map_data["viewBox"] == [960, 600]
+            assert len(map_data["states"]) == 52
+            assert "CO" in map_data["states"] and "AK" in map_data["states"] and "HI" in map_data["states"]
+
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
             html = resp.read().decode("utf-8")
             assert "Start 1-Month Run" in html
             assert "Start Coordinated Sweep" in html
+            assert "Harvest Region Map" in html
             assert "Run Progress Graph" in html
             assert "SEINet" in html and "BLM AIM" in html and "USA-NPN" in html
     finally:
@@ -572,11 +580,12 @@ def test_coordinated_pruning_command_and_metrics(tmp_path: Path) -> None:
     assert "--max-obs-per-year" in cmd and "2500" in cmd
     assert "--no-prune-rasters" in cmd
 
-    # Verify coordinated log lines parse into live metrics & chart series
+    # Verify coordinated log lines parse into live metrics, active region, data label & chart series
     m = _parse_run_metrics(
         [
-            "2026-12-19 16:00:00 [INFO] Starting overnight batch runner (mode=coordinated, source=coordinated, pid=42, hours=720.00, regions=CO,NM, years=2018..2020, baseline_species=11915)",
+            "2026-12-19 16:00:00 [INFO] Starting overnight batch runner (mode=coordinated, source=coordinated, pid=42, hours=720.00, regions=CO,NM, years=2018..2020, sources=inaturalist,seinet, baseline_species=11915)",
             "2026-12-19 16:00:01 [INFO] === Coordinated Year 2019 (2019-01-01..2019-12-31) starting across regions=[CO,NM] sources=[inaturalist,seinet] ===",
+            "2026-12-19 16:00:02 [INFO] === Coordinated Slice region=CO year=2019 (2019-01-01..2019-12-31) sources=[inaturalist,seinet] ===",
             "2026-12-19 16:00:05 [INFO] [Cycle 1] iNat (CO 2019-01-01..2019-12-31): +200 obs (+350 photos, last_id=999, exhausted=False)",
             "2026-12-19 16:00:06 [INFO] [Cycle 2] BLM AIM (CO 2019-01-01..2019-12-31): 20 plots -> +340 obs (offset=20, exhausted=False)",
             "2026-12-19 16:00:07 [INFO] [Cycle 2] Progress: total_obs_added=+540, new_species_added=+19, db_species=11934, db_obs=146540",
@@ -585,6 +594,8 @@ def test_coordinated_pruning_command_and_metrics(tmp_path: Path) -> None:
         ]
     )
     assert m["current_year"] == 2019
+    assert m["planned_regions"] == ["CO", "NM"]
+    assert m["active_region"] == "CO,NM"
     assert m["obs_added"] == 540
     assert m["new_species_added"] == 19
     assert m["rainfall_enriched"] == 520

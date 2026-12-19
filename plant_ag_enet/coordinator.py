@@ -519,6 +519,14 @@ def run_coordinated_sweep(
             for st in clean_states:
                 if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
                     break
+                logger.info(
+                    "=== Coordinated Slice region=%s year=%d (%s..%s) sources=[%s] ===",
+                    st or "ALL_US",
+                    yr,
+                    yr_d1,
+                    yr_d2,
+                    ",".join(selected_sources),
+                )
                 # Launch all selected sources in parallel for this (Region, Year)
                 prod_threads = [
                     threading.Thread(

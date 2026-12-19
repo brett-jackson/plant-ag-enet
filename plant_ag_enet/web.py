@@ -33,6 +33,7 @@ from plant_ag_enet.coordinator import weather_cache_size_bytes
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.ingest.coverage import get_db_date_coverage_summary
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
+from plant_ag_enet.us_map import US_MAP_VIEWBOX, US_STATE_SVG
 
 DEFAULT_HARVESTER_CONFIG: dict[str, Any] = {
     "source": "inaturalist",
@@ -122,10 +123,19 @@ _RE_START = re.compile(
 )
 _RE_START_HOURS = re.compile(r"hours=([0-9.]+)")
 _RE_START_BASE_SP = re.compile(r"baseline_species=(\d+)")
+_RE_START_REGIONS = re.compile(r"regions=([A-Z_,]+)")
+_RE_START_SOURCES = re.compile(r"sources=([a-z_,]+)")
+_RE_START_YEARS = re.compile(r"years=(\d+)\.\.(\d+)")
 _RE_CYCLE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] --- Cycle (\d+) starting ---")
 _RE_COORD_YEAR = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] === Coordinated Year (\d+) ")
+_RE_COORD_SLICE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] === Coordinated Slice region=([A-Z_]+) year=(\d+) \(([^)]+)\) sources=\[([^\]]+)\] ==="
+)
 _RE_INGEST_OBS = re.compile(
     r"\[Cycle \d+\] (?:iNat(?: \([^)]+\))?|SEINet \([^)]+\)|BLM AIM(?: \([^)]+\))?: \d+ plots ->|USA-NPN \([^)]+\)): \+(\d+) obs"
+)
+_RE_INGEST_DETAIL = re.compile(
+    r"\[Cycle \d+\] (iNat|SEINet|BLM AIM|USA-NPN)(?: \(([^)]+)\))?:"
 )
 _RE_NOTES = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Notes substrate: (\d+)/")
 _RE_PHOTOS = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Photo substrate \([^)]+\): (\d+)/")
@@ -187,6 +197,9 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     started_at_log: str | None = None
     planned_hours: float | None = None
     baseline_species: int | None = None
+    planned_regions: list[str] = []
+    active_sources: list[str] = []
+    planned_years: str | None = None
     for idx, ln in enumerate(lines):
         m = _RE_START.match(ln)
         if m:
@@ -197,6 +210,12 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             planned_hours = float(mh.group(1)) if mh else None
             mb = _RE_START_BASE_SP.search(meta)
             baseline_species = int(mb.group(1)) if mb else None
+            mr = _RE_START_REGIONS.search(meta)
+            planned_regions = [r.strip() for r in mr.group(1).split(",") if r.strip()] if mr else []
+            ms = _RE_START_SOURCES.search(meta)
+            active_sources = [s.strip() for s in ms.group(1).split(",") if s.strip()] if ms else []
+            my = _RE_START_YEARS.search(meta)
+            planned_years = f"{my.group(1)}–{my.group(2)}" if my else None
 
     run_lines = lines[start_idx:]
     cycles = 0
@@ -213,6 +232,17 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     stopped_summary: str | None = None
     current_year: int | None = None
     pruned_gb: float = 0.0
+    active_region: str | None = planned_regions[0] if planned_regions else None
+    active_data_label: str | None = None
+    last_source_tag: str | None = None
+    completed_regions_in_year: list[str] = []
+
+    src_pretty = {
+        "inaturalist": "iNat",
+        "seinet": "SEINet",
+        "blm_aim": "BLM AIM",
+        "usa_npn": "USA-NPN",
+    }
 
     series_by_cycle: dict[int, dict[str, Any]] = {}
     cur_cycle = 0
@@ -229,8 +259,35 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             cur_ts = m.group(1)
             last_cycle_at = cur_ts
             current_year = int(m.group(2))
+            completed_regions_in_year = []
+            srcs_lbl = " + ".join(src_pretty.get(s, s) for s in active_sources) if active_sources else "All Sources"
+            active_data_label = f"{current_year} · {srcs_lbl}"
+        elif m := _RE_COORD_SLICE.match(ln):
+            cur_ts = m.group(1)
+            last_cycle_at = cur_ts
+            prev_reg = active_region
+            active_region = m.group(2)
+            if prev_reg and prev_reg != active_region and prev_reg not in completed_regions_in_year:
+                completed_regions_in_year.append(prev_reg)
+            current_year = int(m.group(3))
+            slice_srcs = [s.strip() for s in m.group(5).split(",") if s.strip()]
+            srcs_lbl = " + ".join(src_pretty.get(s, s) for s in slice_srcs)
+            active_data_label = f"{current_year} · {srcs_lbl}"
         elif m := _RE_INGEST_OBS.search(ln):
             obs_added += int(m.group(1))
+            md = _RE_INGEST_DETAIL.search(ln)
+            if md:
+                last_source_tag = md.group(1)
+                detail_inner = md.group(2) or ""
+                if detail_inner:
+                    # Extract optional 2-letter state from detail string like "CO 2019-01-01..2019-12-31"
+                    toks = detail_inner.split()
+                    for tok in toks:
+                        if len(tok) == 2 and tok.isalpha() and tok.isupper() and tok != "US":
+                            active_region = tok
+                            break
+                yr_prefix = f"{current_year} · " if current_year else ""
+                active_data_label = f"{yr_prefix}{last_source_tag} ({detail_inner})" if detail_inner else f"{yr_prefix}{last_source_tag}"
             if cur_cycle > 0 and not has_explicit_progress:
                 series_by_cycle[cur_cycle] = {
                     "cycle": cur_cycle,
@@ -246,8 +303,13 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             gnatsgo_enriched += int(m.group(1))
         elif m := _RE_RAIN.search(ln):
             rainfall_enriched += int(m.group(1)) + int(m.group(2))
+            if len(planned_regions) > 1:
+                active_region = ",".join(planned_regions)
+            yr_prefix = f"{current_year} · " if current_year else ""
+            active_data_label = f"{yr_prefix}Radar + GridMET Rainfall"
         elif m := _RE_PRUNE.search(ln):
             pruned_gb += float(m.group(3))
+            active_data_label = f"Pruned {m.group(1)} Rasters ({m.group(3)} GB freed)"
         elif m := _RE_STATS.search(ln):
             species_count = int(m.group(1))
             rain_pheno_rows = int(m.group(2))
@@ -291,6 +353,12 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     return {
         "started_at_log": started_at_log,
         "planned_hours": planned_hours,
+        "planned_regions": planned_regions,
+        "planned_years": planned_years,
+        "active_region": active_region,
+        "completed_regions_in_year": completed_regions_in_year,
+        "active_sources": active_sources,
+        "active_data_label": active_data_label,
         "cycles": cycles,
         "obs_added": obs_added,
         "new_species_added": new_species_added,
@@ -1313,13 +1381,16 @@ INDEX_HTML = """<!doctype html>
   .hv-subnav button { background: var(--panel); border: 1px solid var(--border); color: var(--muted);
                       padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
   .hv-subnav button.active, .hv-subnav button:hover { background: var(--panel2); color: var(--text); border-color: var(--accent); }
-  .hv-split { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 14px; }
-  @media (max-width: 980px) { .hv-split { grid-template-columns: 1fr; } }
+  .hv-split { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.9fr) minmax(0, 0.95fr); gap: 14px; }
+  @media (max-width: 1200px) { .hv-split { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 820px) { .hv-split { grid-template-columns: 1fr; } }
   .hv-log { background: #070b09; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
             font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px;
             line-height: 1.5; height: 360px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; color: #cde2d7; }
   .hv-chart-box { background: #070b09; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
                   height: 360px; display: flex; flex-direction: column; justify-content: space-between; }
+  .hv-map-box { background: #070b09; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+                height: 360px; display: flex; flex-direction: column; justify-content: space-between; }
   .hv-chart-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; align-items: center; }
   .hv-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
   .hv-log .ln-cycle { color: #34d399; font-weight: 600; }
@@ -1796,8 +1867,206 @@ const HV_SOURCES = [
 ];
 
 let HV_FILTER = 'all';
+let US_MAP_DATA = null;
 const HV_AUTO_SCROLL_MAP = { coordinated: true, inaturalist: true, seinet: true, blm_aim: true, usa_npn: true };
 const HV_PREV_RUNNING = { coordinated: false, inaturalist: false, seinet: false, blm_aim: false, usa_npn: false };
+
+async function ensureUsMapLoaded() {
+  if (US_MAP_DATA) return US_MAP_DATA;
+  try {
+    US_MAP_DATA = await api('/api/us_map');
+  } catch (err) {
+    console.error('Failed to load US map:', err);
+  }
+  return US_MAP_DATA;
+}
+
+function getDesiredRegionInfo(srcKey, st) {
+  const m = (st && st.metrics) || {};
+  const isRunning = Boolean(st && st.running);
+  const srcNames = { inaturalist: 'iNat', seinet: 'SEINet', blm_aim: 'BLM AIM', usa_npn: 'USA-NPN' };
+
+  if (isRunning) {
+    let active = [];
+    let planned = [];
+    let completed = [];
+    if (srcKey === 'coordinated') {
+      planned = (m.planned_regions || []).filter(r => r && r !== 'ALL_US');
+      completed = (m.completed_regions_in_year || []).filter(r => r && r !== 'ALL_US');
+      if (m.active_region && m.active_region !== 'ALL_US') {
+        active = m.active_region.split(',').map(x => x.trim()).filter(Boolean);
+      } else if (!planned.length) {
+        active = ['ALL_US'];
+      } else {
+        active = [planned[0]];
+      }
+    } else {
+      const stCode = (m.active_region && m.active_region !== 'ALL_US')
+        ? m.active_region
+        : ((st && st.config && st.config.state) || '').trim().toUpperCase();
+      active = stCode ? [stCode] : ['ALL_US'];
+    }
+    const regionTitle = active[0] === 'ALL_US'
+      ? 'All US'
+      : active.map(c => (US_MAP_DATA?.states?.[c]?.name || c)).join(', ');
+    let dataLbl = m.active_data_label || '';
+    if (!dataLbl) {
+      if (srcKey === 'coordinated') {
+        const y = m.current_year || m.planned_years || '';
+        const sl = (m.active_sources || []).map(k => srcNames[k] || k).join(' + ') || 'All Sources';
+        dataLbl = y ? `${y} · ${sl}` : sl;
+      } else {
+        const d1 = st?.config?.d1 || '';
+        const d2 = st?.config?.d2 || '';
+        const dRange = (d1 || d2) ? ` (${d1}..${d2})` : '';
+        dataLbl = `${srcNames[srcKey] || srcKey}${dRange}`;
+      }
+    }
+    const statusTag = isRunning ? 'HARVESTING' : (m.stopped_summary ? 'LAST RUN' : 'READY');
+    return { active, planned, completed, regionTitle, dataLbl, isRunning, statusTag };
+  }
+
+  // Idle preview directly from the form controls
+  if (srcKey === 'coordinated') {
+    const rawStates = (document.getElementById('hv-coordinated-states')?.value || '').trim().toUpperCase();
+    const parsed = rawStates ? rawStates.split(/[\\s,]+/).map(s => s.replace(/[^A-Z]/g, '').slice(0, 2)).filter(s => s.length === 2) : [];
+    const y0 = document.getElementById('hv-coordinated-y0')?.value || '2018';
+    const y1 = document.getElementById('hv-coordinated-y1')?.value || '2025';
+    const chosen = ['inaturalist', 'seinet', 'blm_aim', 'usa_npn']
+      .filter(k => document.getElementById(`hv-coordinated-src-${k}`)?.checked)
+      .map(k => srcNames[k]);
+    const active = parsed.length ? parsed : ['ALL_US'];
+    const regionTitle = active[0] === 'ALL_US'
+      ? 'All US'
+      : (active.length <= 3 ? active.map(c => (US_MAP_DATA?.states?.[c]?.name || c)).join(', ') : `${active.length} States (${active.join(', ')})`);
+    return {
+      active,
+      planned: [],
+      completed: [],
+      regionTitle,
+      dataLbl: `${y0}–${y1} · ${chosen.join(' + ') || 'No sources'}`,
+      isRunning: false,
+      statusTag: 'TARGET',
+    };
+  }
+
+  const stVal = (document.getElementById(`hv-${srcKey}-state`)?.value || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 2);
+  const d1 = (document.getElementById(`hv-${srcKey}-d1`)?.value || '').trim();
+  const d2 = (document.getElementById(`hv-${srcKey}-d2`)?.value || '').trim();
+  const active = stVal.length === 2 ? [stVal] : ['ALL_US'];
+  const regionTitle = active[0] === 'ALL_US' ? 'All US' : (US_MAP_DATA?.states?.[stVal]?.name || stVal);
+  return {
+    active,
+    planned: [],
+    completed: [],
+    regionTitle,
+    dataLbl: `${srcNames[srcKey] || srcKey}${(d1 || d2) ? ` · ${d1}..${d2}` : ''}`,
+    isRunning: false,
+    statusTag: 'TARGET',
+  };
+}
+
+function renderHarvestMap(srcKey, st) {
+  if (!US_MAP_DATA || !US_MAP_DATA.states) {
+    return '<div class="muted" style="flex:1;display:flex;align-items:center;justify-content:center;font-size:12px">Loading US map...</div>';
+  }
+  const states = US_MAP_DATA.states;
+  const [W, H] = US_MAP_DATA.viewBox || [960, 600];
+  const info = getDesiredRegionInfo(srcKey, st);
+  const isAllUs = info.active.includes('ALL_US');
+  const activeSet = new Set(isAllUs ? Object.keys(states) : info.active.filter(c => states[c]));
+  const plannedSet = new Set(info.planned.filter(c => states[c] && !activeSet.has(c)));
+  const doneSet = new Set(info.completed.filter(c => states[c] && !activeSet.has(c)));
+
+  const basePaths = [];
+  const plannedPaths = [];
+  const donePaths = [];
+  const activePaths = [];
+
+  for (const [code, s] of Object.entries(states)) {
+    if (activeSet.has(code)) {
+      activePaths.push(
+        `<path d="${s.d}" fill="${isAllUs ? 'rgba(52,211,153,0.18)' : 'rgba(52,211,153,0.34)'}" stroke="#34d399" stroke-width="${isAllUs ? '1.6' : '3.2'}" stroke-linejoin="round" />`
+      );
+    } else if (doneSet.has(code)) {
+      donePaths.push(
+        `<path d="${s.d}" fill="rgba(16,185,129,0.20)" stroke="#10b981" stroke-width="1.5" stroke-linejoin="round" />`
+      );
+    } else if (plannedSet.has(code)) {
+      plannedPaths.push(
+        `<path d="${s.d}" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" stroke-width="1.8" stroke-dasharray="4 3" stroke-linejoin="round" />`
+      );
+    } else {
+      basePaths.push(
+        `<path d="${s.d}" fill="#111d18" stroke="#263932" stroke-width="1.1" stroke-linejoin="round" />`
+      );
+    }
+  }
+
+  // Compute anchor directly ABOVE the active region outline
+  let minX = 125, minY = 75, maxX = 845, maxY = 520;
+  if (!isAllUs && activeSet.size > 0) {
+    minX = Infinity; minY = Infinity; maxX = -Infinity; maxY = -Infinity;
+    for (const c of activeSet) {
+      const [x0, y0, x1, y1] = states[c].bbox;
+      minX = Math.min(minX, x0);
+      minY = Math.min(minY, y0);
+      maxX = Math.max(maxX, x1);
+      maxY = Math.max(maxY, y1);
+    }
+  }
+  const regionCx = (minX + maxX) / 2;
+  const labelText = `${info.regionTitle} · ${info.dataLbl}`;
+  const trimmedLabel = labelText.length > 56 ? (labelText.slice(0, 55) + '…') : labelText;
+  const pillW = Math.min(W - 24, Math.max(190, trimmedLabel.length * 9.8 + 40));
+  const pillH = 38;
+  const pillX = Math.max(12, Math.min(W - pillW - 12, regionCx - pillW / 2));
+  const pillY = Math.max(10, minY - pillH - 18);
+  const pointerEndY = Math.max(pillY + pillH + 2, minY - 2);
+  const pointerX = Math.max(pillX + 18, Math.min(pillX + pillW - 18, regionCx));
+
+  const accentStroke = info.isRunning ? '#34d399' : '#60a5fa';
+  const regionBoxSvg = isAllUs
+    ? `<rect x="48" y="68" width="826" height="510" rx="14" fill="none" stroke="${accentStroke}" stroke-width="2.2" stroke-dasharray="8 5" opacity="0.7" />`
+    : '';
+
+  return `
+    <div class="hv-chart-legend" style="font-size:11px">
+      <span><span class="hv-swatch" style="background:#34d399"></span>Active: <b>${esc(info.regionTitle)}</b></span>
+      ${plannedSet.size ? `<span><span class="hv-swatch" style="background:#38bdf8"></span>Queued (${plannedSet.size})</span>` : ''}
+      ${doneSet.size ? `<span><span class="hv-swatch" style="background:#10b981"></span>Done (${doneSet.size})</span>` : ''}
+      <span class="muted" style="margin-left:auto">${esc(info.statusTag)}</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:100%;display:block">
+      <defs>
+        <filter id="glow-${srcKey}" x="-10%" y="-10%" width="120%" height="120%">
+          <feGaussianBlur stdDeviation="3.5" result="blur" />
+          <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+      </defs>
+      <g>${basePaths.join('')}</g>
+      <g>${donePaths.join('')}</g>
+      <g>${plannedPaths.join('')}</g>
+      <g ${info.isRunning ? `filter="url(#glow-${srcKey})"` : ''}>${activePaths.join('')}</g>
+      ${regionBoxSvg}
+      <line x1="${pointerX.toFixed(1)}" y1="${(pillY + pillH).toFixed(1)}" x2="${pointerX.toFixed(1)}" y2="${pointerEndY.toFixed(1)}"
+            stroke="${accentStroke}" stroke-width="2" stroke-dasharray="${info.isRunning ? '' : '3 3'}" />
+      <circle cx="${pointerX.toFixed(1)}" cy="${pointerEndY.toFixed(1)}" r="4" fill="${accentStroke}" />
+      <rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW.toFixed(1)}" height="${pillH}" rx="10"
+            fill="#0a1612" stroke="${accentStroke}" stroke-width="2" />
+      <text x="${(pillX + pillW / 2).toFixed(1)}" y="${(pillY + 24).toFixed(1)}"
+            fill="#e6efe9" font-size="16" font-weight="700" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Inter,sans-serif">
+        ${esc(trimmedLabel)}
+      </text>
+      <text x="155" y="575" fill="#64748b" font-size="12" text-anchor="middle">AK</text>
+      <text x="290" y="585" fill="#64748b" font-size="12" text-anchor="middle">HI</text>
+      <text x="818" y="582" fill="#64748b" font-size="12" text-anchor="middle">PR</text>
+    </svg>
+    <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--muted)">
+      <span>Albers US Region View</span>
+      <span>${esc(info.dataLbl)}</span>
+    </div>`;
+}
 
 function renderProgressChart(srcKey, series, metrics) {
   const m = metrics || {};
@@ -2062,6 +2331,15 @@ function initHarvesterDom() {
             </div>
             <div id="hv-${s.key}-chart" class="hv-chart-box"></div>
           </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <div>
+                <h4 style="margin:0;font-size:14px">Harvest Region Map</h4>
+                <div class="muted" style="font-size:11px">Active region outlined with current data label</div>
+              </div>
+            </div>
+            <div id="hv-${s.key}-map" class="hv-map-box"></div>
+          </div>
         </div>
       </div>
     `).join('')}`;
@@ -2069,6 +2347,20 @@ function initHarvesterDom() {
   HV_SOURCES.forEach(s => {
     const chk = document.getElementById(`hv-${s.key}-autoscroll`);
     if (chk) chk.onchange = e => { HV_AUTO_SCROLL_MAP[s.key] = e.target.checked; };
+    const previewInputs = s.isCoordinated
+      ? ['states', 'y0', 'y1', 'src-inaturalist', 'src-seinet', 'src-blm_aim', 'src-usa_npn']
+      : ['state', 'd1', 'd2'];
+    previewInputs.forEach(sfx => {
+      const inp = document.getElementById(`hv-${s.key}-${sfx}`);
+      if (inp) {
+        const rerender = () => {
+          const mapEl = document.getElementById(`hv-${s.key}-map`);
+          if (mapEl) mapEl.innerHTML = renderHarvestMap(s.key, HV_LAST_STATUS?.sources?.[s.key]);
+        };
+        inp.addEventListener('input', rerender);
+        inp.addEventListener('change', rerender);
+      }
+    });
   });
 }
 
@@ -2162,6 +2454,9 @@ function renderOneHarvester(srcKey, st) {
 
   const chartEl = document.getElementById(`hv-${srcKey}-chart`);
   chartEl.innerHTML = renderProgressChart(srcKey, m.series || [], m);
+
+  const mapEl = document.getElementById(`hv-${srcKey}-map`);
+  if (mapEl) mapEl.innerHTML = renderHarvestMap(srcKey, st);
 }
 
 function renderAllHarvesters(allPayload) {
@@ -2190,7 +2485,7 @@ function renderAllHarvesters(allPayload) {
 async function loadHarvester() {
   initHarvesterDom();
   try {
-    const all = await api('/api/harvester/all?lines=160');
+    const [_, all] = await Promise.all([ensureUsMapLoaded(), api('/api/harvester/all?lines=160')]);
     renderAllHarvesters(all);
   } catch (err) {
     console.error(err);
@@ -2379,6 +2674,9 @@ def make_handler(
             try:
                 if path in ("/", "/index.html"):
                     self._send_html(INDEX_HTML)
+                    return
+                if path == "/api/us_map":
+                    self._send_json({"viewBox": list(US_MAP_VIEWBOX), "states": US_STATE_SVG})
                     return
                 if path == "/api/harvester/all":
                     lines = max(1, min(1000, _int("lines", 120)))
