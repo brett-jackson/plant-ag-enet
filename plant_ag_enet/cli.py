@@ -74,6 +74,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--cursor-key", type=str, default=None, help="Custom resumable cursor name")
     p_in.add_argument("--reset-cursor", action="store_true", help="Reset the cursor before fetching")
 
+    # ingest-seinet
+    p_sei = sub.add_parser("ingest-seinet", help="Ingest US plant records from SEINet (Symbiota v2 API)")
+    p_sei.add_argument("--collid", type=int, default=102, help="SEINet collection ID (102=GenObs, 1=ASU, 2=ARIZ, 357=BLM NM, 480=SWSP)")
+    p_sei.add_argument("--state", type=str, default=None, help="Optional US state name or 2-letter code (e.g. Arizona, AZ)")
+    p_sei.add_argument("--d1", type=str, default="2002-01-01", help="Start eventDate (YYYY-MM-DD)")
+    p_sei.add_argument("--d2", type=str, default="2026-12-31", help="End eventDate (YYYY-MM-DD)")
+    p_sei.add_argument("--max-records", type=int, default=1000, help="Max records to fetch in this run")
+    p_sei.add_argument("--page-size", type=int, default=200, help="Records per API page (1-300)")
+    p_sei.add_argument("--reset-cursor", action="store_true", help="Reset offset cursor before fetching")
+
+    # ingest-blm-aim
+    p_aim = sub.add_parser("ingest-blm-aim", help="Ingest BLM Terrestrial AIM plots + USDA-coded species + LPI field substrates")
+    p_aim.add_argument("--state", type=str, default=None, help="Optional 2-letter Western US state code (e.g. CO, NM, UT, AZ, NV, WY)")
+    p_aim.add_argument("--d1", type=str, default="2011-01-01", help="Start DateVisited (YYYY-MM-DD)")
+    p_aim.add_argument("--d2", type=str, default="2026-12-31", help="End DateVisited (YYYY-MM-DD)")
+    p_aim.add_argument("--max-plots", type=int, default=100, help="Max AIM plots to ingest (each plot yields ~15-40 species records)")
+    p_aim.add_argument("--page-size", type=int, default=50, help="Plots per ArcGIS page")
+    p_aim.add_argument("--reset-cursor", action="store_true", help="Reset offset cursor before fetching")
+
+    # ingest-usa-npn
+    p_npn = sub.add_parser("ingest-usa-npn", help="Ingest USA National Phenology Network (CC0) plant phenology observations")
+    p_npn.add_argument("--d1", type=str, required=True, help="Start observation_date (YYYY-MM-DD)")
+    p_npn.add_argument("--d2", type=str, required=True, help="End observation_date (YYYY-MM-DD)")
+    p_npn.add_argument("--state", type=str, default=None, help="Optional 2-letter US state code")
+    p_npn.add_argument("--species-ids", type=str, default=None, help="Optional comma-separated USA-NPN species_id list (e.g. 3,12,61)")
+    p_npn.add_argument("--max-records", type=int, default=2000, help="Max grouped plant-date observations to store")
+
     # classify-notes
     p_cn = sub.add_parser("classify-notes", help="Extract substrate enums from observer notes and tags")
     p_cn.add_argument("--limit", type=int, default=1000, help="Max observations to process")
@@ -392,6 +419,64 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "ingest-seinet":
+        from plant_ag_enet.ingest.seinet import SEINetIngestor
+
+        res = SEINetIngestor(db).ingest_collection(
+            collid=args.collid,
+            d1=args.d1,
+            d2=args.d2,
+            state=args.state,
+            page_size=args.page_size,
+            max_records=args.max_records,
+            reset_cursor=args.reset_cursor,
+        )
+        print(
+            f"SEINet '{res.cursor_key}': fetched {res.records_fetched}, stored {res.observations_stored} obs "
+            f"({res.species_matched} USDA species matched, {res.phenology_stored} phenology, "
+            f"{res.substrates_stored} habitat substrates, next_offset={res.next_offset}, exhausted={res.exhausted})."
+        )
+        return 0
+
+    if args.command == "ingest-blm-aim":
+        from plant_ag_enet.ingest.blm_aim import BlmAimIngestor
+
+        res = BlmAimIngestor(db).ingest_plots(
+            state=args.state,
+            d1=args.d1,
+            d2=args.d2,
+            page_size=args.page_size,
+            max_plots=args.max_plots,
+            reset_cursor=args.reset_cursor,
+        )
+        print(
+            f"BLM AIM '{res.cursor_key}': {res.records_fetched} plots -> {res.observations_stored} species obs "
+            f"({res.species_matched} USDA species matched, {res.substrates_stored} field_measured substrates, "
+            f"next_offset={res.next_offset}, exhausted={res.exhausted})."
+        )
+        return 0
+
+    if args.command == "ingest-usa-npn":
+        from plant_ag_enet.ingest.usa_npn import UsaNpnIngestor
+
+        sp_ids = (
+            [int(x.strip()) for x in args.species_ids.split(",") if x.strip()]
+            if args.species_ids
+            else None
+        )
+        res = UsaNpnIngestor(db).ingest_range(
+            d1=args.d1,
+            d2=args.d2,
+            state=args.state,
+            species_ids=sp_ids,
+            max_observations=args.max_records,
+        )
+        print(
+            f"USA-NPN '{res.cursor_key}': {res.records_fetched} raw rows -> {res.observations_stored} obs "
+            f"({res.species_matched} USDA species matched, {res.phenology_stored} phenology stages)."
+        )
+        return 0
+
     if args.command == "classify-notes":
         db.init_db()
         proc, cls = classify_notes_batch(db, limit=args.limit, reclassify=args.reclassify)
@@ -644,6 +729,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"across {summary['species_with_observations']:,} species "
                 f"({summary['observation_photos']:,} photos, {summary['observation_phenology']:,} phenology annotations)"
             )
+            if summary.get("observations_by_source"):
+                print(f"    by data source:       {summary['observations_by_source']}")
             print(
                 f"  Substrates classified:  {summary['observation_substrates']:,} "
                 f"by source: {summary['substrates_by_source']}"

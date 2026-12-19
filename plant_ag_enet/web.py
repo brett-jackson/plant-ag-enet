@@ -11,16 +11,336 @@ Supports:
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import signal
 import sqlite3
 import statistics
+import subprocess
+import sys
+import threading
+import time
 from collections import Counter, defaultdict
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
+
+DEFAULT_HARVESTER_CONFIG: dict[str, Any] = {
+    "hours": 720.0,  # 30 days (1 month)
+    "d1": "2025-05-01",
+    "d2": "2025-09-30",
+    "state": "",
+    "phenology_only": True,
+    "order": "desc",
+    "batch_size": 50,
+    "enrich_limit": 50,
+    "photo_provider": "cnn",
+    "gnatsgo_interval": 0.65,
+    "rainfall_every": 10,
+    "stats_every": 2,
+    "cycle_sleep": 5.0,
+}
+
+_RE_START = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] Starting overnight batch runner \(pid=(\d+), hours=([0-9.]+)")
+_RE_CYCLE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \[INFO\] --- Cycle (\d+) starting ---")
+_RE_INAT = re.compile(r"\[Cycle \d+\] iNat: \+(\d+) obs \(\+(\d+) photos, \+(\d+) phenology")
+_RE_NOTES = re.compile(r"\[Cycle \d+\] Notes substrate: (\d+)/")
+_RE_PHOTOS = re.compile(r"\[Cycle \d+\] Photo substrate \([^)]+\): (\d+)/")
+_RE_GNATSGO = re.compile(r"\[Cycle \d+\] gNATSGO: \+(\d+) enriched")
+_RE_RAIN = re.compile(r"\[(?:Cycle \d+|Shutdown flush)\] Radar\+GridMET(?: batch)?: \+(\d+) CONUS, \+(\d+) AK/HI/PR")
+_RE_STATS = re.compile(r"Stats refreshed: (\d+) species substrate rows, (\d+) rainfall×phenology rows")
+_RE_STOPPED = re.compile(r"Overnight runner stopped \(([^)]+)\): (.+)$")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _tail_lines(path: Path, max_lines: int = 160, max_bytes: int = 2_097_152) -> list[str]:
+    if not path.exists():
+        return []
+    try:
+        size = path.stat().st_size
+        read_bytes = min(size, max_bytes)
+        with path.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            chunk = fh.read().decode("utf-8", errors="replace")
+        lines = [ln.rstrip("\r") for ln in chunk.splitlines()]
+        if size > read_bytes and lines:
+            lines = lines[1:]  # drop partial first line
+        return lines[-max(1, max_lines) :] if max_lines > 0 else lines
+    except OSError:
+        return []
+
+
+def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
+    """Parse live counters from the most recent run inside the log tail."""
+    start_idx = 0
+    started_at_log: str | None = None
+    planned_hours: float | None = None
+    for idx, ln in enumerate(lines):
+        m = _RE_START.match(ln)
+        if m:
+            start_idx = idx
+            started_at_log = m.group(1)
+            planned_hours = float(m.group(3))
+
+    run_lines = lines[start_idx:]
+    cycles = 0
+    obs_added = 0
+    photos_classified = 0
+    notes_classified = 0
+    gnatsgo_enriched = 0
+    rainfall_enriched = 0
+    species_count: int | None = None
+    rain_pheno_rows: int | None = None
+    last_cycle_at: str | None = None
+    stopped_summary: str | None = None
+
+    for ln in run_lines:
+        if m := _RE_CYCLE.match(ln):
+            last_cycle_at = m.group(1)
+            cycles = max(cycles, int(m.group(2)))
+        elif m := _RE_INAT.search(ln):
+            obs_added += int(m.group(1))
+        elif m := _RE_NOTES.search(ln):
+            notes_classified += int(m.group(1))
+        elif m := _RE_PHOTOS.search(ln):
+            photos_classified += int(m.group(1))
+        elif m := _RE_GNATSGO.search(ln):
+            gnatsgo_enriched += int(m.group(1))
+        elif m := _RE_RAIN.search(ln):
+            rainfall_enriched += int(m.group(1)) + int(m.group(2))
+        elif m := _RE_STATS.search(ln):
+            species_count = int(m.group(1))
+            rain_pheno_rows = int(m.group(2))
+        elif m := _RE_STOPPED.search(ln):
+            stopped_summary = f"{m.group(1)}: {m.group(2)}"
+
+    return {
+        "started_at_log": started_at_log,
+        "planned_hours": planned_hours,
+        "cycles": cycles,
+        "obs_added": obs_added,
+        "notes_classified": notes_classified,
+        "photos_classified": photos_classified,
+        "gnatsgo_enriched": gnatsgo_enriched,
+        "rainfall_enriched": rainfall_enriched,
+        "species_count": species_count,
+        "rain_pheno_rows": rain_pheno_rows,
+        "last_cycle_at": last_cycle_at,
+        "stopped_summary": stopped_summary,
+    }
+
+
+class HarvesterController:
+    """Thread-safe controller for starting, stopping, and monitoring `run-overnight`."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        log_file: Path | None = None,
+        pid_file: Path | None = None,
+        cwd: Path | None = None,
+    ) -> None:
+        self.db_path = Path(db_path).resolve()
+        data_dir = self.db_path.parent
+        self.log_file = (Path(log_file) if log_file else data_dir / "overnight_summer.log").resolve()
+        self.pid_file = (Path(pid_file) if pid_file else data_dir / "overnight_summer.pid").resolve()
+        self.cwd = Path(cwd).resolve() if cwd else self.db_path.parent.parent
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._started_mono: float | None = None
+        self._started_iso: str | None = None
+        self._stopping: bool = False
+        self._config: dict[str, Any] = dict(DEFAULT_HARVESTER_CONFIG)
+
+    def _read_pid_file(self) -> int | None:
+        if not self.pid_file.exists():
+            return None
+        try:
+            raw = self.pid_file.read_text(encoding="utf-8").strip()
+            pid = int(raw)
+            return pid if _pid_alive(pid) else None
+        except (OSError, ValueError):
+            return None
+
+    def _live_pid(self) -> int | None:
+        pid = self._read_pid_file()
+        if pid is not None:
+            return pid
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                return self._proc.pid
+            self._proc = None
+        return None
+
+    def _sanitize_config(self, raw: dict[str, Any] | None) -> dict[str, Any]:
+        cfg = dict(DEFAULT_HARVESTER_CONFIG)
+        if not raw:
+            return cfg
+        if "hours" in raw and raw["hours"] not in (None, ""):
+            cfg["hours"] = max(0.05, min(2160.0, float(raw["hours"])))
+        if "d1" in raw:
+            cfg["d1"] = str(raw["d1"] or "").strip()[:10]
+        if "d2" in raw:
+            cfg["d2"] = str(raw["d2"] or "").strip()[:10]
+        if "state" in raw:
+            cfg["state"] = str(raw["state"] or "").strip().upper()[:2]
+        if "phenology_only" in raw:
+            cfg["phenology_only"] = bool(raw["phenology_only"])
+        if "order" in raw and str(raw["order"]) in ("asc", "desc"):
+            cfg["order"] = str(raw["order"])
+        if "batch_size" in raw and raw["batch_size"] not in (None, ""):
+            cfg["batch_size"] = max(1, min(200, int(raw["batch_size"])))
+        if "enrich_limit" in raw and raw["enrich_limit"] not in (None, ""):
+            cfg["enrich_limit"] = max(1, min(500, int(raw["enrich_limit"])))
+        if "photo_provider" in raw and str(raw["photo_provider"]) in {
+            "auto", "cnn", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"
+        }:
+            cfg["photo_provider"] = str(raw["photo_provider"])
+        if "gnatsgo_interval" in raw and raw["gnatsgo_interval"] not in (None, ""):
+            cfg["gnatsgo_interval"] = max(0.1, min(10.0, float(raw["gnatsgo_interval"])))
+        if "rainfall_every" in raw and raw["rainfall_every"] not in (None, ""):
+            cfg["rainfall_every"] = max(1, min(200, int(raw["rainfall_every"])))
+        if "stats_every" in raw and raw["stats_every"] not in (None, ""):
+            cfg["stats_every"] = max(1, min(100, int(raw["stats_every"])))
+        if "cycle_sleep" in raw and raw["cycle_sleep"] not in (None, ""):
+            cfg["cycle_sleep"] = max(0.5, min(300.0, float(raw["cycle_sleep"])))
+        return cfg
+
+    def build_command(self, cfg: dict[str, Any]) -> list[str]:
+        cmd = [
+            sys.executable,
+            "-m",
+            "plant_ag_enet.cli",
+            "--db",
+            str(self.db_path),
+            "run-overnight",
+            "--hours",
+            str(cfg["hours"]),
+            "--order",
+            str(cfg["order"]),
+            "--batch-size",
+            str(cfg["batch_size"]),
+            "--enrich-limit",
+            str(cfg["enrich_limit"]),
+            "--photo-provider",
+            str(cfg["photo_provider"]),
+            "--gnatsgo-interval",
+            str(cfg["gnatsgo_interval"]),
+            "--rainfall-every",
+            str(cfg["rainfall_every"]),
+            "--stats-every",
+            str(cfg["stats_every"]),
+            "--cycle-sleep",
+            str(cfg["cycle_sleep"]),
+            "--log-file",
+            str(self.log_file),
+            "--pid-file",
+            str(self.pid_file),
+        ]
+        if cfg.get("d1"):
+            cmd.extend(["--d1", str(cfg["d1"])])
+        if cfg.get("d2"):
+            cmd.extend(["--d2", str(cfg["d2"])])
+        if cfg.get("state"):
+            cmd.extend(["--state", str(cfg["state"])])
+        if cfg.get("phenology_only"):
+            cmd.append("--phenology-only")
+
+        caffeinate = shutil.which("caffeinate")
+        if caffeinate:
+            return [caffeinate, "-is", *cmd]
+        return cmd
+
+    def start(self, overrides: dict[str, Any] | None = None) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            existing = self._live_pid()
+            if existing is not None:
+                return (False, self._status_unlocked(tail_lines=160))
+
+            cfg = self._sanitize_config(overrides)
+            cmd = self.build_command(cfg)
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = self.log_file.open("ab")
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.cwd) if self.cwd.exists() else None,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_fh,
+                    start_new_session=True,
+                )
+            finally:
+                log_fh.close()
+
+            self._config = cfg
+            self._started_mono = time.monotonic()
+            self._started_iso = datetime.now(UTC).replace(microsecond=0).isoformat()
+            self._stopping = False
+            return (True, self._status_unlocked(tail_lines=160))
+
+    def stop(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            pid = self._live_pid()
+            if pid is None:
+                self._stopping = False
+                return (False, self._status_unlocked(tail_lines=160))
+            try:
+                os.kill(pid, signal.SIGTERM)
+                self._stopping = True
+            except ProcessLookupError:
+                self._stopping = False
+                return (False, self._status_unlocked(tail_lines=160))
+            return (True, self._status_unlocked(tail_lines=160))
+
+    def _status_unlocked(self, *, tail_lines: int = 160) -> dict[str, Any]:
+        pid = self._live_pid()
+        running = pid is not None
+        if not running:
+            self._stopping = False
+            self._started_mono = None
+        elapsed = (time.monotonic() - self._started_mono) if (running and self._started_mono is not None) else None
+        all_recent = _tail_lines(self.log_file, max_lines=0)
+        metrics = _parse_run_metrics(all_recent)
+        lines = all_recent[-max(1, tail_lines) :] if all_recent else []
+        return {
+            "running": running,
+            "stopping": self._stopping if running else False,
+            "pid": pid,
+            "started_at": self._started_iso if running else metrics.get("started_at_log"),
+            "elapsed_seconds": round(elapsed, 1) if elapsed is not None else None,
+            "config": dict(self._config),
+            "log_file": str(self.log_file),
+            "pid_file": str(self.pid_file),
+            "metrics": metrics,
+            "log_lines": lines,
+        }
+
+    def get_status(self, *, tail_lines: int = 160) -> dict[str, Any]:
+        with self._lock:
+            return self._status_unlocked(tail_lines=tail_lines)
 
 
 def _med(vals: list[float]) -> float | None:
@@ -248,12 +568,15 @@ class ExplorerQueries:
                     SELECT
                         o.inat_id, o.url, o.observed_on, o.state_code, o.place_guess,
                         o.latitude, o.longitude, o.obscured, o.description,
+                        o.data_source, o.source_collection, o.habitat_text,
                         (SELECT COALESCE(p.url_medium, p.url_square)
                          FROM observation_photos p
                          WHERE p.inat_id = o.inat_id
                          ORDER BY p.photo_index ASC LIMIT 1) AS photo_url,
                         (SELECT GROUP_CONCAT(ph.phenology_stage, ',')
                          FROM observation_phenology ph WHERE ph.inat_id = o.inat_id) AS phenology,
+                        (SELECT s.substrate_code FROM observation_substrates s
+                         WHERE s.inat_id = o.inat_id AND s.source = 'field_measured' LIMIT 1) AS field_sub,
                         (SELECT s.substrate_code FROM observation_substrates s
                          WHERE s.inat_id = o.inat_id AND s.source = 'photo_vision' LIMIT 1) AS photo_sub,
                         (SELECT s.substrate_code FROM observation_substrates s
@@ -571,12 +894,14 @@ class ExplorerQueries:
                 SELECT
                     o.inat_id, o.url, o.species_symbol, o.scientific_name, o.common_name,
                     o.observed_on, o.state_code, o.place_guess, o.latitude, o.longitude,
-                    o.obscured, o.description,
+                    o.obscured, o.description, o.data_source, o.source_collection, o.habitat_text,
                     (SELECT COALESCE(p.url_medium, p.url_square)
                      FROM observation_photos p WHERE p.inat_id = o.inat_id
                      ORDER BY p.photo_index ASC LIMIT 1) AS photo_url,
                     (SELECT GROUP_CONCAT(ph.phenology_stage, ',')
                      FROM observation_phenology ph WHERE ph.inat_id = o.inat_id) AS phenology,
+                    (SELECT s.substrate_code FROM observation_substrates s
+                     WHERE s.inat_id = o.inat_id AND s.source = 'field_measured' LIMIT 1) AS field_sub,
                     (SELECT s.substrate_code FROM observation_substrates s
                      WHERE s.inat_id = o.inat_id AND s.source = 'photo_vision' LIMIT 1) AS photo_sub,
                     (SELECT s.substrate_code FROM observation_substrates s
@@ -671,6 +996,24 @@ INDEX_HTML = """<!doctype html>
   .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; max-width: 1120px; width: 100%; padding: 22px 24px; }
   .modal-hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
   .close-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 8px; cursor: pointer; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: var(--muted); }
+  .dot.running { background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: pulse 1.6s infinite; }
+  .dot.stopping { background: #fbbf24; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .btn-play { background: #10b981; color: #052e1c; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+  .btn-play:hover:not(:disabled) { background: #34d399; }
+  .btn-stop { background: #ef4444; color: #fff; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+  .btn-stop:hover:not(:disabled) { background: #f87171; }
+  .btn-play:disabled, .btn-stop:disabled { opacity: 0.4; cursor: not-allowed; }
+  .hv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .hv-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  .hv-log { background: #070b09; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px;
+            line-height: 1.5; height: 460px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; color: #cde2d7; }
+  .hv-log .ln-cycle { color: #34d399; font-weight: 600; }
+  .hv-log .ln-rain { color: #38bdf8; }
+  .hv-log .ln-warn { color: #fbbf24; }
+  .hv-log .ln-stop { color: #f87171; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -681,6 +1024,7 @@ INDEX_HTML = """<!doctype html>
     <button data-tab="species">Species</button>
     <button data-tab="taxa">Families &amp; Genera</button>
     <button data-tab="observations">Observations &amp; Photos</button>
+    <button data-tab="harvester" id="nav-harvester"><span class="dot" id="hv-nav-dot"></span>Harvester</button>
   </nav>
 </header>
 <main>
@@ -688,6 +1032,7 @@ INDEX_HTML = """<!doctype html>
   <section id="tab-species" style="display:none"></section>
   <section id="tab-taxa" style="display:none"></section>
   <section id="tab-observations" style="display:none"></section>
+  <section id="tab-harvester" style="display:none"></section>
 </main>
 <div class="modal-bg" id="modal-bg" onclick="if(event.target===this) closeModal()">
   <div class="modal" id="modal-content"></div>
@@ -709,6 +1054,9 @@ const badge = (code, grp) => {
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 let OVERVIEW = null;
+let ACTIVE_TAB = 'overview';
+let HV_AUTO_SCROLL = true;
+let HV_LAST_STATUS = null;
 let spState = { q:'', substrate:'', group:'', sort:'obs', offset:0, limit:50 };
 let txState = { rank:'family', q:'', offset:0, limit:50 };
 let obState = { q:'', substrate:'', phenology:'', state:'', has_notes:false, offset:0, limit:36 };
@@ -718,17 +1066,20 @@ document.querySelectorAll('nav button').forEach(btn => {
     document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     const tab = btn.dataset.tab;
-    ['overview','species','taxa','observations'].forEach(t => {
+    ACTIVE_TAB = tab;
+    ['overview','species','taxa','observations','harvester'].forEach(t => {
       document.getElementById('tab-'+t).style.display = (t === tab) ? '' : 'none';
     });
+    if (tab === 'overview') loadOverview();
     if (tab === 'species') loadSpecies();
     if (tab === 'taxa') loadTaxa();
     if (tab === 'observations') loadObservations();
+    if (tab === 'harvester') loadHarvester();
   });
 });
 
-async function api(url) {
-  const r = await fetch(url);
+async function api(url, opts) {
+  const r = await fetch(url, opts);
   if (!r.ok) throw new Error(await r.text());
   return r.json();
 }
@@ -748,7 +1099,7 @@ async function loadOverview() {
     <div class="kpis">
       <div class="kpi"><div class="lbl">US Plant Species</div><div class="val">${fmt(o.species,0)}</div><div class="sub">${fmt(o.species_synonyms,0)} synonyms</div></div>
       <div class="kpi"><div class="lbl">Observed Taxa</div><div class="val">${fmt(o.species_with_observations,0)}</div><div class="sub">${fmt(o.families_observed,0)} families · ${fmt(o.genera_observed,0)} genera</div></div>
-      <div class="kpi"><div class="lbl">iNat Observations</div><div class="val">${fmt(o.observations,0)}</div><div class="sub">${fmt(o.observation_photos,0)} photos · ${fmt(o.observation_phenology,0)} phenology</div></div>
+      <div class="kpi"><div class="lbl">Observations</div><div class="val">${fmt(o.observations,0)}</div><div class="sub">${fmt(o.observation_photos,0)} photos · ${fmt(o.observation_phenology,0)} phenology</div></div>
       <div class="kpi"><div class="lbl">gNATSGO Enriched</div><div class="val">${fmt(o.observation_gnatsgo,0)}</div><div class="sub">${fmt(o.gnatsgo_mapunits,0)} unique mapunits</div></div>
       <div class="kpi"><div class="lbl">Rainfall Enriched</div><div class="val">${fmt(o.observation_rainfall,0)}</div><div class="sub">${fmt(o.species_rainfall_phenology_stats,0)} species×pheno rows</div></div>
       <div class="kpi"><div class="lbl">Substrates Labeled</div><div class="val">${fmt(o.observation_substrates,0)}</div><div class="sub">${Object.entries(o.substrates_by_source||{}).map(([k,v])=>k+': '+fmt(v,0)).join(' · ')}</div></div>
@@ -771,7 +1122,9 @@ async function loadOverview() {
             <div class="bar-track"><div class="bar-fill" style="width:${(100*r.cnt/maxGrp).toFixed(1)}%"></div></div>
             <div style="text-align:right">${fmt(r.cnt,0)}</div>
           </div>`).join('')}
-        <h4 style="margin:18px 0 8px">Rainfall Provenance</h4>
+        <h4 style="margin:18px 0 8px">Observation Data Sources</h4>
+        <div style="margin-bottom:10px">${Object.entries(o.observations_by_source||{}).map(([k,v]) => `<span class="pill">${esc(k)}: <b>${fmt(v,0)}</b></span>`).join('')}</div>
+        <h4 style="margin:14px 0 8px">Rainfall Provenance</h4>
         <div>${(o.rainfall_by_source||[]).map(r => `<span class="pill">${esc(r.source)}: <b>${fmt(r.cnt,0)}</b></span>`).join('')}</div>
       </div>
     </div>`;
@@ -892,8 +1245,8 @@ async function showSpecies(symbol) {
           <div class="obs-card">
             ${o.photo_url ? `<img src="${esc(o.photo_url)}" loading="lazy" />` : ''}
             <div class="body">
-              <div><a href="${esc(o.url)}" target="_blank">#${o.inat_id}</a> · ${esc(o.observed_on||'')} · ${esc(o.state_code||'')}</div>
-              <div>${o.photo_sub?'Photo:'+badge(o.photo_sub)+' ':''}${o.notes_sub?'Notes:'+badge(o.notes_sub)+' ':''}${o.gnatsgo_sub?'Soil:'+badge(o.gnatsgo_sub):''}</div>
+              <div>${o.data_source && o.data_source !== 'inaturalist' ? `<span class="pill">${esc(o.data_source)}</span>` : ''}<a href="${esc(o.url)}" target="_blank">#${o.inat_id}</a> · ${esc(o.observed_on||'')} · ${esc(o.state_code||'')}</div>
+              <div>${o.field_sub?'Field:'+badge(o.field_sub)+' ':''}${o.photo_sub?'Photo:'+badge(o.photo_sub)+' ':''}${o.notes_sub?'Notes:'+badge(o.notes_sub)+' ':''}${o.gnatsgo_sub?'Soil:'+badge(o.gnatsgo_sub):''}</div>
               <div class="muted">${esc(o.phenology||'')}</div>
               ${o.muname?`<div class="muted">${esc(o.muname)}</div>`:''}
               ${o.precip_30d_mm!=null?`<div class="muted">Rain 7d/30d/365d: ${fmt(o.precip_7d_mm,1)} / ${fmt(o.precip_30d_mm,1)} / ${fmt(o.precip_365d_mm,0)} mm (${esc(o.precip_source||'open_meteo')})</div>`:''}
@@ -1046,12 +1399,12 @@ async function loadObservations() {
           ${o.photo_url ? `<img src="${esc(o.photo_url)}" loading="lazy" />` : ''}
           <div class="body">
             <div><b style="cursor:pointer" onclick="showSpecies('${esc(o.species_symbol)}')"><i>${esc(o.scientific_name)}</i></b></div>
-            <div class="muted"><a href="${esc(o.url)}" target="_blank">#${o.inat_id}</a> · ${esc(o.observed_on||'')} · ${esc(o.state_code||'')}</div>
-            <div>${o.photo_sub?'Photo:'+badge(o.photo_sub)+' ':''}${o.notes_sub?'Notes:'+badge(o.notes_sub)+' ':''}${o.gnatsgo_sub?'Soil:'+badge(o.gnatsgo_sub):''}</div>
+            <div class="muted">${o.data_source && o.data_source !== 'inaturalist' ? `<span class="pill">${esc(o.data_source)}</span>` : ''}<a href="${esc(o.url)}" target="_blank">#${o.inat_id}</a> · ${esc(o.observed_on||'')} · ${esc(o.state_code||'')}</div>
+            <div>${o.field_sub?'Field:'+badge(o.field_sub)+' ':''}${o.photo_sub?'Photo:'+badge(o.photo_sub)+' ':''}${o.notes_sub?'Notes:'+badge(o.notes_sub)+' ':''}${o.gnatsgo_sub?'Soil:'+badge(o.gnatsgo_sub):''}</div>
             <div class="muted">${esc(o.phenology||'')}</div>
             ${o.muname?`<div class="muted">${esc(o.muname)}</div>`:''}
             ${o.precip_30d_mm!=null?`<div class="muted">Rain 30d/365d: ${fmt(o.precip_30d_mm,1)} / ${fmt(o.precip_365d_mm,0)} mm</div>`:''}
-            ${o.description?`<div style="font-style:italic">"${esc(o.description.slice(0,120))}"</div>`:''}
+            ${(o.habitat_text||o.description)?`<div style="font-style:italic">"${esc((o.habitat_text||o.description).slice(0,120))}"</div>`:''}
           </div>
         </div>`).join('')}
     </div>
@@ -1062,14 +1415,246 @@ async function loadObservations() {
     </div>`;
 }
 
+function fmtDuration(sec) {
+  if (sec == null) return '—';
+  const s = Math.max(0, Math.floor(sec));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m ${r}s`;
+  return `${m}m ${r}s`;
+}
+
+function renderLogLine(ln) {
+  let cls = '';
+  if (ln.includes('--- Cycle ') || ln.includes('Starting overnight batch runner')) cls = 'ln-cycle';
+  else if (ln.includes('Radar+GridMET') || ln.includes('Stats refreshed')) cls = 'ln-rain';
+  else if (ln.includes('[WARNING]') || ln.includes('error')) cls = 'ln-warn';
+  else if (ln.includes('Overnight runner stopped') || ln.includes('Shutdown flush') || ln.includes('SIGTERM')) cls = 'ln-stop';
+  return `<div class="${cls}">${esc(ln)}</div>`;
+}
+
+function initHarvesterDom() {
+  const el = document.getElementById('tab-harvester');
+  if (el.dataset.init) return;
+  el.dataset.init = '1';
+  el.innerHTML = `
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px">
+        <div>
+          <h2 style="margin:0;display:flex;align-items:center;gap:10px">
+            Data Harvester Control
+            <span id="hv-state-badge" class="badge g-UNKN">IDLE</span>
+          </h2>
+          <div id="hv-subtitle" class="muted" style="font-size:12px;margin-top:4px">
+            Press Play to start a 1-month (720h) continuous iNat + CNN + gNATSGO + Radar/GridMET harvest.
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center">
+          <button id="hv-play" class="btn-play" onclick="startHarvester()">&#9654; Start 1-Month Run</button>
+          <button id="hv-stop" class="btn-stop" onclick="stopHarvester()" disabled>&#9632; Stop Gracefully</button>
+        </div>
+      </div>
+      <div class="hv-grid">
+        <label class="hv-field">Duration (hours)
+          <input id="hv-hours" type="number" min="0.5" max="2160" step="1" value="720" />
+        </label>
+        <label class="hv-field">Start Date (d1)
+          <input id="hv-d1" type="text" value="2025-05-01" placeholder="YYYY-MM-DD" />
+        </label>
+        <label class="hv-field">End Date (d2)
+          <input id="hv-d2" type="text" value="2025-09-30" placeholder="YYYY-MM-DD" />
+        </label>
+        <label class="hv-field">US State (blank=All)
+          <input id="hv-state" type="text" maxlength="2" placeholder="All US" />
+        </label>
+        <label class="hv-field">Photo Classifier
+          <select id="hv-photo">
+            <option value="cnn" selected>cnn (ConvNeXt+DINOv2)</option>
+            <option value="skip">skip</option>
+            <option value="mlx">mlx (Qwen2.5-VL)</option>
+            <option value="auto">auto</option>
+          </select>
+        </label>
+        <label class="hv-field">Batch Size
+          <input id="hv-batch" type="number" min="10" max="200" step="10" value="50" />
+        </label>
+        <label class="hv-field">Rainfall Every N Cycles
+          <input id="hv-rain-every" type="number" min="1" max="100" step="1" value="10" />
+        </label>
+        <label class="hv-field" style="justify-content:flex-end;padding-bottom:8px">
+          <span style="display:flex;align-items:center;gap:6px;color:var(--text)">
+            <input id="hv-pheno" type="checkbox" checked /> Phenology only
+          </span>
+        </label>
+      </div>
+      <div id="hv-error" style="color:#f87171;font-size:12px;margin-top:4px;display:none"></div>
+    </div>
+
+    <div class="kpis" id="hv-kpis">
+      <div class="kpi"><div class="lbl">Status / Elapsed</div><div class="val" id="hv-k-elapsed">—</div><div class="sub" id="hv-k-pid">No active PID</div></div>
+      <div class="kpi"><div class="lbl">Run Cycles</div><div class="val" id="hv-k-cycles">0</div><div class="sub" id="hv-k-last">—</div></div>
+      <div class="kpi"><div class="lbl">Obs Ingested</div><div class="val" id="hv-k-obs">0</div><div class="sub" id="hv-k-notes">0 notes classified</div></div>
+      <div class="kpi"><div class="lbl">Photos Classified</div><div class="val" id="hv-k-photos">0</div><div class="sub">ConvNeXt + DINOv2</div></div>
+      <div class="kpi"><div class="lbl">gNATSGO Soil</div><div class="val" id="hv-k-soil">0</div><div class="sub">NRCS SDA enriched</div></div>
+      <div class="kpi"><div class="lbl">Rainfall Enriched</div><div class="val" id="hv-k-rain">0</div><div class="sub" id="hv-k-species">MRMS + GridMET</div></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;flex-wrap:wrap">
+        <div>
+          <h3 style="margin:0;font-size:15px">Live Harvester Output</h3>
+          <div class="muted" style="font-size:11px" id="hv-logfile">—</div>
+        </div>
+        <div style="display:flex;gap:12px;align-items:center;font-size:12px">
+          <label style="display:flex;align-items:center;gap:5px"><input id="hv-autoscroll" type="checkbox" checked /> Auto-scroll</label>
+          <button class="close-btn" onclick="loadHarvester()">Refresh</button>
+        </div>
+      </div>
+      <div id="hv-log" class="hv-log">Waiting for log output...</div>
+    </div>`;
+  document.getElementById('hv-autoscroll').onchange = e => { HV_AUTO_SCROLL = e.target.checked; };
+}
+
+function updateNavDot(st) {
+  const dot = document.getElementById('hv-nav-dot');
+  if (!dot) return;
+  dot.className = 'dot' + (st.stopping ? ' stopping' : st.running ? ' running' : '');
+}
+
+function renderHarvesterStatus(st) {
+  HV_LAST_STATUS = st;
+  updateNavDot(st);
+  if (!document.getElementById('tab-harvester').dataset.init) return;
+
+  const badgeEl = document.getElementById('hv-state-badge');
+  const playBtn = document.getElementById('hv-play');
+  const stopBtn = document.getElementById('hv-stop');
+  const subEl = document.getElementById('hv-subtitle');
+  const m = st.metrics || {};
+
+  if (st.stopping) {
+    badgeEl.className = 'badge g-SOIL';
+    badgeEl.textContent = 'STOPPING...';
+    subEl.textContent = `Sent SIGTERM to PID ${st.pid} — finishing current step, flushing rainfall & refreshing species stats...`;
+  } else if (st.running) {
+    badgeEl.className = 'badge g-ORGN';
+    badgeEl.textContent = 'RUNNING';
+    subEl.textContent = `Harvesting continuously (PID ${st.pid}, planned ${fmt(m.planned_hours ?? st.config?.hours, 1)}h). Wrapped in caffeinate on macOS.`;
+  } else {
+    badgeEl.className = 'badge g-UNKN';
+    badgeEl.textContent = 'IDLE';
+    subEl.textContent = m.stopped_summary
+      ? `Last run finished — ${m.stopped_summary}`
+      : 'Press Play to start a 1-month (720h) continuous iNat + CNN + gNATSGO + Radar/GridMET harvest.';
+  }
+
+  playBtn.disabled = st.running;
+  stopBtn.disabled = !st.running || st.stopping;
+  ['hv-hours','hv-d1','hv-d2','hv-state','hv-photo','hv-batch','hv-rain-every','hv-pheno'].forEach(id => {
+    const inp = document.getElementById(id);
+    if (inp) inp.disabled = st.running;
+  });
+
+  document.getElementById('hv-k-elapsed').textContent = st.running ? fmtDuration(st.elapsed_seconds) : (st.started_at ? 'Stopped' : 'Idle');
+  document.getElementById('hv-k-pid').textContent = st.pid ? `PID ${st.pid}` : (st.started_at ? `Last: ${st.started_at}` : 'No active PID');
+  document.getElementById('hv-k-cycles').textContent = fmt(m.cycles || 0, 0);
+  document.getElementById('hv-k-last').textContent = m.last_cycle_at ? `Last cycle: ${m.last_cycle_at}` : '—';
+  document.getElementById('hv-k-obs').textContent = '+' + fmt(m.obs_added || 0, 0);
+  document.getElementById('hv-k-notes').textContent = `${fmt(m.notes_classified || 0, 0)} notes classified`;
+  document.getElementById('hv-k-photos').textContent = '+' + fmt(m.photos_classified || 0, 0);
+  document.getElementById('hv-k-soil').textContent = '+' + fmt(m.gnatsgo_enriched || 0, 0);
+  document.getElementById('hv-k-rain').textContent = '+' + fmt(m.rainfall_enriched || 0, 0);
+  document.getElementById('hv-k-species').textContent = m.species_count ? `${fmt(m.species_count,0)} species total` : 'MRMS + GridMET';
+  document.getElementById('hv-logfile').textContent = st.log_file || '—';
+
+  const logEl = document.getElementById('hv-log');
+  const lines = st.log_lines || [];
+  logEl.innerHTML = lines.length ? lines.map(renderLogLine).join('') : '<span class="muted">No log lines yet.</span>';
+  if (HV_AUTO_SCROLL) logEl.scrollTop = logEl.scrollHeight;
+}
+
+async function loadHarvester() {
+  initHarvesterDom();
+  try {
+    const st = await api('/api/harvester/status?lines=200');
+    renderHarvesterStatus(st);
+  } catch (err) {
+    const errEl = document.getElementById('hv-error');
+    if (errEl) { errEl.style.display = ''; errEl.textContent = String(err); }
+  }
+}
+
+async function startHarvester() {
+  const errEl = document.getElementById('hv-error');
+  errEl.style.display = 'none';
+  const payload = {
+    hours: parseFloat(document.getElementById('hv-hours').value) || 720,
+    d1: document.getElementById('hv-d1').value.trim(),
+    d2: document.getElementById('hv-d2').value.trim(),
+    state: document.getElementById('hv-state').value.trim().toUpperCase(),
+    photo_provider: document.getElementById('hv-photo').value,
+    batch_size: parseInt(document.getElementById('hv-batch').value, 10) || 50,
+    enrich_limit: parseInt(document.getElementById('hv-batch').value, 10) || 50,
+    rainfall_every: parseInt(document.getElementById('hv-rain-every').value, 10) || 10,
+    phenology_only: document.getElementById('hv-pheno').checked,
+  };
+  try {
+    const st = await api('/api/harvester/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    renderHarvesterStatus(st);
+  } catch (err) {
+    errEl.style.display = '';
+    errEl.textContent = 'Start failed: ' + err.message;
+  }
+}
+
+async function stopHarvester() {
+  const errEl = document.getElementById('hv-error');
+  errEl.style.display = 'none';
+  try {
+    const st = await api('/api/harvester/stop', { method: 'POST' });
+    renderHarvesterStatus(st);
+  } catch (err) {
+    errEl.style.display = '';
+    errEl.textContent = 'Stop failed: ' + err.message;
+  }
+}
+
+async function pollHarvesterLoop() {
+  try {
+    const lines = ACTIVE_TAB === 'harvester' ? 200 : 10;
+    const st = await api('/api/harvester/status?lines=' + lines);
+    if (ACTIVE_TAB === 'harvester') {
+      renderHarvesterStatus(st);
+    } else {
+      HV_LAST_STATUS = st;
+      updateNavDot(st);
+    }
+  } catch (_) {}
+  const delay = (ACTIVE_TAB === 'harvester' || HV_LAST_STATUS?.running) ? 2000 : 6000;
+  setTimeout(pollHarvesterLoop, delay);
+}
+
 loadOverview();
+pollHarvesterLoop();
 </script>
 </body>
 </html>
 """
 
 
-def make_handler(queries: ExplorerQueries) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    queries: ExplorerQueries,
+    harvester: HarvesterController | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    controller = harvester or HarvesterController(queries.db.path)
+
     class ExplorerHandler(BaseHTTPRequestHandler):
         def _send_json(self, payload: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1087,8 +1672,37 @@ def make_handler(queries: ExplorerQueries) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(min(length, 65_536))
+            if not raw.strip():
+                return {}
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
+
         def log_message(self, format: str, *args: Any) -> None:
             return
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            try:
+                if path == "/api/harvester/start":
+                    body = self._read_json_body()
+                    started, st = controller.start(body)
+                    self._send_json(st, HTTPStatus.OK if started else HTTPStatus.CONFLICT)
+                    return
+                if path == "/api/harvester/stop":
+                    stopped, st = controller.stop()
+                    self._send_json(st, HTTPStatus.OK if stopped else HTTPStatus.CONFLICT)
+                    return
+                self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
@@ -1107,6 +1721,10 @@ def make_handler(queries: ExplorerQueries) -> type[BaseHTTPRequestHandler]:
             try:
                 if path in ("/", "/index.html"):
                     self._send_html(INDEX_HTML)
+                    return
+                if path == "/api/harvester/status":
+                    lines = max(1, min(1000, _int("lines", 160)))
+                    self._send_json(controller.get_status(tail_lines=lines))
                     return
                 if path == "/api/overview":
                     self._send_json(queries.get_overview())
@@ -1179,10 +1797,11 @@ def make_handler(queries: ExplorerQueries) -> type[BaseHTTPRequestHandler]:
 
 
 def serve_explorer(db: Database, *, host: str = "127.0.0.1", port: int = 8765) -> None:
-    """Start the local read-only web explorer server."""
+    """Start the local web explorer server (including harvester control)."""
     db.init_db()
     queries = ExplorerQueries(db)
-    server = ThreadingHTTPServer((host, port), make_handler(queries))
+    harvester = HarvesterController(db.path)
+    server = ThreadingHTTPServer((host, port), make_handler(queries, harvester))
     print(f"plant-ag-enet explorer running at http://{host}:{port} (db={db.path})", flush=True)
     try:
         server.serve_forever()

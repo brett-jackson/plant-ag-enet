@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -11,6 +12,21 @@ from pathlib import Path
 from typing import Any
 
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
+
+
+def make_external_obs_id(data_source: str, source_record_id: str) -> int:
+    """Deterministic negative 64-bit integer PK for non-iNaturalist records.
+
+    Positive integers remain reserved for native iNaturalist observation IDs so
+    all existing foreign-key joins (photos, phenology, substrates, gNATSGO,
+    rainfall, stats, explorer) work seamlessly across all data sources.
+    """
+    digest = hashlib.blake2b(
+        f"{data_source}:{source_record_id}".encode(),
+        digest_size=8,
+    ).digest()
+    val = int.from_bytes(digest, "big") & ((1 << 62) - 1)
+    return -(val or 1)
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
@@ -79,6 +95,12 @@ CREATE TABLE IF NOT EXISTS observations (
     alive_status TEXT,
     user_login TEXT,
     license_code TEXT,
+    data_source TEXT NOT NULL DEFAULT 'inaturalist',
+    source_record_id TEXT,
+    source_collection TEXT,
+    habitat_text TEXT,
+    substrate_raw TEXT,
+    occurrence_uid TEXT,
     ingested_at TEXT NOT NULL
 );
 
@@ -87,6 +109,10 @@ CREATE INDEX IF NOT EXISTS idx_obs_inat_taxon ON observations (inat_taxon_id);
 CREATE INDEX IF NOT EXISTS idx_obs_observed_on ON observations (observed_on);
 CREATE INDEX IF NOT EXISTS idx_obs_coords ON observations (latitude, longitude);
 CREATE INDEX IF NOT EXISTS idx_obs_state ON observations (state_code);
+CREATE INDEX IF NOT EXISTS idx_obs_data_source ON observations (data_source);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_obs_source_record
+    ON observations (data_source, source_record_id)
+    WHERE source_record_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS observation_photos (
     photo_id INTEGER PRIMARY KEY,
@@ -115,7 +141,7 @@ CREATE INDEX IF NOT EXISTS idx_phenology_stage ON observation_phenology (phenolo
 CREATE TABLE IF NOT EXISTS observation_substrates (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inat_id INTEGER NOT NULL REFERENCES observations(inat_id) ON DELETE CASCADE,
-    source TEXT NOT NULL CHECK (source IN ('photo_vision', 'notes_nlp', 'gnatsgo_inferred', 'manual')),
+    source TEXT NOT NULL CHECK (source IN ('photo_vision', 'notes_nlp', 'gnatsgo_inferred', 'field_measured', 'manual')),
     substrate_code TEXT NOT NULL REFERENCES substrate_taxonomy(code),
     substrate_group TEXT NOT NULL,
     secondary_code TEXT REFERENCES substrate_taxonomy(code),
@@ -363,17 +389,94 @@ class Database:
 
     def init_db(self) -> None:
         """Create all tables, indexes, views, run lightweight migrations, and seed taxonomy."""
+        # Step 1: Run any pre-SCHEMA_SQL table migrations needed on existing DBs
+        # (so CREATE INDEX statements on new columns in SCHEMA_SQL always succeed).
+        conn_pre = self.connect()
+        try:
+            tables = {
+                row["name"]
+                for row in conn_pre.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "observations" in tables:
+                obs_cols = {
+                    row["name"]
+                    for row in conn_pre.execute("PRAGMA table_info(observations)").fetchall()
+                }
+                for col, ddl in (
+                    ("data_source", "TEXT NOT NULL DEFAULT 'inaturalist'"),
+                    ("source_record_id", "TEXT"),
+                    ("source_collection", "TEXT"),
+                    ("habitat_text", "TEXT"),
+                    ("substrate_raw", "TEXT"),
+                    ("occurrence_uid", "TEXT"),
+                ):
+                    if col not in obs_cols:
+                        conn_pre.execute(f"ALTER TABLE observations ADD COLUMN {col} {ddl}")
+
+            if "observation_rainfall" in tables:
+                rain_cols = {
+                    row["name"]
+                    for row in conn_pre.execute("PRAGMA table_info(observation_rainfall)").fetchall()
+                }
+                if "precip_source" not in rain_cols:
+                    conn_pre.execute("ALTER TABLE observation_rainfall ADD COLUMN precip_source TEXT")
+                if "temp_source" not in rain_cols:
+                    conn_pre.execute("ALTER TABLE observation_rainfall ADD COLUMN temp_source TEXT")
+
+            if "observation_substrates" in tables:
+                sub_ddl = conn_pre.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='observation_substrates'"
+                ).fetchone()["sql"]
+                if "field_measured" not in (sub_ddl or ""):
+                    conn_pre.commit()
+                    conn_pre.execute("PRAGMA foreign_keys = OFF;")
+                    conn_pre.execute("BEGIN")
+                    conn_pre.execute(
+                        """
+                        CREATE TABLE observation_substrates_v2 (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            inat_id INTEGER NOT NULL REFERENCES observations(inat_id) ON DELETE CASCADE,
+                            source TEXT NOT NULL CHECK (source IN ('photo_vision', 'notes_nlp', 'gnatsgo_inferred', 'field_measured', 'manual')),
+                            substrate_code TEXT NOT NULL REFERENCES substrate_taxonomy(code),
+                            substrate_group TEXT NOT NULL,
+                            secondary_code TEXT REFERENCES substrate_taxonomy(code),
+                            confidence REAL NOT NULL DEFAULT 0.0,
+                            model_name TEXT,
+                            evidence_text TEXT,
+                            photo_id INTEGER NOT NULL DEFAULT 0,
+                            classified_at TEXT NOT NULL,
+                            UNIQUE (inat_id, source, photo_id)
+                        )
+                        """
+                    )
+                    conn_pre.execute(
+                        """
+                        INSERT INTO observation_substrates_v2 (
+                            id, inat_id, source, substrate_code, substrate_group,
+                            secondary_code, confidence, model_name, evidence_text,
+                            photo_id, classified_at
+                        )
+                        SELECT
+                            id, inat_id, source, substrate_code, substrate_group,
+                            secondary_code, confidence, model_name, evidence_text,
+                            photo_id, classified_at
+                        FROM observation_substrates
+                        """
+                    )
+                    conn_pre.execute("DROP VIEW IF EXISTS v_observation_overview")
+                    conn_pre.execute("DROP TABLE observation_substrates")
+                    conn_pre.execute("ALTER TABLE observation_substrates_v2 RENAME TO observation_substrates")
+                    conn_pre.commit()
+                    conn_pre.execute("PRAGMA foreign_keys = ON;")
+
+            conn_pre.commit()
+        finally:
+            conn_pre.close()
+
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Lightweight idempotent column migrations for existing databases
-            rain_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(observation_rainfall)").fetchall()
-            }
-            if "precip_source" not in rain_cols:
-                conn.execute("ALTER TABLE observation_rainfall ADD COLUMN precip_source TEXT")
-            if "temp_source" not in rain_cols:
-                conn.execute("ALTER TABLE observation_rainfall ADD COLUMN temp_source TEXT")
             conn.executemany(
                 """
                 INSERT INTO substrate_taxonomy (code, group_code, label, description, visual_cues)
@@ -469,6 +572,15 @@ class Database:
             counts["species_with_inat_id"] = conn.execute(
                 "SELECT COUNT(*) FROM species WHERE inat_taxon_id IS NOT NULL"
             ).fetchone()[0]
+
+            obs_by_source = {
+                row["data_source"]: row["cnt"]
+                for row in conn.execute(
+                    "SELECT COALESCE(data_source, 'inaturalist') AS data_source, COUNT(*) AS cnt "
+                    "FROM observations GROUP BY COALESCE(data_source, 'inaturalist') ORDER BY cnt DESC"
+                ).fetchall()
+            }
+            counts["observations_by_source"] = obs_by_source
 
             sub_by_source = {
                 row["source"]: row["cnt"]

@@ -67,3 +67,42 @@ Once the teacher-labeled dataset reaches ~1,500–5,000+ balanced photos across 
 - **Ecoregion & land-cover stratification**: EPA Level III/IV Ecoregions + NLCD / USDA CDL to separate natural vs. anthropogenic (`DIST`/`ROAD`/`URBN`) context.
 - **Local gNATSGO / SSURGO raster option**: optional local GeoTIFF/FileGDB point extraction for multi-million-observation runs without hitting NRCS SDA HTTP endpoints.
 - **Historical climate anomalies**: compute 30d/90d/365d **rainfall anomaly (% of 30-year PRISM/GridMET normal)** alongside raw mm so arid desert pulses and mesic woodland rains are directly comparable across regions.
+
+---
+
+## 4. Multi-Source US Botanical & Soil-Linked Data Integration
+
+While iNaturalist provides massive in-situ photo volume for the `ConvNeXt+DINOv2` substrate classifier, combining it with **botanist-curated herbarium specimens**, **federal vegetation/soil plots**, and **standardized phenology networks** fills critical taxonomic, habitat-note, wetland/arid-substrate, and phenology gaps.
+
+### 4.1 Tier 1 — Highest-ROI External Sources
+
+| Source | Scale & Geographic Strength | Key Fields & Ecological Value | Programmatic Access & License |
+| :--- | :--- | :--- | :--- |
+| **SEINet / Shared Symbiota Network** *(SEINet, SERNEC, TORCH, Midwest, Mid-Atlantic, IRHN)* | 548 collections on one shared Symbiota DB (~9.42M US Plantae on GBIF; >123k post-2002 specimens in `ASU`+`ARIZ` alone; ~97k post-2002 in `SEINet GenObs`) | Botanist-authored `habitat` notes (70–86% filled), dedicated Symbiota `substrate` column (89–94% in BLM NM / SW Seed Partnership; **dropped by GBIF**), `reproductiveCondition`, and `"imageType": "field image"` vs. pressed sheets | Open Symbiota REST API v2 (`/api/v2/occurrence?collid=...&eventDateMin=...&eventDateMax=...`, custom `User-Agent` required) + static per-herbarium DwC-A `.zip` RSS feeds (`/content/dwca/rss.xml`) |
+| **BLM Terrestrial AIM / Landscape Data Commons (`TerrADat`)** | ~40k+ BLM public plots (>85k total plots in LDC) across the arid/semi-arid West | **Direct field-measured substrate ground truth**: Line-Point Intercept `SoilSurface` codes (`BR` bedrock, `GR` gravel, `R` rock, `S` bare soil, `LC` lichen, `M` moss, biocrust, litter) + **field-excavated soil pit horizons** (98% of plots), exact NAD83 GPS & `DateVisited` | Open REST API (`https://api.landscapedatacommons.org/api/v1/` — `header`, `speciesinventory`, `lpidetail`, `soilhorizons`), `.gdb`, GEE; **US Public Domain** |
+| **USA-NPN** *(incl. NEON phenology mirror)* | 35M–50M phenophase rows across 1,544 US plant species & 52,751 stations | **Gold-standard phenology**: 205 standardized phenophases with **both presence and true absence (`0`/`1`)** + intensity, exact station WGS84 coords & `YYYY-MM-DD`, plus `Wild`/`Watering` flags to exclude irrigated backyard plants | Open REST API (`https://services.usanpn.org/npn_portal/`, no API key needed); **CC0 1.0** |
+| **EPA NWCA** *(National Wetland Condition Assessment)* | ~5,000 US wetland sites (2011, 2016, 2021) | Complete vascular species cover + **co-located hydric soil profiles, organic/peat layers, texture, pH, bulk density** — fills the `PEAT`/`WETL`/`MUDD` gap | Bulk flat CSVs (`epa.gov/national-aquatic-resource-surveys`); **US Public Domain** |
+| **NEON** (`DP1.10058.001` + `DP1.10055.001` + soils) | 47 US terrestrial sites (~1,200+ plots, multi-year since ~2014) | Sub-meter GPS, 1m² `otherVariables` ground-surface substrate cover (rock, bare soil, litter, standing water, moss, lichen, downed wood), co-located lab soils, and tagged-individual phenology | Open REST API (`https://data.neonscience.org/api/v0/`); **CC0** |
+| **GBIF `DWCA` (`PRESERVED_SPECIMEN`)** | 4.84M US Plantae specimens (1980–2026 w/ valid coords + exact `YYYY-MM-DD`; 834k non-vascular) | National herbarium backbone (NYBG, NMNH, CAS, Harvard, CCH2 `PPO_*` phenology via `ExtendedMeasurementOrFact`, CPNWH, CNH, ~90–95% of SEINet) with `habitat` (~71%), `occurrenceRemarks` (~61%), `reproductiveCondition` (~26%) | Async GBIF `DWCA` Download API (free account; pass `verbatimExtensions` for `ExtendedMeasurementOrFact`). 59% `CC0`/`CC-BY`. |
+
+### 4.2 Tier 2 — Additional Field Photos & Specialized Portals
+
+- **Pl@ntNet Community (via GBIF `datasetKey=7a3679ef-5582-4aaa-81f0-8c2545cafc81`)**: 125,427 US field-photo observations (median 12 m GPS accuracy, exact dates, `CC BY 4.0`) with organ/phenology tags (`flower`, `fruit`, `leaf`, `bark`, `habit`) inside `media[].title`. Mostly close-up organs, so run behind our ConvNeXt+DINOv2 `UNKN` visibility gate.
+- **VegBank (v2.0 API `https://api.vegbank.org`)**: ~142k US vegetation plots (strong in Eastern/Southeastern forests via CVS + NPS) with `% rock`, `% bare soil`, `% litter`, `surficial_deposits`, and `soils` horizon tables (filter out rare-species fuzzed plots).
+- **Consortium of Bryophyte Herbaria (CNABH)** (`bryophyteportal.org/portal/content/dwca/rss.xml`): 100 static DwC-A feeds; ~49% of records carry Symbiota's `substrate` column dropped by GBIF.
+- **Calflora (CA only)**: Not mirrored on GBIF; unique California field observations with exact coords (`georef=a`), `habitat`, `orig_notes`, structured `phenology`, and linked field photos (research `X-API-Key` via `info@calflora.org`, or CSV/GeoJSON export excluding iNat & CCH).
+- **Niche CC0/CC-BY GBIF Human-Observation Photo Sets**: Prairie Fen Biodiversity Project (14.5k CC0 wetland records), USFWS Alaska/Kenai NWR (17.3k CC0), Vanderbilt Bioimages (3.5k CC-BY), Marc Kummel CA (5k CC-BY).
+
+### 4.3 Verified Traps & Sources to Skip
+
+- **Legacy iDigBio API v2 (`search.idigbio.org/v2/`)**: Officially **retired**; >98% of former US providers migrated directly to GBIF (`idigbio.gbif.us` is a GBIF Hosted Portal).
+- **GBIF AWS/Azure Open Parquet (`SIMPLE_PARQUET`)**: Only 50 columns — **omits `habitat`, `reproductiveCondition`, `occurrenceRemarks`, `associatedTaxa`, and image URLs**. Always use GBIF `DWCA` (or `SQL_TSV_ZIP` if images/extensions aren't needed).
+- **USFS FIA (`P2VEG_SUBP_SPP`) & USDA NRCS NRI**: Public FIA coordinates are randomly fuzzed **0.5–1.0 mi** and swapped across counties (breaks 10–30 m gNATSGO soil polygon joins); NRI point coordinates are legally confidential under `7 U.S.C. § 2276`.
+- **CalPhotos / Observation.org / Wikimedia / Flickr / County-Atlas Portals**: CalPhotos lacks an API/bulk export and prohibits scraping; Observation.org has only ~1.2k US plant photos; Wikimedia/Flickr are heavily garden/cultivated-biased; LBJ Wildflower Center, Flora of Virginia, Go Botany, and WildflowerSearch are species profiles or county checklists without point-level observation dates.
+
+### 4.4 Cross-Source Join Hygiene & Deduplication
+
+1. **Multi-source primary keys**: Preserve `observations.inat_id` as an internal signed 64-bit integer key (`> 0` for iNaturalist, deterministic negative hash for non-iNat sources) paired with `data_source` + `source_record_id` (`UNIQUE(data_source, source_record_id)`), keeping all downstream gNATSGO, MRMS/Stage IV/GridMET rainfall, substrate, phenology, and species stats pipelines 100% unified.
+2. **Coordinate accuracy gating for gNATSGO**: Only join herbarium records to 10–30 m gNATSGO soil map units when coordinates are not obscured/generalized and uncertainty is low (`coordinate_uncertainty_m <= 250 m` or explicit GPS georeferencing; exclude county/locality centroids). Coarser records (`<= 4,000 m`) remain valid for 4 km GridMET / Stage IV rainfall.
+3. **Biological duplicate-sheet deduplication**: For herbarium specimens (`PRESERVED_SPECIMEN`), deduplicate or down-weight duplicate sheets pressed from the same individual across institutions using `(normalized recordedBy, recordNumber, eventDate, species_symbol)`.
+4. **Substrate provenance hierarchy**: Weight `field_measured` (BLM AIM LPI / soil pits, NEON 1m² cover, EPA NWCA hydric pits) and `manual` highest (`1.5`), followed by `photo_vision` (`1.2`), `notes_nlp` / botanist habitat text (`1.0`), and `gnatsgo_inferred` (`0.8`).

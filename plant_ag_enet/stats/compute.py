@@ -15,6 +15,7 @@ from plant_ag_enet.taxonomy import SUBSTRATE_SPECS, PhenologyStage
 
 SOURCE_WEIGHTS: dict[str, float] = {
     "manual": 1.5,
+    "field_measured": 1.5,
     "photo_vision": 1.2,
     "notes_nlp": 1.0,
     "gnatsgo_inferred": 0.8,

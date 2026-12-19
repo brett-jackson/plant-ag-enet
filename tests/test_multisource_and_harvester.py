@@ -1,0 +1,259 @@
+"""Tests for multi-source ingestors (SEINet, BLM AIM, USA-NPN) and web harvester controls."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from plant_ag_enet.db.schema import Database, make_external_obs_id, utc_now_iso
+from plant_ag_enet.ingest.blm_aim import BlmAimIngestor, infer_aim_field_substrate
+from plant_ag_enet.ingest.seinet import SEINetIngestor
+from plant_ag_enet.ingest.usa_npn import UsaNpnIngestor
+from plant_ag_enet.stats.compute import compute_all_stats
+from plant_ag_enet.taxonomy import SubstrateCode
+from plant_ag_enet.web import (
+    DEFAULT_HARVESTER_CONFIG,
+    ExplorerQueries,
+    HarvesterController,
+    _parse_run_metrics,
+    make_handler,
+)
+
+
+def _seed_species(db: Database) -> None:
+    db.init_db()
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO species (
+                usda_symbol, scientific_name, common_name, family, genus, taxon_rank, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'species', ?)
+            """,
+            [
+                ("ERFA2", "Eriogonum fasciculatum", "Eastern Mojave buckwheat", "Polygonaceae", "Eriogonum", now),
+                ("JUOS", "Juniperus osteosperma", "Utah juniper", "Cupressaceae", "Juniperus", now),
+                ("ACRU", "Acer rubrum", "Red maple", "Sapindaceae", "Acer", now),
+            ],
+        )
+
+
+def test_external_obs_id_deterministic_negative() -> None:
+    a = make_external_obs_id("seinet", "12345")
+    b = make_external_obs_id("seinet", "12345")
+    c = make_external_obs_id("blm_aim", "12345")
+    assert a == b
+    assert a < 0
+    assert c < 0
+    assert a != c
+
+
+def test_aim_field_substrate_inference() -> None:
+    res = infer_aim_field_substrate(
+        {
+            "AH_RockCover": 42.0,
+            "BareSoilCover": 18.0,
+            "AH_TotalLitterCover": 20.0,
+            "EcolSiteName": "Dry Mountain Shale Outcrop",
+        }
+    )
+    assert res is not None
+    primary, secondary, conf, evidence = res
+    assert primary == SubstrateCode.CRAG
+    assert secondary == SubstrateCode.CLAY
+    assert conf >= 0.7
+    assert "rock=42.0%" in evidence
+
+
+def test_seinet_blm_aim_and_usa_npn_ingestors(tmp_path: Path) -> None:
+    db = Database(tmp_path / "multi.db")
+    _seed_species(db)
+
+    # 1. SEINet ingestor (mocked API)
+    seinet = SEINetIngestor(db, min_interval_s=0.0)
+    seinet._get_json = lambda path, params: {  # type: ignore[method-assign]
+        "endOfRecords": True,
+        "results": [
+            {
+                "occid": 99001,
+                "occurrenceID": "uuid-seinet-1",
+                "sciname": "Eriogonum fasciculatum var. polifolium",
+                "decimalLatitude": 33.45,
+                "decimalLongitude": -111.82,
+                "coordinateUncertaintyInMeters": 50,
+                "eventDate": "2024-04-12",
+                "country": "United States",
+                "stateProvince": "Arizona",
+                "locality": "Superstition Mountains",
+                "habitat": "Granitic rock crevices on steep rocky slope",
+                "substrate": "granite bedrock",
+                "reproductiveCondition": "flowers and young fruit",
+                "institutionCode": "ASU",
+                "basisOfRecord": "PreservedSpecimen",
+            }
+        ],
+    }
+    res_s = seinet.ingest_collection(collid=1, max_records=10)
+    assert res_s.observations_stored == 1
+    assert res_s.species_matched == 1
+    assert res_s.phenology_stored >= 2
+    assert res_s.substrates_stored == 1
+
+    # 2. BLM AIM ingestor (mocked ArcGIS)
+    aim = BlmAimIngestor(db, min_interval_s=0.0)
+
+    def _fake_arcgis(url: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "TerrADat_Hub" in url:
+            return [
+                {
+                    "OBJECTID": 1,
+                    "PrimaryKey": "CO_PLOT_001",
+                    "PlotID": "GJFO-134",
+                    "State": "CO",
+                    "CountyName": "Mesa",
+                    "Latitude_NAD83": 39.127,
+                    "Longitude_NAD83": -108.23,
+                    "DateVisited": 1727352000000,
+                    "EcologicalSiteId": "R048AY242CO",
+                    "EcolSiteName": "Dry Mountain Shale",
+                    "BareSoilCover": 18.0,
+                    "AH_RockCover": 38.0,
+                    "AH_TotalLitterCover": 25.0,
+                    "AH_DuffCover": 0.0,
+                    "AH_MossCover": 1.0,
+                    "AH_WaterCover": 0.0,
+                }
+            ]
+        return [
+            {
+                "PrimaryKey": "CO_PLOT_001",
+                "CurrentPLANTSCode": "JUOS",
+                "ScientificName": "Juniperus osteosperma",
+                "CommonName": "Utah juniper",
+                "AH_SpeciesCover": 12.5,
+                "GlobalID": "{GUID-1}",
+            }
+        ]
+
+    aim._query_arcgis = _fake_arcgis  # type: ignore[method-assign]
+    res_a = aim.ingest_plots(state="CO", max_plots=10)
+    assert res_a.observations_stored == 1
+    assert res_a.species_matched == 1
+    assert res_a.substrates_stored == 1
+
+    # 3. USA-NPN ingestor (mocked REST)
+    npn = UsaNpnIngestor(db)
+    npn._fetch_observations = lambda params: [  # type: ignore[method-assign]
+        {
+            "observation_id": 5001,
+            "individual_id": 8801,
+            "site_id": 57029,
+            "kingdom": "Plantae",
+            "genus": "Acer",
+            "species": "rubrum",
+            "common_name": "red maple",
+            "state": "MA",
+            "latitude": 42.538,
+            "longitude": -72.172,
+            "observation_date": "2025-05-01",
+            "phenophase_status": 1,
+            "phenophase_description": "Breaking leaf buds",
+        },
+        {
+            "observation_id": 5002,
+            "individual_id": 8801,
+            "site_id": 57029,
+            "kingdom": "Plantae",
+            "genus": "Acer",
+            "species": "rubrum",
+            "common_name": "red maple",
+            "state": "MA",
+            "latitude": 42.538,
+            "longitude": -72.172,
+            "observation_date": "2025-05-01",
+            "phenophase_status": 1,
+            "phenophase_description": "Open flowers",
+        },
+        {
+            "observation_id": 5003,
+            "individual_id": 8801,
+            "site_id": 57029,
+            "kingdom": "Plantae",
+            "genus": "Acer",
+            "species": "rubrum",
+            "common_name": "red maple",
+            "state": "MA",
+            "latitude": 42.538,
+            "longitude": -72.172,
+            "observation_date": "2025-05-01",
+            "phenophase_status": 0,  # negative absence ignored
+            "phenophase_description": "Ripe fruits",
+        },
+    ]
+    res_n = npn.ingest_range(d1="2025-05-01", d2="2025-05-02")
+    assert res_n.observations_stored == 1
+    assert res_n.species_matched == 1
+    assert res_n.phenology_stored == 2
+
+    # Downstream stats & status work seamlessly across all 3 external sources
+    stats_res = compute_all_stats(db)
+    assert stats_res.species_substrate_rows == 3
+    summary = db.get_status_summary()
+    assert summary["observations_by_source"] == {"blm_aim": 1, "seinet": 1, "usa_npn": 1}
+    assert summary["substrates_by_source"]["field_measured"] == 1
+    assert summary["substrates_by_source"]["notes_nlp"] == 1
+
+
+def test_harvester_controller_and_http_endpoints(tmp_path: Path) -> None:
+    db = Database(tmp_path / "web.db")
+    db.init_db()
+    log_file = tmp_path / "overnight_summer.log"
+    log_file.write_text(
+        "2026-12-19 00:29:40 [INFO] Starting overnight batch runner (pid=94331, hours=720.00, batch_size=50)\n"
+        "2026-12-19 00:29:40 [INFO] --- Cycle 1 starting ---\n"
+        "2026-12-19 00:29:41 [INFO] [Cycle 1] iNat: +50 obs (+96 photos, +95 phenology, last_id=372463108, exhausted=False)\n"
+        "2026-12-19 00:29:44 [INFO] [Cycle 1] Photo substrate (cnn:convnext+dinov2): 50/50 classified\n"
+        "2026-12-19 00:30:14 [INFO] [Cycle 1] gNATSGO: +48 enriched (2 cache hits, 0 no_cov, 0 errors)\n"
+        "2026-12-19 00:35:00 [INFO] [Cycle 10] Radar+GridMET batch: +500 CONUS, +2 AK/HI/PR (radar dl=0 cached=500, gridmet dl=0, err=0)\n"
+        "2026-12-19 00:35:05 [INFO] [Cycle 10] Stats refreshed: 5824 species substrate rows, 22488 rainfall×phenology rows (cycle 120.0s)\n",
+        encoding="utf-8",
+    )
+
+    metrics = _parse_run_metrics(log_file.read_text(encoding="utf-8").splitlines())
+    assert metrics["planned_hours"] == 720.0
+    assert metrics["obs_added"] == 50
+    assert metrics["photos_classified"] == 50
+    assert metrics["gnatsgo_enriched"] == 48
+    assert metrics["rainfall_enriched"] == 502
+    assert metrics["species_count"] == 5824
+
+    ctrl = HarvesterController(db.path, log_file=log_file, pid_file=tmp_path / "test.pid")
+    cmd = ctrl.build_command(dict(DEFAULT_HARVESTER_CONFIG))
+    assert "--hours" in cmd and "720.0" in cmd
+    assert "--rainfall-every" in cmd
+
+    # Spin up local test HTTP server and verify /api/harvester/status & /api/harvester/stop when idle
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ExplorerQueries(db), ctrl))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/harvester/status") as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+            assert data["running"] is False
+            assert data["config"]["hours"] == 720.0
+            assert data["metrics"]["obs_added"] == 50
+            assert len(data["log_lines"]) == 7
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+            html = resp.read().decode("utf-8")
+            assert "Start 1-Month Run" in html
+            assert "Data Harvester Control" in html
+    finally:
+        server.shutdown()
+        server.server_close()

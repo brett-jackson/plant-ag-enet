@@ -306,9 +306,15 @@ def classify_notes_batch(
     with db.session() as conn:
         rows = conn.execute(
             f"""
-            SELECT o.inat_id, o.description, o.tags_json, o.place_guess
+            SELECT o.inat_id, o.description, o.tags_json, o.place_guess,
+                   o.habitat_text, o.substrate_raw
             FROM observations o
-            WHERE (o.description IS NOT NULL OR o.tags_json IS NOT NULL)
+            WHERE (
+                o.description IS NOT NULL
+                OR o.tags_json IS NOT NULL
+                OR o.habitat_text IS NOT NULL
+                OR o.substrate_raw IS NOT NULL
+            )
             {where_extra}
             ORDER BY o.ingested_at DESC, o.inat_id DESC
             LIMIT ?
@@ -323,7 +329,13 @@ def classify_notes_batch(
     with db.session() as conn:
         for row in rows:
             tags = json.loads(row["tags_json"]) if row["tags_json"] else None
-            res = extractor.extract(row["description"], tags=tags, place_guess=row["place_guess"])
+            text_parts = [
+                part.strip()
+                for part in (row["substrate_raw"], row["habitat_text"], row["description"])
+                if part and str(part).strip()
+            ]
+            combined_text = " ; ".join(text_parts) if text_parts else None
+            res = extractor.extract(combined_text, tags=tags, place_guess=row["place_guess"])
             if res is None:
                 continue
             conn.execute(
