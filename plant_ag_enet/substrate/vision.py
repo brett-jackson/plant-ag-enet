@@ -539,6 +539,13 @@ def get_photo_classifier(
             model=model or MlxVisionClassifier.DEFAULT_MODEL,
             adapter_path=adapter_path,
         )
+    if p == "cnn":
+        from plant_ag_enet.substrate.cnn import (
+            DEFAULT_CNN_MODEL_PATH,
+            ConvNeXtSubstrateClassifier,
+        )
+
+        return ConvNeXtSubstrateClassifier(model_path=model or DEFAULT_CNN_MODEL_PATH)
     if p in ("heuristic", "stub"):
         return HeuristicStubClassifier()
     raise ValueError(f"Unsupported photo classifier provider: {provider}")
@@ -555,9 +562,26 @@ def classify_photos_batch(
 ) -> tuple[int, int]:
     """Classify observation photos in batches and persist to `observation_substrates`.
 
+    Uses parallel HTTP downloads + GPU batching automatically for `ConvNeXtSubstrateClassifier`.
+
     Returns:
         (attempted_count, succeeded_count)
     """
+    if classifier.model_name.startswith("cnn:"):
+        from plant_ag_enet.substrate.cnn import (
+            ConvNeXtSubstrateClassifier,
+            classify_photos_cnn_batch,
+        )
+
+        if isinstance(classifier, ConvNeXtSubstrateClassifier):
+            return classify_photos_cnn_batch(
+                db,
+                classifier,
+                limit=limit,
+                first_photo_only=first_photo_only,
+                reclassify=reclassify,
+            )
+
     idx_filter = "AND p.photo_index = 0" if first_photo_only else ""
     reclass_filter = "" if reclassify else """
         AND NOT EXISTS (

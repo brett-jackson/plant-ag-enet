@@ -85,15 +85,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "--provider",
         type=str,
         default="auto",
-        choices=["auto", "gemini", "anthropic", "openai", "mlx", "heuristic"],
-        help="Vision backend ('mlx' runs local Qwen2.5-VL on Apple Silicon; 'auto' picks API key else stub)",
+        choices=["auto", "cnn", "gemini", "anthropic", "openai", "mlx", "heuristic"],
+        help="Vision backend ('cnn' = fast local ConvNeXt/DINOv2; 'mlx' = local Qwen2.5-VL; 'auto' = API key else stub)",
     )
-    p_cp.add_argument("--model", type=str, default=None, help="Override provider model name")
+    p_cp.add_argument("--model", type=str, default=None, help="Model ID or path (e.g. data/cnn_substrate/model.joblib for --provider cnn)")
     p_cp.add_argument("--adapter-path", type=Path, default=None, help="Optional MLX LoRA adapter directory (for --provider mlx)")
     p_cp.add_argument("--limit", type=int, default=50, help="Max photos to classify in this batch")
     p_cp.add_argument("--all-photos", action="store_true", help="Classify every photo per observation, not just primary photo")
     p_cp.add_argument("--delay", type=float, default=0.0, help="Delay between vision calls (seconds)")
     p_cp.add_argument("--reclassify", action="store_true", help="Reclassify photos that already have photo_vision rows")
+
+    # train-cnn
+    p_cnn = sub.add_parser(
+        "train-cnn",
+        help="Train fast two-head ConvNeXt (+ optional DINOv2) substrate classifier on labeled photos",
+    )
+    p_cnn.add_argument("--labels", type=Path, default=Path("data/training_v2/teacher_labels_combined.jsonl"))
+    p_cnn.add_argument("--output-dir", type=Path, default=Path("data/cnn_substrate"))
+    p_cnn.add_argument("--backbone", type=str, default="convnext+dinov2", choices=["convnext", "convnext+dinov2"])
+    p_cnn.add_argument("--val-fraction", type=float, default=0.2)
+    p_cnn.add_argument("--fixed-valid-jsonl", type=Path, default=None, help="Optional valid.jsonl to pin exact validation split")
+    p_cnn.add_argument("--vis-threshold", type=float, default=0.50)
+    p_cnn.add_argument("--seed", type=int, default=42)
 
     # sample-training-photos
     p_smp = sub.add_parser("sample-training-photos", help="Download a stratified iNat photo sample for teacher labeling & LoRA fine-tuning")
@@ -129,7 +142,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # eval-photos
     p_ev = sub.add_parser("eval-photos", help="Evaluate a photo substrate classifier against valid.jsonl")
     p_ev.add_argument("--valid-jsonl", type=Path, default=Path("data/training/mlx_dataset/valid.jsonl"))
-    p_ev.add_argument("--provider", type=str, default="mlx", choices=["mlx", "gemini", "anthropic", "openai", "heuristic"])
+    p_ev.add_argument("--provider", type=str, default="cnn", choices=["cnn", "mlx", "gemini", "anthropic", "openai", "heuristic"])
     p_ev.add_argument("--model", type=str, default=None)
     p_ev.add_argument("--adapter-path", type=Path, default=None)
     p_ev.add_argument("--max-samples", type=int, default=None)
@@ -168,7 +181,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--order", type=str, default="desc", choices=["asc", "desc"])
     p_run.add_argument("--d1", type=str, default=None)
     p_run.add_argument("--d2", type=str, default=None)
-    p_run.add_argument("--photo-provider", type=str, default="auto", choices=["auto", "gemini", "anthropic", "openai", "heuristic", "skip"])
+    p_run.add_argument("--photo-provider", type=str, default="auto", choices=["auto", "cnn", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"])
     p_run.add_argument("--enrich-limit", type=int, default=50)
 
     # run-overnight
@@ -190,7 +203,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--d1", type=str, default=None)
     p_ov.add_argument("--d2", type=str, default=None)
     p_ov.add_argument("--cursor-key", type=str, default=None)
-    p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"])
+    p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "cnn", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"])
     p_ov.add_argument("--gnatsgo-interval", type=float, default=0.65)
     p_ov.add_argument("--rainfall-interval", type=float, default=1.0)
     p_ov.add_argument("--stats-every", type=int, default=1, help="Refresh species stats every N cycles")
@@ -401,6 +414,28 @@ def main(argv: list[str] | None = None) -> int:
             reclassify=args.reclassify,
         )
         print(f"Photo substrate classification ({clf.model_name}): attempted {att}, stored {ok}.")
+        return 0
+
+    if args.command == "train-cnn":
+        from plant_ag_enet.substrate.cnn import train_cnn_classifier
+
+        res = train_cnn_classifier(
+            args.labels,
+            args.output_dir,
+            backbone=args.backbone,
+            val_fraction=args.val_fraction,
+            fixed_valid_jsonl=args.fixed_valid_jsonl,
+            vis_threshold=args.vis_threshold,
+            seed=args.seed,
+        )
+        print(
+            f"Trained CNN ({res.backbone}) in {res.elapsed_seconds}s -> {res.model_path}\n"
+            f"  Split: {res.train_count} train / {res.valid_count} valid\n"
+            f"  Accuracy: exact={res.exact_accuracy:.1%}, group={res.group_accuracy:.1%}, "
+            f"UNKN prec={res.unkn_precision:.1%} rec={res.unkn_recall:.1%}\n"
+            f"  Calibration: right={res.mean_conf_right:.3f} vs wrong={res.mean_conf_wrong:.3f} | "
+            f"p>=0.60: acc={res.acc_at_p60:.1%} (n={res.n_at_p60}/{res.valid_count})"
+        )
         return 0
 
     if args.command == "sample-training-photos":

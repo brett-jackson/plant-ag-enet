@@ -86,9 +86,12 @@ Re-running the same `ingest-inat` command automatically resumes from the stored 
 plant-ag-enet classify-notes --limit 1000
 
 # Classify visible substrates in photos
-# Option A: Local Apple Silicon MLX (Qwen2.5-VL-3B-4bit, optionally with your LoRA adapter)
+# Option A (fastest & best calibrated): Local two-head ConvNeXt (+ DINOv2) CNN (~60-85 img/s on Apple Silicon)
+plant-ag-enet train-cnn --labels data/training_v2/teacher_labels_combined.jsonl --output-dir data/cnn_substrate
+plant-ag-enet classify-photos --provider cnn --model data/cnn_substrate/model.joblib --limit 5000
+# Option B: Local Apple Silicon MLX Qwen2.5-VL-3B (with optional LoRA adapter)
 plant-ag-enet classify-photos --provider mlx --adapter-path data/lora_substrate --limit 200
-# Option B: Cloud vision API (auto-detects GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY)
+# Option C: Cloud vision API (auto-detects GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY)
 export GEMINI_API_KEY="..."
 plant-ag-enet classify-photos --provider auto --limit 100
 

@@ -24,8 +24,9 @@ plant-ag-enet/
 │   │   └── inat.py                      # Resumable batch iNaturalist v1 harvester (cursoring, photos, phenology, species matching)
 │   ├── substrate/
 │   │   ├── __init__.py
+│   │   ├── cnn.py                       # Fast two-head ConvNeXt (+ optional DINOv2) classifier + batched MPS inference
 │   │   ├── notes.py                     # Botanical/edaphic regex extractor over observer descriptions & tags
-│   │   ├── vision.py                    # Pluggable Vision classifiers (Gemini, Anthropic, OpenAI, Apple Silicon MLX, HeuristicStub)
+│   │   ├── vision.py                    # Pluggable Vision classifiers (CNN, Gemini, Anthropic, OpenAI, Apple Silicon MLX, HeuristicStub)
 │   │   ├── mlx_train.py                 # Stratified photo sampling, MLX-VLM SFT dataset prep, QLoRA trainer & evaluator
 │   │   └── gnatsgo_infer.py             # Deterministic gNATSGO/SSURGO soil -> SubstrateCode inference rules
 │   ├── enrich/
