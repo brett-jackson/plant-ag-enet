@@ -205,8 +205,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov.add_argument("--cursor-key", type=str, default=None)
     p_ov.add_argument("--photo-provider", type=str, default="skip", choices=["auto", "cnn", "gemini", "anthropic", "openai", "mlx", "heuristic", "skip"])
     p_ov.add_argument("--gnatsgo-interval", type=float, default=0.65)
-    p_ov.add_argument("--rainfall-interval", type=float, default=1.0)
-    p_ov.add_argument("--stats-every", type=int, default=1, help="Refresh species stats every N cycles")
+    p_ov.add_argument("--rainfall-every", type=int, default=10, help="Run batched Radar+GridMET rainfall every N cycles (plus shutdown flush)")
+    p_ov.add_argument("--stats-every", type=int, default=2, help="Refresh species stats every N cycles")
     p_ov.add_argument("--log-file", type=Path, default=Path("data/overnight.log"))
     p_ov.add_argument("--pid-file", type=Path, default=Path("data/overnight.pid"))
 
@@ -621,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
             cursor_key=args.cursor_key,
             photo_provider=args.photo_provider,
             gnatsgo_interval_s=args.gnatsgo_interval,
-            rainfall_interval_s=args.rainfall_interval,
+            rainfall_every_n_cycles=args.rainfall_every,
             stats_every_n_cycles=args.stats_every,
             log_file=args.log_file,
             pid_file=args.pid_file,

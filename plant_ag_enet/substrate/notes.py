@@ -310,7 +310,7 @@ def classify_notes_batch(
             FROM observations o
             WHERE (o.description IS NOT NULL OR o.tags_json IS NOT NULL)
             {where_extra}
-            ORDER BY o.inat_id ASC
+            ORDER BY o.ingested_at DESC, o.inat_id DESC
             LIMIT ?
             """,
             (limit,),

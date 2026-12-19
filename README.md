@@ -115,7 +115,7 @@ plant-ag-enet run-pipeline --state CO --phenology-only --batch-size 50 --enrich-
 Or run resilient continuous batches overnight (with `caffeinate -is` on macOS to prevent idle sleep while running):
 
 ```bash
-caffeinate -is plant-ag-enet run-overnight --hours 9 --batch-size 50 --enrich-limit 50
+caffeinate -is plant-ag-enet run-overnight --hours 9 --batch-size 50 --enrich-limit 50 --photo-provider cnn --rainfall-every 10
 # Monitor live progress:
 tail -f data/overnight.log
 # Stop cleanly at any time (finishes current step & refreshes stats):
