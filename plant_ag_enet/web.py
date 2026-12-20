@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from plant_ag_enet.coordinator import plan_auto_states, weather_cache_size_bytes
 from plant_ag_enet.db.schema import Database
 from plant_ag_enet.ingest.coverage import get_db_date_coverage_summary
+from plant_ag_enet.stats.outliers import compute_outliers, save_outlier_review
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS
 from plant_ag_enet.us_map import US_MAP_VIEWBOX, US_STATE_SVG
 
@@ -1303,6 +1304,152 @@ class ExplorerQueries:
         finally:
             conn.close()
 
+    def list_outliers(
+        self,
+        *,
+        q: str = "",
+        axis: str = "",
+        review: str = "unreviewed",
+        source: str = "",
+        has_photo: bool = False,
+        min_score: float = 0.0,
+        limit: int = 24,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        conn = self._connect_ro()
+        try:
+            # Summary stats across the full observation_outliers table
+            axis_counts = dict(
+                conn.execute(
+                    "SELECT primary_axis, COUNT(*) FROM observation_outliers GROUP BY primary_axis"
+                ).fetchall()
+            )
+            verdict_counts = dict(
+                conn.execute(
+                    """
+                    SELECT r.verdict, COUNT(*)
+                    FROM outlier_reviews r
+                    INNER JOIN observation_outliers ou ON ou.inat_id = r.inat_id
+                    GROUP BY r.verdict
+                    """
+                ).fetchall()
+            )
+            last_comp = conn.execute(
+                "SELECT MAX(computed_at) FROM observation_outliers"
+            ).fetchone()[0]
+
+            clauses = ["ou.overall_score >= ?"]
+            params: list[Any] = [max(0.0, min_score)]
+
+            if q:
+                clauses.append(
+                    "(ou.scientific_name LIKE ? OR ou.species_symbol LIKE ? "
+                    "OR COALESCE(o.state_code,'') LIKE ? OR COALESCE(o.place_guess,'') LIKE ? "
+                    "OR COALESCE(ou.reasons_json,'') LIKE ? OR COALESCE(rv.notes,'') LIKE ?)"
+                )
+                like = f"%{q}%"
+                params.extend([like, like, like, like, like, like])
+            if axis in ("substrate", "soil", "weather", "multi"):
+                if axis == "multi":
+                    clauses.append("ou.primary_axis = 'multi'")
+                elif axis == "substrate":
+                    clauses.append("ou.substrate_score > 0")
+                elif axis == "soil":
+                    clauses.append("ou.soil_score > 0")
+                elif axis == "weather":
+                    clauses.append("ou.weather_score > 0")
+            if source:
+                clauses.append("o.data_source = ?")
+                params.append(source)
+            if has_photo:
+                clauses.append("EXISTS (SELECT 1 FROM observation_photos p WHERE p.inat_id = o.inat_id)")
+
+            if review == "unreviewed":
+                clauses.append("rv.inat_id IS NULL")
+            elif review == "reviewed":
+                clauses.append("rv.inat_id IS NOT NULL")
+            elif review and review != "all":
+                clauses.append("rv.verdict = ?")
+                params.append(review)
+
+            where_sql = " AND ".join(clauses)
+            total = conn.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM observation_outliers ou
+                INNER JOIN observations o ON o.inat_id = ou.inat_id
+                LEFT JOIN outlier_reviews rv ON rv.inat_id = ou.inat_id
+                WHERE {where_sql}
+                """,
+                params,
+            ).fetchone()[0]
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    ou.inat_id, ou.species_symbol, ou.scientific_name, ou.n_species_obs,
+                    ou.primary_axis, ou.overall_score, ou.substrate_score, ou.soil_score, ou.weather_score,
+                    ou.reasons_json, ou.species_profile_json, ou.computed_at,
+                    o.url, o.common_name, o.observed_on, o.state_code, o.place_guess,
+                    o.latitude, o.longitude, o.obscured, o.description,
+                    o.data_source, o.source_collection, o.habitat_text,
+                    rv.verdict AS review_verdict, rv.suggested_substrate_code AS review_substrate,
+                    rv.notes AS review_notes, rv.reviewer AS review_reviewer, rv.reviewed_at AS review_at,
+                    (SELECT COALESCE(p.url_medium, p.url_square)
+                     FROM observation_photos p WHERE p.inat_id = o.inat_id
+                     ORDER BY p.photo_index ASC LIMIT 1) AS photo_url,
+                    (SELECT s.substrate_code FROM observation_substrates s
+                     WHERE s.inat_id = o.inat_id AND s.source = 'manual' LIMIT 1) AS manual_sub,
+                    (SELECT s.substrate_code FROM observation_substrates s
+                     WHERE s.inat_id = o.inat_id AND s.source = 'field_measured' LIMIT 1) AS field_sub,
+                    (SELECT s.substrate_code FROM observation_substrates s
+                     WHERE s.inat_id = o.inat_id AND s.source = 'photo_vision' LIMIT 1) AS photo_sub,
+                    (SELECT s.substrate_code FROM observation_substrates s
+                     WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' LIMIT 1) AS notes_sub,
+                    (SELECT s.substrate_code FROM observation_substrates s
+                     WHERE s.inat_id = o.inat_id AND s.source = 'gnatsgo_inferred' LIMIT 1) AS gnatsgo_sub,
+                    gm.muname, gm.texture_desc, gm.ph_h2o, gm.sand_pct, gm.organic_matter_pct,
+                    r.precip_30d_mm, r.precip_365d_mm, r.mean_temp_30d_c
+                FROM observation_outliers ou
+                INNER JOIN observations o ON o.inat_id = ou.inat_id
+                LEFT JOIN outlier_reviews rv ON rv.inat_id = ou.inat_id
+                LEFT JOIN observation_gnatsgo og ON og.inat_id = o.inat_id
+                LEFT JOIN gnatsgo_mapunits gm ON gm.mukey = og.mukey
+                LEFT JOIN observation_rainfall r ON r.inat_id = o.inat_id
+                WHERE {where_sql}
+                ORDER BY ou.overall_score DESC, ou.inat_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, max(1, min(100, limit)), max(0, offset)],
+            ).fetchall()
+
+            items = []
+            for row in rows:
+                d = dict(row)
+                d["inat_id_str"] = str(d["inat_id"])
+                d["reasons"] = json.loads(d.pop("reasons_json") or "[]")
+                d["species_profile"] = json.loads(d.pop("species_profile_json") or "{}")
+                items.append(d)
+
+            total_all = sum(int(v) for v in axis_counts.values())
+            total_reviewed = sum(int(v) for v in verdict_counts.values())
+            return {
+                "total": total,
+                "summary": {
+                    "total_all": total_all,
+                    "multi": int(axis_counts.get("multi", 0)),
+                    "substrate": int(axis_counts.get("substrate", 0)),
+                    "soil": int(axis_counts.get("soil", 0)),
+                    "weather": int(axis_counts.get("weather", 0)),
+                    "reviewed": total_reviewed,
+                    "verdict_counts": verdict_counts,
+                    "computed_at": last_comp,
+                },
+                "items": items,
+            }
+        finally:
+            conn.close()
+
 
 INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -1404,6 +1551,21 @@ INDEX_HTML = """<!doctype html>
   .hv-log .ln-rain { color: #38bdf8; }
   .hv-log .ln-warn { color: #fbbf24; }
   .hv-log .ln-stop { color: #f87171; font-weight: 600; }
+  .out-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 14px; }
+  .out-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+  .out-card img { width: 100%; height: 210px; object-fit: cover; background: #090e0c; cursor: pointer; }
+  .out-card .body { padding: 12px 14px; font-size: 12px; display: flex; flex-direction: column; gap: 7px; flex: 1; }
+  .out-reasons { background: #09120f; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .out-reason { font-size: 12px; line-height: 1.35; }
+  .ax-multi { background: rgba(244,63,94,0.2); color: #fda4af; border-color: rgba(244,63,94,0.4); }
+  .ax-substrate { background: rgba(168,85,247,0.2); color: #d8b4fe; border-color: rgba(168,85,247,0.4); }
+  .ax-soil { background: rgba(217,119,6,0.2); color: #fcd34d; border-color: rgba(217,119,6,0.4); }
+  .ax-weather { background: rgba(56,189,248,0.2); color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
+  .rv-box { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
+  .rv-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .rv-row select, .rv-row input { padding: 5px 8px; font-size: 12px; }
+  .rv-btn { background: var(--accent); color: #052e1c; border: none; padding: 6px 11px; border-radius: 6px; font-weight: 700; font-size: 12px; cursor: pointer; }
+  .rv-btn:hover { background: #6ee7b7; }
 </style>
 </head>
 <body>
@@ -1414,6 +1576,7 @@ INDEX_HTML = """<!doctype html>
     <button data-tab="species">Species</button>
     <button data-tab="taxa">Families &amp; Genera</button>
     <button data-tab="observations">Observations &amp; Photos</button>
+    <button data-tab="outliers">Outliers</button>
     <button data-tab="harvester" id="nav-harvester"><span class="dot" id="hv-nav-dot"></span>Harvester</button>
   </nav>
 </header>
@@ -1422,6 +1585,7 @@ INDEX_HTML = """<!doctype html>
   <section id="tab-species" style="display:none"></section>
   <section id="tab-taxa" style="display:none"></section>
   <section id="tab-observations" style="display:none"></section>
+  <section id="tab-outliers" style="display:none"></section>
   <section id="tab-harvester" style="display:none"></section>
 </main>
 <div class="modal-bg" id="modal-bg" onclick="if(event.target===this) closeModal()">
@@ -1457,13 +1621,14 @@ document.querySelectorAll('nav button').forEach(btn => {
     btn.classList.add('active');
     const tab = btn.dataset.tab;
     ACTIVE_TAB = tab;
-    ['overview','species','taxa','observations','harvester'].forEach(t => {
+    ['overview','species','taxa','observations','outliers','harvester'].forEach(t => {
       document.getElementById('tab-'+t).style.display = (t === tab) ? '' : 'none';
     });
     if (tab === 'overview') loadOverview();
     if (tab === 'species') loadSpecies();
     if (tab === 'taxa') loadTaxa();
     if (tab === 'observations') loadObservations();
+    if (tab === 'outliers') loadOutliers();
     if (tab === 'harvester') loadHarvester();
   });
 });
@@ -2600,6 +2765,187 @@ async function stopHarvester(srcKey) {
   }
 }
 
+const outState = { q:'', axis:'', review:'unreviewed', source:'', has_photo:false, offset:0, limit:24 };
+const VERDICT_LABELS = {
+  valid_ecology: 'Valid ecology',
+  bad_substrate: 'Bad substrate',
+  bad_location_or_date: 'Bad location / date',
+  bad_species_id: 'Bad species ID',
+  bad_weather_or_soil: 'Bad soil / weather',
+  needs_review: 'Needs review',
+};
+const VERDICT_BADGE_CLS = {
+  valid_ecology: 'g-ORGN',
+  bad_substrate: 'ax-substrate',
+  bad_location_or_date: 'g-DIST',
+  bad_species_id: 'ax-multi',
+  bad_weather_or_soil: 'ax-soil',
+  needs_review: 'g-UNKN',
+};
+const ALL_SUB_CODES = Object.keys(GROUP_MAP);
+
+async function recomputeOutliers() {
+  const btn = document.getElementById('out-recompute');
+  if (btn) { btn.disabled = true; btn.textContent = 'Recomputing...'; }
+  try {
+    await api('/api/outliers/recompute', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+    outState.offset = 0;
+    await loadOutliers();
+  } catch (err) {
+    alert('Outlier recompute failed: ' + err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Recompute Outliers'; }
+  }
+}
+
+async function submitOutlierReview(inatIdStr) {
+  const verdict = document.getElementById(`rv-verdict-${inatIdStr}`)?.value || 'valid_ecology';
+  const subCode = document.getElementById(`rv-sub-${inatIdStr}`)?.value || '';
+  const applyFix = Boolean(document.getElementById(`rv-apply-${inatIdStr}`)?.checked);
+  const notes = (document.getElementById(`rv-notes-${inatIdStr}`)?.value || '').trim();
+  const btn = document.getElementById(`rv-btn-${inatIdStr}`);
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; }
+  try {
+    await api('/api/outliers/review', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        inat_id: inatIdStr,
+        verdict,
+        suggested_substrate_code: subCode || null,
+        apply_substrate_fix: applyFix,
+        notes,
+        reviewer: 'human',
+      }),
+    });
+    await loadOutliers();
+  } catch (err) {
+    alert('Save review failed: ' + err.message);
+    if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
+  }
+}
+
+async function loadOutliers() {
+  const el = document.getElementById('tab-outliers');
+  if (!el.dataset.init) {
+    el.dataset.init = '1';
+    el.innerHTML = `
+      <div id="out-kpis" class="kpis"></div>
+      <div class="controls">
+        <input id="out-q" type="search" placeholder="Search species, state, place, reason, or review notes..." />
+        <select id="out-axis">
+          <option value="">All Axes</option>
+          <option value="multi">Multi-Axis (Highest Signal)</option>
+          <option value="substrate">Substrate Mismatch</option>
+          <option value="soil">Soil / gNATSGO Outlier</option>
+          <option value="weather">Weather / Rain Outlier</option>
+        </select>
+        <select id="out-review">
+          <option value="unreviewed" selected>Unreviewed</option>
+          <option value="all">All (incl. Reviewed)</option>
+          <option value="reviewed">Reviewed Only</option>
+          <option value="valid_ecology">Verdict: Valid ecology</option>
+          <option value="bad_substrate">Verdict: Bad substrate</option>
+          <option value="bad_location_or_date">Verdict: Bad location/date</option>
+          <option value="bad_species_id">Verdict: Bad species ID</option>
+          <option value="bad_weather_or_soil">Verdict: Bad soil/weather</option>
+        </select>
+        <select id="out-source">
+          <option value="">All Sources</option>
+          <option value="inaturalist">iNaturalist</option>
+          <option value="seinet">SEINet</option>
+          <option value="blm_aim">BLM AIM</option>
+          <option value="usa_npn">USA-NPN</option>
+        </select>
+        <label style="display:flex;align-items:center;gap:5px;font-size:13px"><input id="out-photo" type="checkbox" /> Photos only</label>
+        <button id="out-recompute" class="close-btn" onclick="recomputeOutliers()" style="margin-left:auto">Recompute Outliers</button>
+      </div>
+      <div id="out-body"></div>`;
+    let tm;
+    document.getElementById('out-q').oninput = e => { clearTimeout(tm); tm=setTimeout(()=>{ outState.q=e.target.value; outState.offset=0; loadOutliers(); }, 250); };
+    document.getElementById('out-axis').onchange = e => { outState.axis=e.target.value; outState.offset=0; loadOutliers(); };
+    document.getElementById('out-review').onchange = e => { outState.review=e.target.value; outState.offset=0; loadOutliers(); };
+    document.getElementById('out-source').onchange = e => { outState.source=e.target.value; outState.offset=0; loadOutliers(); };
+    document.getElementById('out-photo').onchange = e => { outState.has_photo=e.target.checked; outState.offset=0; loadOutliers(); };
+  }
+  const p = new URLSearchParams({
+    q: outState.q,
+    axis: outState.axis,
+    review: outState.review,
+    source: outState.source,
+    has_photo: outState.has_photo ? '1' : '0',
+    limit: outState.limit,
+    offset: outState.offset,
+  });
+  const data = await api('/api/outliers?' + p);
+  const s = data.summary || {};
+  document.getElementById('out-kpis').innerHTML = `
+    <div class="kpi"><div class="lbl">Total Flagged Outliers</div><div class="val">${fmt(s.total_all,0)}</div><div class="sub">${s.computed_at ? 'Updated ' + esc(s.computed_at.slice(0,16).replace('T',' ')) : 'Click Recompute'}</div></div>
+    <div class="kpi"><div class="lbl">Multi-Axis Anomalies</div><div class="val" style="color:#fda4af">${fmt(s.multi,0)}</div><div class="sub">2+ axes deviate sharply</div></div>
+    <div class="kpi"><div class="lbl">Substrate Outliers</div><div class="val" style="color:#d8b4fe">${fmt(s.substrate,0)}</div><div class="sub">Rare group / source conflict</div></div>
+    <div class="kpi"><div class="lbl">Soil / gNATSGO</div><div class="val" style="color:#fcd34d">${fmt(s.soil,0)}</div><div class="sub">Robust |z| ≥ 3.8σ</div></div>
+    <div class="kpi"><div class="lbl">Weather / Rainfall</div><div class="val" style="color:#7dd3fc">${fmt(s.weather,0)}</div><div class="sub">Precip / temp |z| ≥ 3.8σ</div></div>
+    <div class="kpi"><div class="lbl">Reviewed</div><div class="val" style="color:#6ee7b7">${fmt(s.reviewed,0)}</div><div class="sub">${Object.entries(s.verdict_counts||{}).map(([k,v])=>`${VERDICT_LABELS[k]||k}: ${v}`).join(' · ') || 'None yet'}</div></div>`;
+
+  const subOpts = '<option value="">Keep substrate</option>' + ALL_SUB_CODES.map(c => `<option value="${c}">${c}</option>`).join('');
+  document.getElementById('out-body').innerHTML = `
+    <div class="muted" style="margin-bottom:10px">${fmt(data.total,0)} outliers matching filter (ranked by anomaly score)</div>
+    <div class="out-grid">
+      ${data.items.map(o => {
+        const axCls = 'ax-' + (o.primary_axis || 'multi');
+        const prof = o.species_profile || {};
+        const profParts = [prof.dominant_substrate, prof.typical_soil, prof.typical_weather].filter(Boolean);
+        const revBadge = o.review_verdict
+          ? `<span class="badge ${VERDICT_BADGE_CLS[o.review_verdict] || 'g-UNKN'}">${esc(VERDICT_LABELS[o.review_verdict] || o.review_verdict)}</span> <span class="pill">by ${esc(o.review_reviewer || 'human')}</span>`
+          : '';
+        return `
+        <div class="out-card">
+          ${o.photo_url ? `<a href="${esc(o.url)}" target="_blank"><img src="${esc(o.photo_url)}" loading="lazy" /></a>` : ''}
+          <div class="body">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+              <div>
+                <b style="cursor:pointer;font-size:14px" onclick="showSpecies('${esc(o.species_symbol)}')"><i>${esc(o.scientific_name)}</i></b>
+                <span class="muted">(${fmt(o.n_species_obs,0)} obs)</span>
+              </div>
+              <span class="badge ${axCls}">${esc((o.primary_axis||'').toUpperCase())} ${fmt(o.overall_score,1)}</span>
+            </div>
+            <div class="muted">
+              <span class="pill">${esc(o.data_source||'inaturalist')}</span>
+              <a href="${esc(o.url)}" target="_blank">#${o.inat_id}</a> · ${esc(o.observed_on||'')} · ${esc(o.state_code||'')} ${o.place_guess ? '· ' + esc(o.place_guess.slice(0,42)) : ''}
+            </div>
+            <div class="out-reasons">
+              ${(o.reasons||[]).map(r => `<div class="out-reason"><span class="badge ax-${esc(r.axis)}" style="font-size:10px;margin-right:5px">${esc((r.axis||'').toUpperCase())}</span>${esc(r.detail)}</div>`).join('')}
+            </div>
+            ${profParts.length ? `<div class="muted" style="font-size:11px"><b>Species typical:</b> ${esc(profParts.join(' · '))}</div>` : ''}
+            <div>
+              ${o.manual_sub?'Manual:'+badge(o.manual_sub)+' ':''}${o.field_sub?'Field:'+badge(o.field_sub)+' ':''}${o.photo_sub?'Photo:'+badge(o.photo_sub)+' ':''}${o.notes_sub?'Notes:'+badge(o.notes_sub)+' ':''}${o.gnatsgo_sub?'Soil:'+badge(o.gnatsgo_sub):''}
+            </div>
+            ${(o.habitat_text||o.description)?`<div style="font-style:italic;color:#cbd5e1">"${esc((o.habitat_text||o.description).slice(0,160))}"</div>`:''}
+            <div class="rv-box">
+              ${revBadge ? `<div>${revBadge}${o.review_substrate ? ' → ' + badge(o.review_substrate) : ''}${o.review_notes ? `<div style="margin-top:4px;color:#e6efe9">${esc(o.review_notes)}</div>` : ''}</div>` : ''}
+              <div class="rv-row">
+                <select id="rv-verdict-${esc(o.inat_id_str)}">
+                  ${Object.entries(VERDICT_LABELS).map(([k,v]) => `<option value="${k}" ${(o.review_verdict||'valid_ecology')===k?'selected':''}>${v}</option>`).join('')}
+                </select>
+                <select id="rv-sub-${esc(o.inat_id_str)}">${subOpts}</select>
+                <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px"><input id="rv-apply-${esc(o.inat_id_str)}" type="checkbox" /> Apply fix</label>
+              </div>
+              <div class="rv-row">
+                <input id="rv-notes-${esc(o.inat_id_str)}" type="text" style="flex:1" placeholder="Review note (e.g. cultivated, wrong CNN label, real seep)..." value="${esc(o.review_notes||'')}" />
+                <button id="rv-btn-${esc(o.inat_id_str)}" class="rv-btn" onclick="submitOutlierReview('${esc(o.inat_id_str)}')">Save</button>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="pager">
+      <button ${outState.offset<=0?'disabled':''} onclick="outState.offset=Math.max(0,outState.offset-outState.limit);loadOutliers()">Prev</button>
+      <span>${data.total ? (outState.offset+1) : 0}–${Math.min(data.total, outState.offset+data.items.length)} of ${fmt(data.total,0)}</span>
+      <button ${outState.offset+outState.limit>=data.total?'disabled':''} onclick="outState.offset+=outState.limit;loadOutliers()">Next</button>
+    </div>`;
+}
+
 async function pollHarvesterLoop() {
   try {
     const lines = ACTIVE_TAB === 'harvester' ? 160 : 5;
@@ -2681,6 +3027,35 @@ def make_handler(
                     ctrl = manager.get(body.get("source"))
                     stopped, st = ctrl.stop()
                     self._send_json(st, HTTPStatus.OK if stopped else HTTPStatus.CONFLICT)
+                    return
+                if path == "/api/outliers/review":
+                    body = self._read_json_body()
+                    if "inat_id" not in body or "verdict" not in body:
+                        raise ValueError("inat_id and verdict are required")
+                    saved = save_outlier_review(
+                        queries.db,
+                        int(body["inat_id"]),
+                        verdict=str(body["verdict"]),
+                        suggested_substrate_code=body.get("suggested_substrate_code"),
+                        notes=body.get("notes"),
+                        reviewer=str(body.get("reviewer") or "human"),
+                        apply_substrate_fix=bool(body.get("apply_substrate_fix", False)),
+                    )
+                    self._send_json(saved)
+                    return
+                if path == "/api/outliers/recompute":
+                    res = compute_outliers(queries.db)
+                    self._send_json(
+                        {
+                            "species_evaluated": res.species_evaluated,
+                            "total_outliers": res.total_outliers,
+                            "multi": res.multi_axis_outliers,
+                            "substrate": res.substrate_outliers,
+                            "soil": res.soil_outliers,
+                            "weather": res.weather_outliers,
+                            "elapsed_seconds": res.elapsed_seconds,
+                        }
+                    )
                     return
                 self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
             except ValueError as exc:
@@ -2777,6 +3152,24 @@ def make_handler(
                             state=_str("state"),
                             has_notes=_str("has_notes").lower() in ("1", "true", "yes"),
                             limit=_int("limit", 36),
+                            offset=_int("offset", 0),
+                        )
+                    )
+                    return
+                if path == "/api/outliers":
+                    try:
+                        min_sc = float(_str("min_score", "0") or "0")
+                    except ValueError:
+                        min_sc = 0.0
+                    self._send_json(
+                        queries.list_outliers(
+                            q=_str("q"),
+                            axis=_str("axis"),
+                            review=_str("review", "unreviewed"),
+                            source=_str("source"),
+                            has_photo=_str("has_photo").lower() in ("1", "true", "yes"),
+                            min_score=min_sc,
+                            limit=_int("limit", 24),
                             offset=_int("offset", 0),
                         )
                     )

@@ -638,3 +638,151 @@ def test_coordinated_pruning_command_and_metrics(tmp_path: Path) -> None:
     assert m["rainfall_enriched"] == 520
     assert m["pruned_gb"] == 2.45
     assert len(m["series"]) == 2
+
+
+def test_outlier_detection_review_and_http_api(tmp_path: Path) -> None:
+    """Verify multi-axis outlier scoring, review persistence (incl. 63-bit IDs), and Outliers HTTP API."""
+    from plant_ag_enet.stats.outliers import compute_outliers, save_outlier_review
+
+    db = Database(tmp_path / "outliers.db")
+    _seed_species(db)
+    now = utc_now_iso()
+
+    # Seed 10 typical desert Eriogonum observations + 1 extreme multi-axis outlier (wetland, acidic peat, rainforest)
+    outlier_id = -1869719738670159982  # 63-bit negative external ID
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO gnatsgo_mapunits (
+                mukey, muname, sand_pct, clay_pct, organic_matter_pct, ph_h2o, rock_frag_vol_pct, slope_pct, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("MU_TYP", "Dry gravelly sand", 82.0, 6.0, 0.8, 7.6, 20.0, 8.0, now),
+                ("MU_OUT", "Acidic bog peat", 5.0, 48.0, 68.0, 4.1, 0.0, 1.0, now),
+            ],
+        )
+        for i in range(10):
+            oid = 100 + i
+            lat = 33.0 + i * 0.12
+            lon = -111.0 - i * 0.12
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    inat_id, url, species_symbol, scientific_name, observed_on,
+                    latitude, longitude, obscured, state_code, data_source, ingested_at
+                ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01', ?, ?, 0, 'AZ', 'inaturalist', ?)
+                """,
+                (oid, f"https://example.org/{oid}", lat, lon, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO observation_substrates (
+                    inat_id, source, substrate_code, substrate_group, confidence, photo_id, classified_at
+                ) VALUES (?, 'photo_vision', 'SAND', 'SOIL', 0.88, 0, ?)
+                """,
+                (oid, now),
+            )
+            conn.execute(
+                "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_TYP', 0, 'ok', ?)",
+                (oid, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO observation_rainfall (
+                    inat_id, grid_lat, grid_lon, precip_30d_mm, precip_365d_mm, mean_temp_30d_c, water_balance_30d_mm, enriched_at
+                ) VALUES (?, ?, ?, 10.0, 220.0, 24.0, -90.0, ?)
+                """,
+                (oid, lat, lon, now),
+            )
+
+        # Insert the multi-axis outlier
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                latitude, longitude, obscured, state_code, data_source, ingested_at
+            ) VALUES (?, 'https://example.org/out', 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01', 47.6, -122.3, 0, 'WA', 'seinet', ?)
+            """,
+            (outlier_id, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO observation_substrates (
+                inat_id, source, substrate_code, substrate_group, confidence, photo_id, classified_at
+            ) VALUES (?, 'photo_vision', 'WETB', 'WETL', 0.90, 0, ?)
+            """,
+            (outlier_id, now),
+        )
+        conn.execute(
+            "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_OUT', 0, 'ok', ?)",
+            (outlier_id, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO observation_rainfall (
+                inat_id, grid_lat, grid_lon, precip_30d_mm, precip_365d_mm, mean_temp_30d_c, water_balance_30d_mm, enriched_at
+            ) VALUES (?, 47.6, -122.3, 280.0, 2400.0, 6.0, 210.0, ?)
+            """,
+            (outlier_id, now),
+        )
+
+    res = compute_outliers(db, min_species_obs=8)
+    assert res.total_outliers == 1
+    assert res.multi_axis_outliers == 1
+
+    # Save a Helium review with substrate fix and verify it survives recomputation
+    saved = save_outlier_review(
+        db,
+        outlier_id,
+        verdict="bad_substrate",
+        suggested_substrate_code="SAND",
+        notes="Wetland label was wrong; photo shows sandy bank",
+        reviewer="helium",
+        apply_substrate_fix=True,
+    )
+    assert saved["substrate_applied"] is True
+
+    # Recompute outliers and verify the review persisted in outlier_reviews
+    compute_outliers(db, min_species_obs=8)
+    queries = ExplorerQueries(db)
+    listed = queries.list_outliers(review="reviewed")
+    assert listed["total"] == 1
+    item = listed["items"][0]
+    assert item["inat_id_str"] == str(outlier_id)
+    assert item["review_verdict"] == "bad_substrate"
+    assert item["review_reviewer"] == "helium"
+    assert item["manual_sub"] == "SAND"
+
+    # Verify HTTP API endpoints for Outliers
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(queries))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/outliers?review=all") as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["total"] == 1
+            assert payload["summary"]["reviewed"] == 1
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/outliers/review",
+            data=json.dumps(
+                {
+                    "inat_id": str(outlier_id),
+                    "verdict": "bad_location_or_date",
+                    "notes": "Geocoded to Seattle instead of AZ",
+                    "reviewer": "helium",
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            rv = json.loads(resp.read().decode("utf-8"))
+            assert rv["verdict"] == "bad_location_or_date"
+    finally:
+        server.shutdown()
+        server.server_close()

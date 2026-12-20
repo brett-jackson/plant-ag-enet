@@ -340,6 +340,49 @@ CREATE TABLE IF NOT EXISTS species_rainfall_phenology_stats (
 CREATE INDEX IF NOT EXISTS idx_rain_pheno_stage
     ON species_rainfall_phenology_stats (phenology_stage);
 
+CREATE TABLE IF NOT EXISTS observation_outliers (
+    inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
+    species_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    scientific_name TEXT NOT NULL,
+    n_species_obs INTEGER NOT NULL DEFAULT 0,
+    primary_axis TEXT NOT NULL CHECK (primary_axis IN ('substrate', 'soil', 'weather', 'multi')),
+    overall_score REAL NOT NULL DEFAULT 0.0,
+    substrate_score REAL NOT NULL DEFAULT 0.0,
+    soil_score REAL NOT NULL DEFAULT 0.0,
+    weather_score REAL NOT NULL DEFAULT 0.0,
+    reasons_json TEXT NOT NULL,
+    species_profile_json TEXT NOT NULL,
+    computed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outliers_score
+    ON observation_outliers (overall_score DESC);
+CREATE INDEX IF NOT EXISTS idx_outliers_axis_score
+    ON observation_outliers (primary_axis, overall_score DESC);
+CREATE INDEX IF NOT EXISTS idx_outliers_species
+    ON observation_outliers (species_symbol, overall_score DESC);
+
+CREATE TABLE IF NOT EXISTS outlier_reviews (
+    inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
+    verdict TEXT NOT NULL CHECK (
+        verdict IN (
+            'valid_ecology',
+            'bad_substrate',
+            'bad_location_or_date',
+            'bad_species_id',
+            'bad_weather_or_soil',
+            'needs_review'
+        )
+    ),
+    suggested_substrate_code TEXT REFERENCES substrate_taxonomy(code),
+    notes TEXT,
+    reviewer TEXT NOT NULL DEFAULT 'human',
+    reviewed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outlier_reviews_verdict
+    ON outlier_reviews (verdict);
+
 CREATE VIEW IF NOT EXISTS v_observation_overview AS
 SELECT
     o.inat_id,

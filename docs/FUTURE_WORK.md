@@ -106,3 +106,15 @@ While iNaturalist provides massive in-situ photo volume for the `ConvNeXt+DINOv2
 2. **Coordinate accuracy gating for gNATSGO**: Only join herbarium records to 10–30 m gNATSGO soil map units when coordinates are not obscured/generalized and uncertainty is low (`coordinate_uncertainty_m <= 250 m` or explicit GPS georeferencing; exclude county/locality centroids). Coarser records (`<= 4,000 m`) remain valid for 4 km GridMET / Stage IV rainfall.
 3. **Biological duplicate-sheet deduplication**: For herbarium specimens (`PRESERVED_SPECIMEN`), deduplicate or down-weight duplicate sheets pressed from the same individual across institutions using `(normalized recordedBy, recordNumber, eventDate, species_symbol)`.
 4. **Substrate provenance hierarchy**: Weight `field_measured` (BLM AIM LPI / soil pits, NEON 1m² cover, EPA NWCA hydric pits) and `manual` highest (`1.5`), followed by `photo_vision` (`1.2`), `notes_nlp` / botanist habitat text (`1.0`), and `gnatsgo_inferred` (`0.8`).
+
+---
+
+## 5. Fungal Analog Database (`fungi-ag-enet`)
+
+Build a parallel US macrofungi / mycology analog sharing the same spatial-environmental enrichment infrastructure (gNATSGO soils, MRMS/Stage IV antecedent rainfall, GridMET temperature/VPD/soil-moisture proxies, and photo/text substrate ML) tailored to fungal ecology:
+
+- **Taxonomic Backbone**: Replace USDA PLANTS with a unified US fungal taxonomy backbone from **MyCoPortal / Index Fungorum / GBIF Fungi + iNaturalist Kingdom Fungi (`taxon_id=47170`)**, linking accepted names, synonyms, and ITS/LSU sequence-validated clades (e.g., MyCoPortal + FunDiS / North American Mycoflora Project voucher records).
+- **Fungal-Specific Substrate Taxonomy**: Expand the hierarchical substrate enum to capture primary fungal niches — decaying/living wood (`WOOD_CONIFER`, `WOOD_HARDWOOD`, `WOOD_BURIED`, `BARK_LIVE`), organic/duff/litter (`HUMU`, `DUFF`, `MOSS`, `DUNG`, `BURN` / pyrophilous post-fire), mineral soils (`LOAM`, `SAND`, `CLAY`, `CALC`), and parasitic/fungicolous substrates (`FUNG` / `INSE`).
+- **Host Tree & Plant-Community Co-Occurrence Join**: Directly join fungal observations against **this `plant-ag-enet` database** (and USFS/LANDFIRE/iNat tree layers) to infer obligate mycorrhizal and saprobic host associations (e.g., *Quercus*, *Pinus*, *Pseudotsuga*, *Tsuga*, *Populus*) — turning the plant + fungi databases into a joint ecological graph.
+- **Short-Window Fruiting Weather Triggers**: Fungal fruiting is even more tightly coupled to antecedent weather than vascular plant phenology. Extend the rainfall/temperature pipeline with **3-day, 7-day, 14-day, and 30-day cumulative rainfall, recent dry-to-wet shock transitions, night-minimum / frost-trigger temperatures, and GridMET VPD/relative humidity** preceding each fruiting body observation.
+- **Multi-Source Fungal Data**: Combine iNaturalist Fungi (research-grade + ITS-sequenced observations), **MyCoPortal** (Symbiota v2 — exact same API architecture as SEINet, with rich collector `substrate` and `associatedTaxa` fields!), **Mushroom Observer** (open API with detailed substrate/habitat notes), and **GBIF Fungi DwC-A**.

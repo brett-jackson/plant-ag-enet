@@ -210,6 +210,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--include-obscured-gnatsgo", action="store_true", help="Include obscured-coord gNATSGO rows in species summaries")
     p_st.add_argument("--min-observations", type=int, default=1, help="Minimum observations per species")
 
+    # compute-outliers
+    p_out = sub.add_parser("compute-outliers", help="Detect ecological outliers across substrate, gNATSGO soil, and weather axes")
+    p_out.add_argument("--min-species-obs", type=int, default=8, help="Minimum distinct ~1 km locations per species")
+    p_out.add_argument("--substrate-threshold", type=float, default=3.2)
+    p_out.add_argument("--soil-z", type=float, default=3.8)
+    p_out.add_argument("--weather-z", type=float, default=3.8)
+
     # run-pipeline
     p_run = sub.add_parser("run-pipeline", help="Run an end-to-end batch: ingest -> notes -> photos -> gNATSGO -> rainfall -> stats")
     p_run.add_argument("--batch-size", type=int, default=50)
@@ -729,6 +736,24 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Computed stats: {res.species_substrate_rows} species substrate rows, "
             f"{res.species_rainfall_phenology_rows} species×phenology rainfall rows."
+        )
+        return 0
+
+    if args.command == "compute-outliers":
+        from plant_ag_enet.stats.outliers import compute_outliers
+
+        db.init_db()
+        res = compute_outliers(
+            db,
+            min_species_obs=args.min_species_obs,
+            substrate_score_threshold=args.substrate_threshold,
+            soil_z_threshold=args.soil_z,
+            weather_z_threshold=args.weather_z,
+        )
+        print(
+            f"Computed outliers in {res.elapsed_seconds}s across {res.species_evaluated} species: "
+            f"{res.total_outliers} total (multi={res.multi_axis_outliers}, substrate={res.substrate_outliers}, "
+            f"soil={res.soil_outliers}, weather={res.weather_outliers})."
         )
         return 0
 
