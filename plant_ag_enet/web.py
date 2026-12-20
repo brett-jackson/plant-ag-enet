@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -785,10 +786,25 @@ class ExplorerQueries:
                 WHERE s.genus IS NOT NULL AND s.genus != ''
                 """
             ).fetchone()[0]
+            nwpl_by_status = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT modal_status AS status, COUNT(*) AS cnt
+                    FROM species_nwpl
+                    WHERE modal_status IS NOT NULL
+                    GROUP BY modal_status
+                    ORDER BY CASE modal_status
+                        WHEN 'OBL' THEN 1 WHEN 'FACW' THEN 2 WHEN 'FAC' THEN 3
+                        WHEN 'FACU' THEN 4 WHEN 'UPL' THEN 5 ELSE 6 END
+                    """
+                ).fetchall()
+            ]
             summary["rainfall_by_source"] = rain_sources
             summary["substrate_groups"] = sub_groups
             summary["families_observed"] = families_obs
             summary["genera_observed"] = genera_obs
+            summary["nwpl_by_status"] = nwpl_by_status
             summary["taxonomy"] = [
                 {
                     "code": s.code.value,
@@ -802,6 +818,111 @@ class ExplorerQueries:
         finally:
             conn.close()
 
+    def get_ph_comparison(self, *, min_obs: int = 5, limit: int = 15) -> dict[str, Any]:
+        """Compare USDA PLANTS [pH_min, pH_max] against observed gNATSGO median pH across species."""
+        conn = self._connect_ro()
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    st.species_symbol, st.scientific_name, st.common_name,
+                    sp.family, st.n_observations, st.n_with_gnatsgo,
+                    st.gnatsgo_summary_json,
+                    uc.ph_min, uc.ph_max,
+                    nw.modal_status AS nwpl_status
+                FROM species_usda_characteristics uc
+                INNER JOIN species_substrate_stats st ON st.species_symbol = uc.species_symbol
+                LEFT JOIN species sp ON sp.usda_symbol = st.species_symbol
+                LEFT JOIN species_nwpl nw ON nw.species_symbol = st.species_symbol
+                WHERE uc.ph_min IS NOT NULL AND uc.ph_max IS NOT NULL
+                """
+            ).fetchall()
+
+            min_g = max(1, min_obs)
+            in_range = 0
+            below = 0
+            above = 0
+            mids: list[float] = []
+            obs_meds: list[float] = []
+            excesses: list[float] = []
+            below_list: list[dict[str, Any]] = []
+            above_list: list[dict[str, Any]] = []
+
+            for r in rows:
+                gsum = json.loads(r["gnatsgo_summary_json"] or "{}")
+                ph_info = (gsum.get("continuous") or {}).get("ph_h2o") or {}
+                n_ph = int(ph_info.get("n") or 0)
+                med = ph_info.get("median")
+                if n_ph < min_g or med is None:
+                    continue
+                med_f = float(med)
+                pmin = float(r["ph_min"])
+                pmax = float(r["ph_max"])
+                mids.append((pmin + pmax) / 2.0)
+                obs_meds.append(med_f)
+
+                item = {
+                    "species_symbol": r["species_symbol"],
+                    "scientific_name": r["scientific_name"],
+                    "common_name": r["common_name"],
+                    "family": r["family"],
+                    "nwpl_status": r["nwpl_status"],
+                    "n_gnatsgo_ph": n_ph,
+                    "obs_median_ph": round(med_f, 2),
+                    "obs_p25_ph": ph_info.get("p25"),
+                    "obs_p75_ph": ph_info.get("p75"),
+                    "usda_ph_min": pmin,
+                    "usda_ph_max": pmax,
+                }
+                if med_f < pmin:
+                    below += 1
+                    delta = round(med_f - pmin, 2)
+                    excesses.append(abs(delta))
+                    item["delta_ph"] = delta
+                    below_list.append(item)
+                elif med_f > pmax:
+                    above += 1
+                    delta = round(med_f - pmax, 2)
+                    excesses.append(abs(delta))
+                    item["delta_ph"] = delta
+                    above_list.append(item)
+                else:
+                    in_range += 1
+
+            total = in_range + below + above
+            pearson_r: float | None = None
+            mean_bias: float | None = None
+            if len(mids) >= 2:
+                mx = statistics.mean(mids)
+                my = statistics.mean(obs_meds)
+                cov = sum((x - mx) * (y - my) for x, y in zip(mids, obs_meds, strict=True))
+                sx = math.sqrt(sum((x - mx) ** 2 for x in mids))
+                sy = math.sqrt(sum((y - my) ** 2 for y in obs_meds))
+                if sx > 0 and sy > 0:
+                    pearson_r = round(cov / (sx * sy), 3)
+                mean_bias = round(statistics.mean(y - x for x, y in zip(mids, obs_meds, strict=True)), 2)
+
+            below_list.sort(key=lambda x: (x["delta_ph"], -x["n_gnatsgo_ph"]))
+            above_list.sort(key=lambda x: (-x["delta_ph"], -x["n_gnatsgo_ph"]))
+            cap = max(1, min(100, limit))
+            return {
+                "min_obs": min_g,
+                "n_species": total,
+                "n_in_range": in_range,
+                "n_below": below,
+                "n_above": above,
+                "pct_in_range": round(100.0 * in_range / total, 1) if total else None,
+                "pct_below": round(100.0 * below / total, 1) if total else None,
+                "pct_above": round(100.0 * above / total, 1) if total else None,
+                "pearson_r": pearson_r,
+                "mean_bias_ph": mean_bias,
+                "mean_excess_when_outside_ph": round(statistics.mean(excesses), 2) if excesses else None,
+                "top_below": below_list[:cap],
+                "top_above": above_list[:cap],
+            }
+        finally:
+            conn.close()
+
     def list_species(
         self,
         *,
@@ -810,6 +931,8 @@ class ExplorerQueries:
         genus: str = "",
         substrate: str = "",
         group: str = "",
+        nwpl: str = "",
+        usda_traits: str = "",
         min_obs: int = 1,
         sort: str = "obs",
         limit: int = 50,
@@ -839,14 +962,54 @@ class ExplorerQueries:
             if group:
                 clauses.append("st.dominant_substrate_group = ?")
                 params.append(group.upper())
+            if nwpl:
+                nw_up = nwpl.upper()
+                if nw_up == "ANY":
+                    clauses.append("nw.modal_status IS NOT NULL")
+                elif nw_up in ("OBL", "FACW", "FAC", "FACU", "UPL"):
+                    clauses.append("nw.modal_status = ?")
+                    params.append(nw_up)
+
+            ph_expr = "CAST(json_extract(st.gnatsgo_summary_json, '$.continuous.ph_h2o.median') AS REAL)"
+            if usda_traits == "has_usda":
+                clauses.append("uc.species_symbol IS NOT NULL")
+            elif usda_traits == "has_ph":
+                clauses.append("uc.ph_min IS NOT NULL AND uc.ph_max IS NOT NULL")
+            elif usda_traits == "ph_in_range":
+                clauses.append(
+                    f"uc.ph_min IS NOT NULL AND uc.ph_max IS NOT NULL AND {ph_expr} IS NOT NULL "
+                    f"AND {ph_expr} >= uc.ph_min AND {ph_expr} <= uc.ph_max"
+                )
+            elif usda_traits == "ph_outside":
+                clauses.append(
+                    f"uc.ph_min IS NOT NULL AND uc.ph_max IS NOT NULL AND {ph_expr} IS NOT NULL "
+                    f"AND ({ph_expr} < uc.ph_min OR {ph_expr} > uc.ph_max)"
+                )
+            elif usda_traits == "ph_below":
+                clauses.append(
+                    f"uc.ph_min IS NOT NULL AND {ph_expr} IS NOT NULL AND {ph_expr} < uc.ph_min"
+                )
+            elif usda_traits == "ph_above":
+                clauses.append(
+                    f"uc.ph_max IS NOT NULL AND {ph_expr} IS NOT NULL AND {ph_expr} > uc.ph_max"
+                )
 
             where_sql = " AND ".join(clauses)
+            ph_gap_expr = (
+                f"CASE "
+                f"WHEN uc.ph_min IS NOT NULL AND uc.ph_max IS NOT NULL AND {ph_expr} IS NOT NULL THEN "
+                f"  CASE WHEN {ph_expr} < uc.ph_min THEN (uc.ph_min - {ph_expr}) "
+                f"       WHEN {ph_expr} > uc.ph_max THEN ({ph_expr} - uc.ph_max) "
+                f"       ELSE 0.0 END "
+                f"ELSE -1.0 END"
+            )
             order_map = {
                 "obs": "st.n_observations DESC, st.scientific_name ASC",
                 "name": "st.scientific_name ASC",
                 "specialist": "COALESCE(st.substrate_specialist_score, -1) DESC, st.n_observations DESC",
                 "rain365": "COALESCE(r.precip_365d_median_mm, -1) DESC, st.n_observations DESC",
                 "rain30": "COALESCE(r.precip_30d_median_mm, -1) DESC, st.n_observations DESC",
+                "ph_diff": f"{ph_gap_expr} DESC, st.n_with_gnatsgo DESC",
             }
             order_sql = order_map.get(sort, order_map["obs"])
 
@@ -857,6 +1020,8 @@ class ExplorerQueries:
                 LEFT JOIN species sp ON sp.usda_symbol = st.species_symbol
                 LEFT JOIN species_rainfall_phenology_stats r
                   ON r.species_symbol = st.species_symbol AND r.phenology_stage = 'ALL'
+                LEFT JOIN species_usda_characteristics uc ON uc.species_symbol = st.species_symbol
+                LEFT JOIN species_nwpl nw ON nw.species_symbol = st.species_symbol
                 WHERE {where_sql}
                 """,
                 params,
@@ -874,11 +1039,16 @@ class ExplorerQueries:
                     st.substrate_specialist_score, st.gnatsgo_summary_json,
                     r.n_observations AS n_rainfall,
                     r.precip_30d_median_mm, r.precip_365d_median_mm,
-                    r.days_since_rain_1mm_median, r.mean_temp_30d_mean_c
+                    r.days_since_rain_1mm_median, r.mean_temp_30d_mean_c,
+                    uc.ph_min AS usda_ph_min, uc.ph_max AS usda_ph_max,
+                    uc.precip_min_mm AS usda_precip_min_mm, uc.precip_max_mm AS usda_precip_max_mm,
+                    nw.modal_status AS nwpl_status, nw.wetland_index AS nwpl_index
                 FROM species_substrate_stats st
                 LEFT JOIN species sp ON sp.usda_symbol = st.species_symbol
                 LEFT JOIN species_rainfall_phenology_stats r
                   ON r.species_symbol = st.species_symbol AND r.phenology_stage = 'ALL'
+                LEFT JOIN species_usda_characteristics uc ON uc.species_symbol = st.species_symbol
+                LEFT JOIN species_nwpl nw ON nw.species_symbol = st.species_symbol
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
@@ -896,6 +1066,22 @@ class ExplorerQueries:
                 d["modal_drainage"] = (cat.get("drclassdcd") or {}).get("modal")
                 d["median_ph"] = (cont.get("ph_h2o") or {}).get("median")
                 d["mean_sand_pct"] = (cont.get("sand_pct") or {}).get("mean")
+                med_ph = d["median_ph"]
+                pmin = d["usda_ph_min"]
+                pmax = d["usda_ph_max"]
+                if med_ph is not None and pmin is not None and pmax is not None:
+                    if med_ph < pmin:
+                        d["ph_vs_usda"] = "below"
+                        d["ph_delta_from_range"] = round(float(med_ph) - float(pmin), 2)
+                    elif med_ph > pmax:
+                        d["ph_vs_usda"] = "above"
+                        d["ph_delta_from_range"] = round(float(med_ph) - float(pmax), 2)
+                    else:
+                        d["ph_vs_usda"] = "in_range"
+                        d["ph_delta_from_range"] = 0.0
+                else:
+                    d["ph_vs_usda"] = None
+                    d["ph_delta_from_range"] = None
                 items.append(d)
 
             return {"total": total, "items": items}
@@ -938,6 +1124,106 @@ class ExplorerQueries:
                 ).fetchall()
             ]
             detail["rainfall_by_phenology"] = rain
+
+            # USDA PLANTS Characteristics & USACE NWPL reference traits
+            uc_row = conn.execute(
+                "SELECT * FROM species_usda_characteristics WHERE species_symbol = ?",
+                (detail["species_symbol"],),
+            ).fetchone()
+            usda_chars: dict[str, Any] | None = None
+            if uc_row:
+                usda_chars = dict(uc_row)
+                usda_chars["raw_characteristics"] = json.loads(
+                    usda_chars.pop("raw_characteristics_json") or "{}"
+                )
+            detail["usda_characteristics"] = usda_chars
+
+            nw_row = conn.execute(
+                "SELECT * FROM species_nwpl WHERE species_symbol = ?",
+                (detail["species_symbol"],),
+            ).fetchone()
+            nwpl_info: dict[str, Any] | None = None
+            if nw_row:
+                nwpl_info = dict(nw_row)
+                nwpl_info["regions"] = json.loads(nwpl_info.pop("regions_json") or "{}")
+            detail["nwpl"] = nwpl_info
+
+            # Exact-coord gNATSGO pH distribution vs USDA [ph_min, ph_max]
+            ph_rows = conn.execute(
+                """
+                SELECT gm.ph_h2o
+                FROM observations o
+                INNER JOIN observation_gnatsgo og
+                    ON og.inat_id = o.inat_id AND og.is_obscured_coord = 0
+                INNER JOIN gnatsgo_mapunits gm ON gm.mukey = og.mukey
+                WHERE o.species_symbol = ? AND gm.ph_h2o IS NOT NULL
+                ORDER BY gm.ph_h2o ASC
+                """,
+                (detail["species_symbol"],),
+            ).fetchall()
+            ph_vals = [float(r[0]) for r in ph_rows]
+
+            def _pct(sorted_vals: list[float], q: float) -> float | None:
+                if not sorted_vals:
+                    return None
+                idx = (len(sorted_vals) - 1) * q
+                lo = math.floor(idx)
+                hi = math.ceil(idx)
+                if lo == hi:
+                    return round(sorted_vals[lo], 2)
+                return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo), 2)
+
+            ph_comp: dict[str, Any] | None = None
+            usda_pmin = usda_chars.get("ph_min") if usda_chars else None
+            usda_pmax = usda_chars.get("ph_max") if usda_chars else None
+            if ph_vals or (usda_pmin is not None and usda_pmax is not None):
+                ph_comp = {
+                    "n_exact_ph": len(ph_vals),
+                    "obs_min": round(ph_vals[0], 2) if ph_vals else None,
+                    "obs_p10": _pct(ph_vals, 0.10),
+                    "obs_p25": _pct(ph_vals, 0.25),
+                    "obs_median": _pct(ph_vals, 0.50),
+                    "obs_p75": _pct(ph_vals, 0.75),
+                    "obs_p90": _pct(ph_vals, 0.90),
+                    "obs_max": round(ph_vals[-1], 2) if ph_vals else None,
+                    "usda_ph_min": usda_pmin,
+                    "usda_ph_max": usda_pmax,
+                }
+                if not ph_vals:
+                    # Fallback to precomputed summary when raw observations are absent
+                    ph_sum = ((detail.get("gnatsgo_summary") or {}).get("continuous") or {}).get("ph_h2o") or {}
+                    if ph_sum.get("median") is not None:
+                        ph_comp["obs_median"] = ph_sum.get("median")
+                        ph_comp["obs_p25"] = ph_sum.get("p25")
+                        ph_comp["obs_p75"] = ph_sum.get("p75")
+                        ph_comp["n_exact_ph"] = int(ph_sum.get("n") or 0)
+
+                if usda_pmin is not None and usda_pmax is not None and ph_vals:
+                    n_below = sum(1 for v in ph_vals if v < usda_pmin)
+                    n_above = sum(1 for v in ph_vals if v > usda_pmax)
+                    n_in = len(ph_vals) - n_below - n_above
+                    ph_comp.update(
+                        {
+                            "n_below": n_below,
+                            "n_in_range": n_in,
+                            "n_above": n_above,
+                            "pct_below": round(100.0 * n_below / len(ph_vals), 1),
+                            "pct_in_range": round(100.0 * n_in / len(ph_vals), 1),
+                            "pct_above": round(100.0 * n_above / len(ph_vals), 1),
+                        }
+                    )
+                if usda_pmin is not None and usda_pmax is not None and ph_comp["obs_median"] is not None:
+                    med = float(ph_comp["obs_median"])
+                    if med < usda_pmin:
+                        ph_comp["median_status"] = "below"
+                        ph_comp["median_delta_from_range"] = round(med - usda_pmin, 2)
+                    elif med > usda_pmax:
+                        ph_comp["median_status"] = "above"
+                        ph_comp["median_delta_from_range"] = round(med - usda_pmax, 2)
+                    else:
+                        ph_comp["median_status"] = "in_range"
+                        ph_comp["median_delta_from_range"] = 0.0
+            detail["ph_comparison"] = ph_comp
 
             obs = [
                 dict(r)
@@ -1566,6 +1852,18 @@ INDEX_HTML = """<!doctype html>
   .rv-row select, .rv-row input { padding: 5px 8px; font-size: 12px; }
   .rv-btn { background: var(--accent); color: #052e1c; border: none; padding: 6px 11px; border-radius: 6px; font-weight: 700; font-size: 12px; cursor: pointer; }
   .rv-btn:hover { background: #6ee7b7; }
+  .nwpl-OBL { background: rgba(14,165,233,0.22); color: #7dd3fc; border-color: rgba(14,165,233,0.45); }
+  .nwpl-FACW { background: rgba(45,212,191,0.2); color: #5eead4; border-color: rgba(45,212,191,0.42); }
+  .nwpl-FAC { background: rgba(52,211,153,0.18); color: #6ee7b7; border-color: rgba(52,211,153,0.38); }
+  .nwpl-FACU { background: rgba(251,191,36,0.18); color: #fcd34d; border-color: rgba(251,191,36,0.38); }
+  .nwpl-UPL { background: rgba(249,115,22,0.18); color: #fdba74; border-color: rgba(249,115,22,0.4); }
+  .ph-ok { background: rgba(52,211,153,0.15); color: #6ee7b7; border-color: rgba(52,211,153,0.35); }
+  .ph-low { background: rgba(251,191,36,0.18); color: #fcd34d; border-color: rgba(251,191,36,0.4); }
+  .ph-high { background: rgba(248,113,113,0.18); color: #fca5a5; border-color: rgba(248,113,113,0.4); }
+  .trait-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }
+  .trait-item { background: #09120f; border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 12px; }
+  .trait-item .tlbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--muted); }
+  .trait-item .tval { font-weight: 600; margin-top: 2px; color: var(--text); }
 </style>
 </head>
 <body>
@@ -1605,13 +1903,68 @@ const badge = (code, grp) => {
   const g = grp || GROUP_MAP[code] || 'UNKN';
   return `<span class="badge g-${g}">${code}</span>`;
 };
+const nwplBadge = (status) => {
+  if (!status) return '';
+  return `<span class="badge nwpl-${esc(status)}" title="USACE 2022 NWPL Modal Wetland Status">${esc(status)}</span>`;
+};
+const phVsBadge = (s) => {
+  if (s.usda_ph_min == null || s.usda_ph_max == null) return '';
+  const rng = `USDA ${fmt(s.usda_ph_min,1)}–${fmt(s.usda_ph_max,1)}`;
+  if (s.ph_vs_usda === 'in_range') return `<span class="pill ph-ok" title="Observed median pH is inside USDA range">${rng} ✓</span>`;
+  if (s.ph_vs_usda === 'below') return `<span class="pill ph-low" title="Observed median pH is more acidic than USDA min">${rng} (${fmt(s.ph_delta_from_range,1)})</span>`;
+  if (s.ph_vs_usda === 'above') return `<span class="pill ph-high" title="Observed median pH is more alkaline than USDA max">${rng} (+${fmt(s.ph_delta_from_range,1)})</span>`;
+  return `<span class="pill">${rng}</span>`;
+};
+function renderPhComparisonSvg(pc) {
+  if (!pc) return '';
+  const minAxis = 3.0, maxAxis = 9.5;
+  const W = 540, H = 92, padL = 24, padR = 24;
+  const xOf = v => padL + Math.max(0, Math.min(1, (v - minAxis) / (maxAxis - minAxis))) * (W - padL - padR);
+  const ticks = [3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5];
+  const hasUsda = pc.usda_ph_min != null && pc.usda_ph_max != null;
+  const hasObs = pc.obs_median != null;
+  const uX1 = hasUsda ? xOf(pc.usda_ph_min) : 0;
+  const uX2 = hasUsda ? xOf(pc.usda_ph_max) : 0;
+  const medColor = pc.median_status === 'below' ? '#fbbf24' : (pc.median_status === 'above' ? '#f87171' : '#34d399');
+  let obsMarkup = '';
+  if (hasObs) {
+    const p10 = pc.obs_p10 ?? pc.obs_p25 ?? pc.obs_median;
+    const p90 = pc.obs_p90 ?? pc.obs_p75 ?? pc.obs_median;
+    const p25 = pc.obs_p25 ?? pc.obs_median;
+    const p75 = pc.obs_p75 ?? pc.obs_median;
+    const xm = xOf(pc.obs_median);
+    obsMarkup = `
+      <line x1="${xOf(p10).toFixed(1)}" y1="44" x2="${xOf(p90).toFixed(1)}" y2="44" stroke="#94a3b8" stroke-width="2" />
+      <line x1="${xOf(p10).toFixed(1)}" y1="38" x2="${xOf(p10).toFixed(1)}" y2="50" stroke="#94a3b8" stroke-width="1.5" />
+      <line x1="${xOf(p90).toFixed(1)}" y1="38" x2="${xOf(p90).toFixed(1)}" y2="50" stroke="#94a3b8" stroke-width="1.5" />
+      <rect x="${xOf(p25).toFixed(1)}" y="35" width="${Math.max(3, xOf(p75)-xOf(p25)).toFixed(1)}" height="18" rx="3" fill="${medColor}" fill-opacity="0.32" stroke="${medColor}" stroke-width="1.5" />
+      <circle cx="${xm.toFixed(1)}" cy="44" r="5.5" fill="${medColor}" stroke="#070b09" stroke-width="1.5" />
+      <text x="${xm.toFixed(1)}" y="27" text-anchor="middle" fill="${medColor}" font-size="11" font-weight="700">Obs ${fmt(pc.obs_median,2)}</text>
+    `;
+  }
+  const usdaMarkup = hasUsda ? `
+    <rect x="${uX1.toFixed(1)}" y="14" width="${Math.max(4, uX2-uX1).toFixed(1)}" height="52" rx="4" fill="#60a5fa" fill-opacity="0.16" stroke="#60a5fa" stroke-width="1.3" stroke-dasharray="4 3" />
+    <text x="${((uX1+uX2)/2).toFixed(1)}" y="11" text-anchor="middle" fill="#93c5fd" font-size="10" font-weight="600">USDA [${fmt(pc.usda_ph_min,1)}–${fmt(pc.usda_ph_max,1)}]</text>
+  ` : '';
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:560px;height:auto;display:block;background:#09120f;border:1px solid var(--border);border-radius:8px;padding:4px 0">
+      <line x1="${padL}" y1="68" x2="${W-padR}" y2="68" stroke="#253630" stroke-width="1" />
+      ${ticks.map(t => {
+        const x = xOf(t).toFixed(1);
+        return `<line x1="${x}" y1="65" x2="${x}" y2="71" stroke="#475569" stroke-width="1" />
+                <text x="${x}" y="84" text-anchor="middle" fill="#8ea398" font-size="10">${t.toFixed(1)}</text>`;
+      }).join('')}
+      ${usdaMarkup}
+      ${obsMarkup}
+    </svg>`;
+}
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 let OVERVIEW = null;
 let ACTIVE_TAB = 'overview';
 let HV_AUTO_SCROLL = true;
 let HV_LAST_STATUS = null;
-let spState = { q:'', substrate:'', group:'', sort:'obs', offset:0, limit:50 };
+let spState = { q:'', substrate:'', group:'', nwpl:'', usda_traits:'', sort:'obs', offset:0, limit:50 };
 let txState = { rank:'family', q:'', offset:0, limit:50 };
 let obState = { q:'', substrate:'', phenology:'', state:'', has_notes:false, offset:0, limit:36 };
 
@@ -1646,10 +1999,57 @@ function openModal(html) {
 }
 
 async function loadOverview() {
-  OVERVIEW = await api('/api/overview');
-  const o = OVERVIEW;
+  const [o, phCmp] = await Promise.all([
+    api('/api/overview'),
+    api('/api/ph_comparison?min_obs=10&limit=6').catch(() => null),
+  ]);
+  OVERVIEW = o;
   const maxSub = Math.max(1, ...(o.top_substrates || []).map(x => x.cnt));
   const maxGrp = Math.max(1, ...(o.substrate_groups || []).map(x => x.cnt));
+  const phSection = (phCmp && phCmp.n_species > 0) ? `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <h3 style="margin:0">USDA PLANTS pH Range vs. Observed gNATSGO Soil pH <span class="muted" style="font-size:12px;font-weight:400">(species with ≥${phCmp.min_obs} exact-coord soil records, N=${fmt(phCmp.n_species,0)})</span></h3>
+        <div>
+          <span class="pill ph-ok">In range: <b>${fmt(phCmp.pct_in_range,1)}%</b> (${fmt(phCmp.n_in_range,0)})</span>
+          <span class="pill ph-low">More acidic: <b>${fmt(phCmp.pct_below,1)}%</b> (${fmt(phCmp.n_below,0)})</span>
+          <span class="pill ph-high">More alkaline: <b>${fmt(phCmp.pct_above,1)}%</b> (${fmt(phCmp.n_above,0)})</span>
+          ${phCmp.pearson_r!=null ? `<span class="pill">r = <b>${fmt(phCmp.pearson_r,3)}</b> · bias ${phCmp.mean_bias_ph>=0?'+':''}${fmt(phCmp.mean_bias_ph,2)} pH</span>` : ''}
+        </div>
+      </div>
+      <div class="grid2">
+        <div>
+          <h4 style="margin:4px 0 8px;color:#fcd34d">Most Acidic vs. USDA Minimum</h4>
+          <table>
+            <thead><tr><th>Species</th><th>Obs Med (IQR)</th><th>USDA Range</th><th>Δ</th></tr></thead>
+            <tbody>
+              ${(phCmp.top_below||[]).map(r => `
+                <tr class="clickable" onclick="showSpecies('${esc(r.species_symbol)}')">
+                  <td><i>${esc(r.scientific_name)}</i> ${nwplBadge(r.nwpl_status)}<div class="muted" style="font-size:11px">n=${fmt(r.n_gnatsgo_ph,0)}</div></td>
+                  <td><b>${fmt(r.obs_median_ph,2)}</b> <span class="muted">(${fmt(r.obs_p25_ph,1)}–${fmt(r.obs_p75_ph,1)})</span></td>
+                  <td>${fmt(r.usda_ph_min,1)}–${fmt(r.usda_ph_max,1)}</td>
+                  <td><span class="pill ph-low">${fmt(r.delta_ph,2)}</span></td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div>
+          <h4 style="margin:4px 0 8px;color:#fca5a5">Most Alkaline vs. USDA Maximum</h4>
+          <table>
+            <thead><tr><th>Species</th><th>Obs Med (IQR)</th><th>USDA Range</th><th>Δ</th></tr></thead>
+            <tbody>
+              ${(phCmp.top_above||[]).map(r => `
+                <tr class="clickable" onclick="showSpecies('${esc(r.species_symbol)}')">
+                  <td><i>${esc(r.scientific_name)}</i> ${nwplBadge(r.nwpl_status)}<div class="muted" style="font-size:11px">n=${fmt(r.n_gnatsgo_ph,0)}</div></td>
+                  <td><b>${fmt(r.obs_median_ph,2)}</b> <span class="muted">(${fmt(r.obs_p25_ph,1)}–${fmt(r.obs_p75_ph,1)})</span></td>
+                  <td>${fmt(r.usda_ph_min,1)}–${fmt(r.usda_ph_max,1)}</td>
+                  <td><span class="pill ph-high">+${fmt(r.delta_ph,2)}</span></td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>` : '';
   document.getElementById('tab-overview').innerHTML = `
     <div class="kpis">
       <div class="kpi"><div class="lbl">US Plant Species</div><div class="val">${fmt(o.species,0)}</div><div class="sub">${fmt(o.species_synonyms,0)} synonyms</div></div>
@@ -1657,7 +2057,7 @@ async function loadOverview() {
       <div class="kpi"><div class="lbl">Observations</div><div class="val">${fmt(o.observations,0)}</div><div class="sub">${fmt(o.observation_photos,0)} photos · ${fmt(o.observation_phenology,0)} phenology</div></div>
       <div class="kpi"><div class="lbl">gNATSGO Enriched</div><div class="val">${fmt(o.observation_gnatsgo,0)}</div><div class="sub">${fmt(o.gnatsgo_mapunits,0)} unique mapunits</div></div>
       <div class="kpi"><div class="lbl">Rainfall Enriched</div><div class="val">${fmt(o.observation_rainfall,0)}</div><div class="sub">${fmt(o.species_rainfall_phenology_stats,0)} species×pheno rows</div></div>
-      <div class="kpi"><div class="lbl">Substrates Labeled</div><div class="val">${fmt(o.observation_substrates,0)}</div><div class="sub">${Object.entries(o.substrates_by_source||{}).map(([k,v])=>k+': '+fmt(v,0)).join(' · ')}</div></div>
+      <div class="kpi"><div class="lbl">Reference Traits</div><div class="val">${fmt(o.species_nwpl||0,0)}</div><div class="sub">USACE NWPL · ${fmt(o.species_usda_characteristics||0,0)} USDA Traits</div></div>
     </div>
     <div class="grid2">
       <div class="card">
@@ -1670,7 +2070,7 @@ async function loadOverview() {
           </div>`).join('')}
       </div>
       <div class="card">
-        <h3 style="margin-top:0">Hierarchical Substrate Groups &amp; Weather Sources</h3>
+        <h3 style="margin-top:0">Hierarchical Substrate Groups &amp; Sources</h3>
         ${(o.substrate_groups||[]).map(r => `
           <div class="bar-row">
             <div>${badge(r.substrate_group, r.substrate_group)}</div>
@@ -1679,10 +2079,12 @@ async function loadOverview() {
           </div>`).join('')}
         <h4 style="margin:18px 0 8px">Observation Data Sources</h4>
         <div style="margin-bottom:10px">${Object.entries(o.observations_by_source||{}).map(([k,v]) => `<span class="pill">${esc(k)}: <b>${fmt(v,0)}</b></span>`).join('')}</div>
-        <h4 style="margin:14px 0 8px">Rainfall Provenance</h4>
-        <div>${(o.rainfall_by_source||[]).map(r => `<span class="pill">${esc(r.source)}: <b>${fmt(r.cnt,0)}</b></span>`).join('')}</div>
+        <h4 style="margin:14px 0 8px">Rainfall Provenance &amp; NWPL Breakdown</h4>
+        <div style="margin-bottom:8px">${(o.rainfall_by_source||[]).map(r => `<span class="pill">${esc(r.source)}: <b>${fmt(r.cnt,0)}</b></span>`).join('')}</div>
+        <div>${(o.nwpl_by_status||[]).map(r => `${nwplBadge(r.status)} <span class="muted" style="font-size:11px;margin-right:8px">${fmt(r.cnt,0)}</span>`).join('')}</div>
       </div>
-    </div>`;
+    </div>
+    ${phSection}`;
 }
 
 async function loadSpecies() {
@@ -1695,8 +2097,26 @@ async function loadSpecies() {
         <input id="sp-q" type="search" placeholder="Search scientific name, common name, family, or USDA symbol..." />
         <select id="sp-sub"><option value="">All substrates</option>${codes.map(c=>`<option value="${c}">${c}</option>`).join('')}</select>
         <select id="sp-grp"><option value="">All groups</option>${['ROCK','SOIL','DIST','ORGN','WETL'].map(g=>`<option value="${g}">${g}</option>`).join('')}</select>
+        <select id="sp-nwpl">
+          <option value="">All NWPL</option>
+          <option value="ANY">Any NWPL listed</option>
+          <option value="OBL">OBL (Obligate Wetland)</option>
+          <option value="FACW">FACW (Facultative Wetland)</option>
+          <option value="FAC">FAC (Facultative)</option>
+          <option value="FACU">FACU (Facultative Upland)</option>
+          <option value="UPL">UPL (Upland)</option>
+        </select>
+        <select id="sp-usda">
+          <option value="">All USDA pH / Traits</option>
+          <option value="has_usda">Has USDA Characteristics</option>
+          <option value="ph_outside">Obs pH Outside USDA Range</option>
+          <option value="ph_below">Obs pH Below USDA Min</option>
+          <option value="ph_above">Obs pH Above USDA Max</option>
+          <option value="ph_in_range">Obs pH Inside USDA Range</option>
+        </select>
         <select id="sp-sort">
           <option value="obs">Sort: Most observations</option>
+          <option value="ph_diff">Sort: Largest pH gap vs USDA</option>
           <option value="specialist">Sort: Substrate specialist</option>
           <option value="rain365">Sort: Wettest (365d)</option>
           <option value="name">Sort: Scientific name</option>
@@ -1707,26 +2127,31 @@ async function loadSpecies() {
     document.getElementById('sp-q').oninput = e => { clearTimeout(timer); timer = setTimeout(() => { spState.q = e.target.value; spState.offset = 0; loadSpecies(); }, 220); };
     document.getElementById('sp-sub').onchange = e => { spState.substrate = e.target.value; spState.offset = 0; loadSpecies(); };
     document.getElementById('sp-grp').onchange = e => { spState.group = e.target.value; spState.offset = 0; loadSpecies(); };
+    document.getElementById('sp-nwpl').onchange = e => { spState.nwpl = e.target.value; spState.offset = 0; loadSpecies(); };
+    document.getElementById('sp-usda').onchange = e => { spState.usda_traits = e.target.value; spState.offset = 0; loadSpecies(); };
     document.getElementById('sp-sort').onchange = e => { spState.sort = e.target.value; spState.offset = 0; loadSpecies(); };
   }
   const qs = new URLSearchParams(spState);
   const data = await api('/api/species?' + qs.toString());
   document.getElementById('sp-table').innerHTML = `
-    <div class="muted" style="margin-bottom:8px">${fmt(data.total,0)} species matched (click any row for full soil, substrate, rainfall &amp; photos)</div>
+    <div class="muted" style="margin-bottom:8px">${fmt(data.total,0)} species matched (click any row for full soil, USDA pH comparison, NWPL, rainfall &amp; photos)</div>
     <table>
       <thead><tr>
-        <th>Species</th><th>Family</th><th>Obs</th><th>Dominant Substrate</th>
-        <th>Specialist</th><th>Modal Soil / pH</th><th>Med Rain 30d / 365d</th>
+        <th>Species</th><th>Family / NWPL</th><th>Obs</th><th>Dominant Substrate</th>
+        <th>Specialist</th><th>Obs Soil / pH vs. USDA</th><th>Med Rain 30d / 365d</th>
       </tr></thead>
       <tbody>
         ${data.items.map(s => `
           <tr class="clickable" onclick="showSpecies('${esc(s.species_symbol)}')">
             <td><b><i>${esc(s.scientific_name)}</i></b><div class="muted" style="font-size:11px">${esc(s.common_name||'')} [${esc(s.species_symbol)}]</div></td>
-            <td>${esc(s.family||'—')}</td>
+            <td>${esc(s.family||'—')} ${nwplBadge(s.nwpl_status)}</td>
             <td><b>${fmt(s.n_observations,0)}</b></td>
             <td>${badge(s.dominant_substrate_code, s.dominant_substrate_group)} <span class="muted" style="font-size:11px">${esc(s.dominant_substrate_group||'')}</span></td>
             <td>${fmt(s.substrate_specialist_score, 2)}</td>
-            <td>${esc(s.modal_texture||'—')} ${s.median_ph!=null ? `<span class="pill">pH ${fmt(s.median_ph,1)}</span>` : ''}</td>
+            <td>
+              <div>${esc(s.modal_texture||'—')} ${s.median_ph!=null ? `<span class="pill">pH ${fmt(s.median_ph,1)}</span>` : ''}</div>
+              ${s.usda_ph_min!=null ? `<div style="margin-top:3px">${phVsBadge(s)}</div>` : ''}
+            </td>
             <td>${s.precip_30d_median_mm!=null ? `${fmt(s.precip_30d_median_mm,1)} / ${fmt(s.precip_365d_median_mm,0)} mm` : '<span class="muted">—</span>'}</td>
           </tr>`).join('')}
       </tbody>
@@ -1743,10 +2168,79 @@ async function showSpecies(symbol) {
   const codes = Object.entries(d.code_distribution || {});
   const cont = (d.gnatsgo_summary || {}).continuous || {};
   const cat = (d.gnatsgo_summary || {}).categorical || {};
+  const uc = d.usda_characteristics;
+  const nw = d.nwpl;
+  const pc = d.ph_comparison;
+  const allRain = (d.rainfall_by_phenology || []).find(r => r.phenology_stage === 'ALL');
+
+  let traitsCard = '';
+  if (uc || nw) {
+    const texPills = uc ? [
+      uc.adapted_coarse_soil === 1 ? '<span class="pill ph-ok">Coarse ✓</span>' : (uc.adapted_coarse_soil === 0 ? '<span class="pill">Coarse ✗</span>' : ''),
+      uc.adapted_medium_soil === 1 ? '<span class="pill ph-ok">Medium ✓</span>' : (uc.adapted_medium_soil === 0 ? '<span class="pill">Medium ✗</span>' : ''),
+      uc.adapted_fine_soil === 1 ? '<span class="pill ph-ok">Fine ✓</span>' : (uc.adapted_fine_soil === 0 ? '<span class="pill">Fine ✗</span>' : ''),
+    ].filter(Boolean).join('') : '';
+
+    const phSummaryLine = (pc && pc.usda_ph_min != null && pc.n_exact_ph > 0) ? `
+      <div style="font-size:12px;margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        <span class="pill">Exact-coord n=${fmt(pc.n_exact_ph,0)}</span>
+        <span class="pill">p10–p90: ${fmt(pc.obs_p10,1)}–${fmt(pc.obs_p90,1)}</span>
+        <span class="pill">IQR: ${fmt(pc.obs_p25,1)}–${fmt(pc.obs_p75,1)}</span>
+        ${pc.pct_in_range != null ? `<span class="pill ph-ok">${fmt(pc.pct_in_range,1)}% in USDA</span>` : ''}
+        ${pc.pct_below > 0 ? `<span class="pill ph-low">${fmt(pc.pct_below,1)}% below</span>` : ''}
+        ${pc.pct_above > 0 ? `<span class="pill ph-high">${fmt(pc.pct_above,1)}% above</span>` : ''}
+      </div>` : '';
+
+    const traitItems = uc ? [
+      (uc.precip_min_mm != null || uc.precip_max_mm != null)
+        ? ['USDA Precip / yr', `${fmt(uc.precip_min_mm,0)}–${fmt(uc.precip_max_mm,0)} mm` + (allRain?.precip_365d_median_mm != null ? ` (obs med ${fmt(allRain.precip_365d_median_mm,0)})` : '')]
+        : null,
+      uc.temp_min_c != null ? ['Min Temp Tolerance', `${fmt(uc.temp_min_c,1)} °C`] : null,
+      uc.frost_free_days_min != null ? ['Min Frost-Free Days', `${fmt(uc.frost_free_days_min,0)} d`] : null,
+      uc.root_depth_min_cm != null ? ['Min Root Depth', `${fmt(uc.root_depth_min_cm,0)} cm`] : null,
+      uc.drought_tolerance ? ['Drought Tolerance', uc.drought_tolerance] : null,
+      uc.moisture_use ? ['Moisture Use', uc.moisture_use] : null,
+      uc.salinity_tolerance ? ['Salinity Tolerance', uc.salinity_tolerance] : null,
+      uc.caco3_tolerance ? ['CaCO₃ Tolerance', uc.caco3_tolerance] : null,
+      uc.anaerobic_tolerance ? ['Anaerobic Tolerance', uc.anaerobic_tolerance] : null,
+      uc.fertility_requirement ? ['Fertility Req.', uc.fertility_requirement] : null,
+      uc.shade_tolerance ? ['Shade Tolerance', uc.shade_tolerance] : null,
+      uc.fire_tolerance ? ['Fire Tolerance', uc.fire_tolerance] : null,
+      uc.active_growth_period ? ['Active Growth', uc.active_growth_period] : null,
+      uc.bloom_period ? ['USDA Bloom Period', uc.bloom_period] : null,
+    ].filter(Boolean) : [];
+
+    const nwplBlock = nw ? `
+      <div style="margin-top:${uc ? '12px' : '0'};padding-top:${uc ? '10px' : '0'};border-top:${uc ? '1px solid var(--border)' : 'none'}">
+        <div style="font-size:12px;margin-bottom:6px">
+          <b>USACE ${esc(nw.nwpl_version||'2022')} NWPL Wetland Indicator:</b>
+          ${nwplBadge(nw.modal_status)}
+          ${nw.wetland_index != null ? `<span class="muted" style="margin-left:4px">Mean Index ${fmt(nw.wetland_index,2)} (1=OBL … 5=UPL)</span>` : ''}
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px">
+          ${Object.entries(nw.regions || {}).map(([reg, st]) => `<span class="pill">${esc(reg)}: <b>${esc(st)}</b></span>`).join('')}
+        </div>
+      </div>` : '';
+
+    traitsCard = `
+      <div class="card">
+        <h4 style="margin-top:0">Reference Traits: USDA PLANTS Characteristics &amp; USACE NWPL</h4>
+        ${(pc && (pc.usda_ph_min != null || pc.obs_median != null)) ? `
+          <div style="margin-bottom:10px">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Observed gNATSGO Soil pH Distribution (p10–p90 whisker, p25–p75 box, median dot) vs. USDA PLANTS [pH min–max]</div>
+            ${renderPhComparisonSvg(pc)}
+            ${phSummaryLine}
+          </div>` : ''}
+        ${texPills ? `<div style="font-size:12px;margin-bottom:6px"><span class="muted" style="margin-right:6px">Soil Texture Adaptation:</span>${texPills}</div>` : ''}
+        ${traitItems.length ? `<div class="trait-grid">${traitItems.map(([k,v]) => `<div class="trait-item"><div class="tlbl">${esc(k)}</div><div class="tval">${esc(v)}</div></div>`).join('')}</div>` : ''}
+        ${nwplBlock}
+      </div>`;
+  }
+
   openModal(`
     <div class="modal-hdr">
       <div>
-        <h2 style="margin:0"><i>${esc(d.scientific_name)}</i> <span class="muted" style="font-weight:400">${esc(d.common_name||'')}</span></h2>
+        <h2 style="margin:0"><i>${esc(d.scientific_name)}</i> <span class="muted" style="font-weight:400">${esc(d.common_name||'')}</span> ${nw ? nwplBadge(nw.modal_status) : ''}</h2>
         <div class="muted" style="margin-top:4px">
           USDA: <b>${esc(d.species_symbol)}</b> · Family: <b>${esc(d.family||'—')}</b> · Genus: <b>${esc(d.genus||'—')}</b>
           · ${fmt(d.n_observations,0)} obs (${fmt(d.n_with_gnatsgo,0)} gNATSGO, ${fmt(d.n_with_notes_substrate,0)} notes, ${fmt(d.n_with_photo_substrate,0)} photos)
@@ -1754,6 +2248,7 @@ async function showSpecies(symbol) {
       </div>
       <button class="close-btn" onclick="closeModal()">Close</button>
     </div>
+    ${traitsCard}
     <div class="grid2">
       <div class="card">
         <h4 style="margin-top:0">Substrate Distribution (specialist=${fmt(d.substrate_specialist_score,2)})</h4>
@@ -3096,6 +3591,14 @@ def make_handler(
                 if path == "/api/overview":
                     self._send_json(queries.get_overview())
                     return
+                if path == "/api/ph_comparison":
+                    self._send_json(
+                        queries.get_ph_comparison(
+                            min_obs=_int("min_obs", 5),
+                            limit=_int("limit", 15),
+                        )
+                    )
+                    return
                 if path == "/api/species":
                     self._send_json(
                         queries.list_species(
@@ -3104,6 +3607,8 @@ def make_handler(
                             genus=_str("genus"),
                             substrate=_str("substrate"),
                             group=_str("group"),
+                            nwpl=_str("nwpl"),
+                            usda_traits=_str("usda_traits"),
                             min_obs=_int("min_obs", 1),
                             sort=_str("sort", "obs"),
                             limit=_int("limit", 50),

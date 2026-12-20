@@ -61,6 +61,22 @@ def _build_parser() -> argparse.ArgumentParser:
     # backfill-families
     sub.add_parser("backfill-families", help="Fill missing species.family values via local genus match + iNat /v1/taxa")
 
+    # sync-usda-characteristics
+    p_uc = sub.add_parser(
+        "sync-usda-characteristics",
+        help="Sync official USDA PLANTS Characteristics (pH min/max, precip min/max, tolerances) for all US species",
+    )
+    p_uc.add_argument("--workers", type=int, default=10, help="Concurrent HTTP workers")
+    p_uc.add_argument("--limit", type=int, default=None, help="Optional max species to fetch")
+    p_uc.add_argument("--refresh-all", action="store_true", help="Re-fetch even already-synced species")
+
+    # sync-nwpl
+    p_nw = sub.add_parser(
+        "sync-nwpl",
+        help="Sync USACE 2022 National Wetland Plant List (OBL/FACW/FAC/FACU/UPL by region)",
+    )
+    p_nw.add_argument("--local-file", type=Path, default=None, help="Optional local 2022_NWPL_National.xlsx path")
+
     # ingest-inat
     p_in = sub.add_parser("ingest-inat", help="Ingest US plant observations from iNaturalist in resumable batches")
     p_in.add_argument("--batch-size", type=int, default=200, help="Observations per API call (1-200)")
@@ -461,6 +477,31 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Backfilled species families: +{res['filled_local_genus']} via local genus match, "
             f"+{res['filled_inat_api']} via iNat /v1/taxa, {res['remaining_missing']} remaining missing."
+        )
+        return 0
+
+    if args.command == "sync-usda-characteristics":
+        from plant_ag_enet.ingest.traits import sync_usda_characteristics
+
+        res = sync_usda_characteristics(
+            db,
+            max_workers=args.workers,
+            limit=args.limit,
+            only_missing=not args.refresh_all,
+        )
+        print(
+            f"USDA Characteristics: {res.listed_species} listed, {res.matched_in_db} matched in DB, "
+            f"fetched {res.fetched}, stored {res.stored}, skipped {res.skipped_existing}, errors {res.errors}."
+        )
+        return 0
+
+    if args.command == "sync-nwpl":
+        from plant_ag_enet.ingest.traits import sync_nwpl
+
+        res = sync_nwpl(db, local_file=args.local_file)
+        print(
+            f"USACE 2022 NWPL: parsed {res.rows_parsed} species, matched & stored {res.stored} in DB "
+            f"({res.unmatched} unmatched)."
         )
         return 0
 

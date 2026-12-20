@@ -1010,3 +1010,200 @@ def test_inat_family_resolution_and_backfill(tmp_path: Path) -> None:
         f_psy = conn.execute("SELECT family FROM species WHERE usda_symbol = 'INAT:370117'").fetchone()[0]
         assert f_acer == "Sapindaceae"
         assert f_psy == "Rubiaceae"
+
+
+def test_usda_characteristics_nwpl_and_ph_comparison(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify USDA Characteristics & USACE NWPL parsers, DB sync, and pH comparison API."""
+    import io
+    import zipfile
+
+    import requests
+
+    from plant_ag_enet.ingest.traits import (
+        parse_nwpl_xlsx_bytes,
+        parse_usda_characteristics_items,
+        sync_nwpl,
+        sync_usda_characteristics,
+    )
+    from plant_ag_enet.stats.compute import compute_all_stats
+
+    # 1. Test USDA Characteristics item parser & unit conversions
+    parsed_usda = parse_usda_characteristics_items(
+        [
+            {"PlantCharacteristicName": "pH, Minimum", "PlantCharacteristicValue": "4.5"},
+            {"PlantCharacteristicName": "pH, Maximum", "PlantCharacteristicValue": "6.5"},
+            {"PlantCharacteristicName": "Precipitation, Minimum", "PlantCharacteristicValue": "30"},
+            {"PlantCharacteristicName": "Precipitation, Maximum", "PlantCharacteristicValue": "60"},
+            {"PlantCharacteristicName": "Temperature, Minimum (°F)", "PlantCharacteristicValue": "-40"},
+            {"PlantCharacteristicName": "Frost Free Days, Minimum", "PlantCharacteristicValue": "120"},
+            {"PlantCharacteristicName": "Root Depth, Minimum (inches)", "PlantCharacteristicValue": "24"},
+            {"PlantCharacteristicName": "Adapted to Coarse Textured Soils", "PlantCharacteristicValue": "Yes"},
+            {"PlantCharacteristicName": "Adapted to Medium Textured Soils", "PlantCharacteristicValue": "Yes"},
+            {"PlantCharacteristicName": "Adapted to Fine Textured Soils", "PlantCharacteristicValue": "No"},
+            {"PlantCharacteristicName": "Drought Tolerance", "PlantCharacteristicValue": "Medium"},
+            {"PlantCharacteristicName": "Bloom Period", "PlantCharacteristicValue": "Early Spring"},
+        ]
+    )
+    assert parsed_usda["ph_min"] == 4.5
+    assert parsed_usda["ph_max"] == 6.5
+    assert parsed_usda["precip_min_mm"] == 762.0
+    assert parsed_usda["precip_max_mm"] == 1524.0
+    assert parsed_usda["temp_min_c"] == -40.0
+    assert parsed_usda["frost_free_days_min"] == 120
+    assert parsed_usda["root_depth_min_cm"] == 61.0
+    assert parsed_usda["adapted_coarse_soil"] == 1
+    assert parsed_usda["adapted_fine_soil"] == 0
+    assert parsed_usda["drought_tolerance"] == "Medium"
+    assert parsed_usda["bloom_period"] == "Early Spring"
+
+    # 2. Build minimal in-memory USACE NWPL .xlsx workbook and test parser + sync
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        strings = ["Scientific Name", "AGCP", "EMP", "NCNE", "Acer rubrum", "FAC", "FACW", "Eriogonum fasciculatum", "UPL"]
+        ss_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            + "".join(f"<si><t>{s}</t></si>" for s in strings)
+            + "</sst>"
+        )
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c></row>'
+            '<row r="2"><c r="A2" t="s"><v>4</v></c><c r="B2" t="s"><v>5</v></c><c r="C2" t="s"><v>5</v></c><c r="D2" t="s"><v>6</v></c></row>'
+            '<row r="3"><c r="A3" t="s"><v>7</v></c><c r="B3" t="s"><v>8</v></c></row>'
+            "</sheetData></worksheet>"
+        )
+        zf.writestr("xl/sharedStrings.xml", ss_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    xlsx_bytes = buf.getvalue()
+    parsed_nwpl = parse_nwpl_xlsx_bytes(xlsx_bytes)
+    assert len(parsed_nwpl) == 2
+    assert parsed_nwpl[0]["scientific_name"] == "Acer rubrum"
+    assert parsed_nwpl[0]["modal_status"] == "FAC"
+    assert parsed_nwpl[0]["regions"] == {"AGCP": "FAC", "EMP": "FAC", "NCNE": "FACW"}
+    assert parsed_nwpl[0]["wetland_index"] == 2.67
+
+    db = Database(tmp_path / "traits.db")
+    _seed_species(db)
+    xlsx_path = tmp_path / "nwpl.xlsx"
+    xlsx_path.write_bytes(xlsx_bytes)
+    nw_res = sync_nwpl(db, local_file=xlsx_path)
+    assert nw_res.stored == 2
+
+    # 3. Mock USDA Characteristics API sync for ACRU (in-range) and ERFA2 (observed acidic vs USDA)
+    class _FakeResp:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+            self.status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._payload
+
+    def _fake_get(url: str, **kwargs: Any) -> _FakeResp:
+        if "characteristicSearchResults" in url:
+            return _FakeResp(
+                [
+                    {"id": 10, "symbol": "ACRU", "isSynonym": False},
+                    {"id": 20, "symbol": "ERFA2", "isSynonym": False},
+                ]
+            )
+        if url.endswith("/10"):
+            return _FakeResp(
+                [
+                    {"PlantCharacteristicName": "pH, Minimum", "PlantCharacteristicValue": "4.5"},
+                    {"PlantCharacteristicName": "pH, Maximum", "PlantCharacteristicValue": "6.5"},
+                ]
+            )
+        if url.endswith("/20"):
+            return _FakeResp(
+                [
+                    {"PlantCharacteristicName": "pH, Minimum", "PlantCharacteristicValue": "6.5"},
+                    {"PlantCharacteristicName": "pH, Maximum", "PlantCharacteristicValue": "8.0"},
+                ]
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(requests, "get", _fake_get)
+    uc_res = sync_usda_characteristics(db, max_workers=2)
+    assert uc_res.stored == 2
+    assert uc_res.errors == 0
+
+    # 4. Seed exact-coord observations + gNATSGO pH and verify ExplorerQueries & HTTP endpoints
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            "INSERT INTO gnatsgo_mapunits (mukey, muname, texture_desc, ph_h2o, fetched_at) VALUES (?, ?, 'Loam', ?, ?)",
+            [("MU_ACRU", "Red maple loam", 5.5, now), ("MU_ERFA", "Acid sand", 5.2, now)],
+        )
+        for i in range(6):
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    inat_id, url, species_symbol, scientific_name, observed_on,
+                    latitude, longitude, obscured, data_source, ingested_at
+                ) VALUES (?, ?, 'ACRU', 'Acer rubrum', '2024-05-01', 42.0, -71.0, 0, 'inaturalist', ?)
+                """,
+                (8000 + i, f"https://example.org/{8000 + i}", now),
+            )
+            conn.execute(
+                "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_ACRU', 0, 'ok', ?)",
+                (8000 + i, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    inat_id, url, species_symbol, scientific_name, observed_on,
+                    latitude, longitude, obscured, data_source, ingested_at
+                ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01', 34.0, -118.0, 0, 'inaturalist', ?)
+                """,
+                (9000 + i, f"https://example.org/{9000 + i}", now),
+            )
+            conn.execute(
+                "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_ERFA', 0, 'ok', ?)",
+                (9000 + i, now),
+            )
+    compute_all_stats(db)
+
+    queries = ExplorerQueries(db)
+    below = queries.list_species(usda_traits="ph_below")
+    assert below["total"] == 1
+    assert below["items"][0]["species_symbol"] == "ERFA2"
+    assert below["items"][0]["ph_vs_usda"] == "below"
+    assert below["items"][0]["ph_delta_from_range"] == -1.3
+
+    fac = queries.list_species(nwpl="FAC")
+    assert fac["total"] == 1
+    assert fac["items"][0]["species_symbol"] == "ACRU"
+
+    detail = queries.get_species_detail("ERFA2")
+    assert detail is not None
+    assert detail["nwpl"]["modal_status"] == "UPL"
+    assert detail["usda_characteristics"]["ph_min"] == 6.5
+    assert detail["ph_comparison"]["n_exact_ph"] == 6
+    assert detail["ph_comparison"]["median_status"] == "below"
+    assert detail["ph_comparison"]["pct_below"] == 100.0
+
+    ph_cmp = queries.get_ph_comparison(min_obs=5)
+    assert ph_cmp["n_species"] == 2
+    assert ph_cmp["n_in_range"] == 1
+    assert ph_cmp["n_below"] == 1
+    assert ph_cmp["top_below"][0]["species_symbol"] == "ERFA2"
+
+    # Also verify /api/ph_comparison HTTP route
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(queries))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ph_comparison?min_obs=5") as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+            assert payload["n_species"] == 2
+            assert payload["n_in_range"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()

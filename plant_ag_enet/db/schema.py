@@ -383,6 +383,46 @@ CREATE TABLE IF NOT EXISTS outlier_reviews (
 CREATE INDEX IF NOT EXISTS idx_outlier_reviews_verdict
     ON outlier_reviews (verdict);
 
+CREATE TABLE IF NOT EXISTS species_usda_characteristics (
+    species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    usda_plant_id INTEGER,
+    ph_min REAL,
+    ph_max REAL,
+    precip_min_mm REAL,
+    precip_max_mm REAL,
+    temp_min_c REAL,
+    frost_free_days_min INTEGER,
+    root_depth_min_cm REAL,
+    adapted_coarse_soil INTEGER,
+    adapted_medium_soil INTEGER,
+    adapted_fine_soil INTEGER,
+    drought_tolerance TEXT,
+    moisture_use TEXT,
+    salinity_tolerance TEXT,
+    caco3_tolerance TEXT,
+    anaerobic_tolerance TEXT,
+    fertility_requirement TEXT,
+    shade_tolerance TEXT,
+    fire_tolerance TEXT,
+    active_growth_period TEXT,
+    bloom_period TEXT,
+    raw_characteristics_json TEXT NOT NULL,
+    synced_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS species_nwpl (
+    species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    scientific_name TEXT NOT NULL,
+    nwpl_version TEXT NOT NULL DEFAULT '2022',
+    modal_status TEXT,
+    wetland_index REAL,
+    regions_json TEXT NOT NULL,
+    synced_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_nwpl_modal_status
+    ON species_nwpl (modal_status);
+
 CREATE VIEW IF NOT EXISTS v_observation_overview AS
 SELECT
     o.inat_id,
@@ -637,6 +677,8 @@ class Database:
                 "observation_rainfall",
                 "species_substrate_stats",
                 "species_rainfall_phenology_stats",
+                "species_usda_characteristics",
+                "species_nwpl",
             ]:
                 counts[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
