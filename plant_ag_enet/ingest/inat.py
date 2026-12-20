@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -21,6 +23,8 @@ from plant_ag_enet.config import (
 )
 from plant_ag_enet.db.schema import Database, utc_now_iso
 from plant_ag_enet.taxonomy import INAT_ALIVE_DEAD_MAP, INAT_PHENOLOGY_MAP
+
+logger = logging.getLogger(__name__)
 
 _US_STATE_NAMES: dict[str, str] = {
     "alabama": "AL", "alaska": "AK", "arizona": "AZ", "arkansas": "AR",
@@ -105,6 +109,7 @@ class INatIngestor:
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": USER_AGENT})
         self._last_req_ts = 0.0
+        self._genus_family_cache: dict[str, str | None] = {}
 
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         url = f"{INAT_API_BASE}/{path.lstrip('/')}"
@@ -206,21 +211,28 @@ class INatIngestor:
             else f"NAME:{scientific_name.upper().replace(' ', '_')}"
         )
         genus = parts[0] if parts else None
+        if genus in ("×", "x") and len(parts) >= 2:
+            genus = parts[1]
+        elif genus and genus.startswith("×"):
+            genus = genus.lstrip("×")
+        family = self._resolve_family(conn, genus=genus, inat_taxon_id=inat_taxon_id)
         conn.execute(
             """
             INSERT INTO species (
-                usda_symbol, scientific_name, common_name, genus,
+                usda_symbol, scientific_name, common_name, family, genus,
                 taxon_rank, inat_taxon_id, source, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'inat', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'inat', ?)
             ON CONFLICT(usda_symbol) DO UPDATE SET
                 common_name = COALESCE(species.common_name, excluded.common_name),
+                family = COALESCE(NULLIF(species.family, ''), excluded.family),
                 updated_at = excluded.updated_at
             """,
             (
                 symbol,
                 scientific_name,
                 common_name,
+                family,
                 genus,
                 taxon_rank or "species",
                 inat_taxon_id,
@@ -228,6 +240,154 @@ class INatIngestor:
             ),
         )
         return symbol
+
+    def _resolve_family(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        genus: str | None,
+        inat_taxon_id: int | None,
+    ) -> str | None:
+        """Resolve botanical family from local USDA PLANTS genus map, else iNat /v1/taxa ancestors."""
+        g_key = (genus or "").strip().lower()
+        if g_key and g_key in self._genus_family_cache:
+            return self._genus_family_cache[g_key]
+
+        if g_key:
+            row = conn.execute(
+                """
+                SELECT family FROM species
+                WHERE genus = ? COLLATE NOCASE
+                  AND family IS NOT NULL AND family != ''
+                LIMIT 1
+                """,
+                (genus,),
+            ).fetchone()
+            if row and row["family"]:
+                fam = str(row["family"]).strip()
+                self._genus_family_cache[g_key] = fam
+                return fam
+
+        if inat_taxon_id is not None:
+            try:
+                fam = self._fetch_family_from_inat_taxa([inat_taxon_id]).get(inat_taxon_id)
+                if fam:
+                    if g_key:
+                        self._genus_family_cache[g_key] = fam
+                    return fam
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("iNat family lookup failed for taxon %s: %s", inat_taxon_id, exc)
+        if g_key:
+            self._genus_family_cache[g_key] = None
+        return None
+
+    def _fetch_family_from_inat_taxa(self, taxon_ids: list[int]) -> dict[int, str]:
+        """Batch-resolve botanical family names for up to 30 iNat taxon IDs per API call."""
+        out: dict[int, str] = {}
+        clean_ids = [int(t) for t in taxon_ids if t is not None]
+        for start in range(0, len(clean_ids), 30):
+            chunk = clean_ids[start : start + 30]
+            id_str = ",".join(str(x) for x in chunk)
+            payload = self._get_json(f"/taxa/{id_str}", {})
+            for taxon in payload.get("results") or []:
+                tid = taxon.get("id")
+                if tid is None:
+                    continue
+                fam: str | None = None
+                if taxon.get("rank") == "family" and taxon.get("name"):
+                    fam = str(taxon["name"]).strip()
+                else:
+                    for anc in taxon.get("ancestors") or []:
+                        if anc.get("rank") == "family" and anc.get("name"):
+                            fam = str(anc["name"]).strip()
+                            break
+                if fam:
+                    out[int(tid)] = fam
+        return out
+
+    def backfill_missing_families(self) -> dict[str, int]:
+        """Fill missing `species.family` values via local genus match + batched iNat /v1/taxa lookup."""
+        self.db.init_db()
+        now = utc_now_iso()
+        filled_local = 0
+        filled_api = 0
+        with self.db.session() as conn:
+            # Pass 1: Local genus -> family lookup from USDA PLANTS rows
+            cur = conn.execute(
+                """
+                UPDATE species
+                SET family = (
+                    SELECT s2.family FROM species s2
+                    WHERE s2.genus = species.genus COLLATE NOCASE
+                      AND s2.family IS NOT NULL AND s2.family != ''
+                    LIMIT 1
+                ),
+                updated_at = ?
+                WHERE (family IS NULL OR family = '')
+                  AND genus IS NOT NULL AND genus != ''
+                  AND EXISTS (
+                      SELECT 1 FROM species s2
+                      WHERE s2.genus = species.genus COLLATE NOCASE
+                        AND s2.family IS NOT NULL AND s2.family != ''
+                  )
+                """,
+                (now,),
+            )
+            filled_local = cur.rowcount
+
+            # Pass 2: Pick 1 representative inat_taxon_id per remaining genus (plus any genus-less taxa)
+            rem_rows = conn.execute(
+                """
+                SELECT usda_symbol, genus, inat_taxon_id
+                FROM species
+                WHERE (family IS NULL OR family = '')
+                  AND inat_taxon_id IS NOT NULL
+                """
+            ).fetchall()
+
+        if rem_rows:
+            rep_by_genus: dict[str, int] = {}
+            no_genus_tids: list[int] = []
+            for r in rem_rows:
+                g = (r["genus"] or "").strip().lower()
+                tid = int(r["inat_taxon_id"])
+                if g:
+                    rep_by_genus.setdefault(g, tid)
+                else:
+                    no_genus_tids.append(tid)
+
+            query_tids = sorted(set(rep_by_genus.values()) | set(no_genus_tids))
+            fam_by_tid = self._fetch_family_from_inat_taxa(query_tids)
+            fam_by_genus = {
+                g: fam_by_tid[tid] for g, tid in rep_by_genus.items() if tid in fam_by_tid
+            }
+
+            updates: list[tuple[str, str, str]] = []
+            for r in rem_rows:
+                g = (r["genus"] or "").strip().lower()
+                tid = int(r["inat_taxon_id"])
+                fam = fam_by_genus.get(g) or fam_by_tid.get(tid)
+                if fam:
+                    updates.append((fam, now, r["usda_symbol"]))
+
+            if updates:
+                with self.db.session() as conn:
+                    conn.executemany(
+                        "UPDATE species SET family = ?, updated_at = ? WHERE usda_symbol = ?",
+                        updates,
+                    )
+                    filled_api = len(updates)
+
+        with self.db.session() as conn:
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM species WHERE family IS NULL OR family = ''"
+            ).fetchone()[0]
+
+        return {
+            "filled_local_genus": filled_local,
+            "filled_inat_api": filled_api,
+            "remaining_missing": int(remaining),
+        }
 
     def store_observations(self, raw_results: list[dict[str, Any]]) -> tuple[int, int, int]:
         """Parse and upsert a batch of raw iNat observation dicts into SQLite."""

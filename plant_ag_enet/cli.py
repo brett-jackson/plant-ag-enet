@@ -58,6 +58,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optionally resolve iNat taxon_ids for up to N species right away",
     )
 
+    # backfill-families
+    sub.add_parser("backfill-families", help="Fill missing species.family values via local genus match + iNat /v1/taxa")
+
     # ingest-inat
     p_in = sub.add_parser("ingest-inat", help="Ingest US plant observations from iNaturalist in resumable batches")
     p_in.add_argument("--batch-size", type=int, default=200, help="Observations per API call (1-200)")
@@ -451,6 +454,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.resolve_inat_limit > 0:
             n_res = resolve_inat_taxon_ids(db, limit=args.resolve_inat_limit)
             print(f"Resolved {n_res} iNaturalist taxon IDs.")
+        return 0
+
+    if args.command == "backfill-families":
+        res = INatIngestor(db).backfill_missing_families()
+        print(
+            f"Backfilled species families: +{res['filled_local_genus']} via local genus match, "
+            f"+{res['filled_inat_api']} via iNat /v1/taxa, {res['remaining_missing']} remaining missing."
+        )
         return 0
 
     if args.command == "ingest-inat":

@@ -965,3 +965,48 @@ def test_gnatsgo_mineral_horizon_sql_and_o_horizon_refresh(tmp_path: Path) -> No
         assert mu["sand_pct"] == 13.6
         sub = conn.execute("SELECT substrate_code FROM observation_substrates WHERE inat_id = 7001 AND source = 'gnatsgo_inferred'").fetchone()
         assert sub["substrate_code"] == "SILT"
+
+
+def test_inat_family_resolution_and_backfill(tmp_path: Path) -> None:
+    """Verify synthetic INAT:* species populate family via local genus match or iNat /v1/taxa ancestors."""
+    from plant_ag_enet.ingest.inat import INatIngestor
+
+    db = Database(tmp_path / "fam.db")
+    _seed_species(db)
+    now = utc_now_iso()
+    with db.session() as conn:
+        # Insert two missing-family INAT:* rows: one matching existing genus (Acer), one new genus (Psydrax)
+        conn.executemany(
+            """
+            INSERT INTO species (
+                usda_symbol, scientific_name, genus, taxon_rank, inat_taxon_id, source, updated_at
+            ) VALUES (?, ?, ?, 'species', ?, 'inat', ?)
+            """,
+            [
+                ("INAT:90001", "Acer × freemanii", "Acer", 90001, now),
+                ("INAT:370117", "Psydrax odoratus", "Psydrax", 370117, now),
+            ],
+        )
+
+    ing = INatIngestor(db, min_interval_s=0.0)
+    ing._get_json = lambda path, params: {  # type: ignore[method-assign]
+        "results": [
+            {
+                "id": 370117,
+                "rank": "species",
+                "name": "Psydrax odoratus",
+                "ancestors": [
+                    {"rank": "kingdom", "name": "Plantae"},
+                    {"rank": "family", "name": "Rubiaceae"},
+                    {"rank": "genus", "name": "Psydrax"},
+                ],
+            }
+        ]
+    }
+    res = ing.backfill_missing_families()
+    assert res == {"filled_local_genus": 1, "filled_inat_api": 1, "remaining_missing": 0}
+    with db.session() as conn:
+        f_acer = conn.execute("SELECT family FROM species WHERE usda_symbol = 'INAT:90001'").fetchone()[0]
+        f_psy = conn.execute("SELECT family FROM species WHERE usda_symbol = 'INAT:370117'").fetchone()[0]
+        assert f_acer == "Sapindaceae"
+        assert f_psy == "Rubiaceae"
