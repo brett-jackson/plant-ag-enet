@@ -112,13 +112,35 @@ def infer_substrate_from_gnatsgo(soil: dict[str, Any]) -> GnatsgoSubstrateInfere
             f"gNATSGO very shallow bedrock ({bedrock} cm, slope={slope}%)",
         )
 
-    # 5. Wetland / hydric / riparian
+    # 5. Wetland / hydric / riparian (never classify >=80% quartz sand flatwoods/spodosols as MUDD)
     is_wet = drclass in ("very poorly drained", "poorly drained") or (pondfreq is not None and pondfreq >= 15)
+    is_very_sandy = (sand is not None and sand >= 80.0) or texdesc in (
+        "sand",
+        "fine sand",
+        "coarse sand",
+        "very fine sand",
+    )
     if is_wet:
         if any(k in all_text for k in ("flood plain", "floodplain", "stream", "riparian", "drainageway")):
             return GnatsgoSubstrateInference(
-                SubstrateCode.WETB, SubstrateCode.MUDD, 0.78,
+                SubstrateCode.WETB,
+                SubstrateCode.SAND if is_very_sandy else SubstrateCode.MUDD,
+                0.78,
                 f"gNATSGO wet riparian/floodplain ({drclass}, {geomdesc})",
+            )
+        if is_very_sandy and (clay is None or clay < 10.0):
+            if drclass == "poorly drained" and (pondfreq is None or pondfreq < 15):
+                return GnatsgoSubstrateInference(
+                    SubstrateCode.SAND,
+                    SubstrateCode.WETB,
+                    0.80,
+                    f"gNATSGO poorly drained sandy soil ({texdesc or 'sand'}, sand={sand}%, {drclass})",
+                )
+            return GnatsgoSubstrateInference(
+                SubstrateCode.WETB,
+                SubstrateCode.SAND,
+                0.78,
+                f"gNATSGO very wet/ponded sandy wetland ({texdesc or 'sand'}, sand={sand}%, {drclass}, pond={pondfreq}%)",
             )
         return GnatsgoSubstrateInference(
             SubstrateCode.MUDD, SubstrateCode.WETB, 0.78,
@@ -184,3 +206,57 @@ def infer_substrate_from_gnatsgo(soil: dict[str, Any]) -> GnatsgoSubstrateInfere
     return GnatsgoSubstrateInference(
         SubstrateCode.UNKN, None, 0.0, f"Insufficient gNATSGO soil attributes for mukey={soil.get('mukey')}"
     )
+
+
+def reclassify_gnatsgo_substrates(db: Any) -> dict[str, int]:
+    """Re-apply `infer_substrate_from_gnatsgo` locally across all existing `gnatsgo_inferred` rows."""
+    from plant_ag_enet.db.schema import utc_now_iso
+
+    db.init_db()
+    now = utc_now_iso()
+    total = 0
+    updated = 0
+    with db.session() as conn:
+        mu_rows = conn.execute("SELECT * FROM gnatsgo_mapunits").fetchall()
+        inferred_by_mu = {
+            str(r["mukey"]): infer_substrate_from_gnatsgo(dict(r)) for r in mu_rows
+        }
+        obs_rows = conn.execute(
+            """
+            SELECT s.id, s.substrate_code, s.secondary_code, og.mukey
+            FROM observation_substrates s
+            INNER JOIN observation_gnatsgo og ON og.inat_id = s.inat_id
+            WHERE s.source = 'gnatsgo_inferred' AND og.status = 'ok' AND og.mukey IS NOT NULL
+            """
+        ).fetchall()
+        updates: list[tuple[Any, ...]] = []
+        for r in obs_rows:
+            total += 1
+            inf = inferred_by_mu.get(str(r["mukey"]))
+            if inf is None:
+                continue
+            sec_val = inf.secondary_code.value if inf.secondary_code else None
+            if inf.primary_code.value != r["substrate_code"] or sec_val != r["secondary_code"]:
+                updates.append(
+                    (
+                        inf.primary_code.value,
+                        inf.primary_code.group.value,
+                        sec_val,
+                        inf.confidence,
+                        inf.rationale,
+                        now,
+                        int(r["id"]),
+                    )
+                )
+        if updates:
+            conn.executemany(
+                """
+                UPDATE observation_substrates
+                SET substrate_code = ?, substrate_group = ?, secondary_code = ?,
+                    confidence = ?, evidence_text = ?, classified_at = ?
+                WHERE id = ?
+                """,
+                updates,
+            )
+            updated = len(updates)
+    return {"total": total, "updated": updated}

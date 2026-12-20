@@ -93,6 +93,53 @@ def test_aim_field_substrate_inference() -> None:
     assert forest is not None
     assert forest[0] == SubstrateCode.DUFF
 
+    # Arid steppe bryophyte biocrust must NOT override underlying mineral soil into primary MOSS
+    biocrust = infer_aim_field_substrate(
+        {
+            "AH_RockCover": 0.0,
+            "BareSoilCover": 1.0,
+            "AH_TotalLitterCover": 85.0,
+            "AH_DuffCover": 0.0,
+            "AH_MossCover": 34.0,
+            "AH_BiocrustCover": 34.0,
+            "EcolSiteName": "Clayey-Steep Dry Grassland 10-12 PZ",
+        }
+    )
+    assert biocrust is not None
+    assert biocrust[0] == SubstrateCode.CLAY
+    assert biocrust[1] == SubstrateCode.MOSS
+
+    # True dominant tundra/wetland moss carpet stays MOSS
+    tundra = infer_aim_field_substrate(
+        {
+            "AH_RockCover": 2.0,
+            "BareSoilCover": 0.0,
+            "AH_TotalLitterCover": 15.0,
+            "AH_DuffCover": 20.0,
+            "AH_MossCover": 72.0,
+            "EcolSiteName": "Wet Spruce Moss Woodland",
+        }
+    )
+    assert tundra is not None
+    assert tundra[0] == SubstrateCode.MOSS
+
+    # Poorly drained 97.9% quartz sand (e.g. Florida Smyrna fine sand) must infer SAND, not MUDD
+    from plant_ag_enet.substrate.gnatsgo_infer import infer_substrate_from_gnatsgo
+
+    smyrna = infer_substrate_from_gnatsgo(
+        {
+            "muname": "Smyrna fine sand",
+            "texture_desc": "Fine sand",
+            "drclassdcd": "Poorly drained",
+            "pondfreqprs": 0.0,
+            "sand_pct": 97.9,
+            "clay_pct": 1.5,
+            "organic_matter_pct": 2.0,
+        }
+    )
+    assert smyrna.primary_code == SubstrateCode.SAND
+    assert smyrna.secondary_code == SubstrateCode.WETB
+
 
 def test_seinet_blm_aim_and_usa_npn_ingestors(tmp_path: Path) -> None:
     db = Database(tmp_path / "multi.db")

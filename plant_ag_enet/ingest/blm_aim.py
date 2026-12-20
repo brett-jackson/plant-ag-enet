@@ -109,11 +109,19 @@ def infer_aim_field_substrate(
             r_code = SubstrateCode.GRAV if rock < 40.0 else SubstrateCode.TALU
         candidates.append((rock * 1.25, r_code))
 
-    if moss >= 20.0:
-        candidates.append((moss * 1.15, SubstrateCode.MOSS))
-
     # True DUFF requires measured AH_DuffCover or forested/woodland litter — not arid grass/sagebrush litter
     is_forest_site = bool(_ECOSITE_FOREST_RE.search(ecosite))
+    is_wet_site = bool(_ECOSITE_WETL_RE.search(ecosite)) or water >= 2.0
+
+    # True MOSS substrate requires dominant tundra/forest/wetland moss carpet, not arid steppe soil biocrust
+    if moss >= 65.0:
+        candidates.append((moss * 1.15, SubstrateCode.MOSS))
+    elif moss >= 25.0 and (is_forest_site or is_wet_site or duff >= 10.0) and bare < 15.0:
+        candidates.append((moss * 1.1, SubstrateCode.MOSS))
+    elif moss >= 25.0:
+        # Record arid bryophyte biocrust as a secondary candidate only, letting mineral soil/rock win primary
+        candidates.append((min(24.0, moss * 0.45), SubstrateCode.MOSS))
+
     if duff >= 15.0:
         candidates.append((duff * 1.35 + litter * 0.25, SubstrateCode.DUFF))
     elif is_forest_site and duff >= 5.0 and litter >= 45.0:
