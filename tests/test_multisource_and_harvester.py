@@ -1429,3 +1429,31 @@ def test_gnatsgo_cog_tiff_parser_and_hybrid_boundary_fallback(tmp_path: Path) ->
     with db.session() as conn:
         got = dict(conn.execute("SELECT inat_id, mukey FROM observation_gnatsgo").fetchall())
         assert got == {2001: "100001", 2002: "200002", 2003: "3116293", 2004: "3390174"}
+
+
+def test_harvester_reattached_pid_recovers_elapsed_and_started_at(tmp_path: Path) -> None:
+    """Re-attaching to a live PID after a server restart must populate elapsed_seconds & started_at."""
+    import os
+    from datetime import datetime, timedelta
+
+    db_path = tmp_path / "reattach.db"
+    log_file = tmp_path / "coord.log"
+    pid_file = tmp_path / "coord.pid"
+
+    started_dt = datetime.now() - timedelta(minutes=12, seconds=30)
+    started_str = started_dt.strftime("%Y-%m-%d %H:%M:%S")
+    log_file.write_text(
+        f"[{started_str}] === Coordinated Harvester started (hours=24.0, years=2016-2026) ===\n",
+        encoding="utf-8",
+    )
+    pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    os.utime(pid_file, (started_dt.timestamp(), started_dt.timestamp()))
+
+    ctrl = HarvesterController(db_path, source="coordinated", log_file=log_file, pid_file=pid_file)
+    st = ctrl.get_status()
+    assert st["running"] is True
+    assert st["pid"] == os.getpid()
+    assert st["started_at"] == started_str
+    assert st["elapsed_seconds"] is not None
+    assert 740.0 <= st["elapsed_seconds"] <= 770.0
+

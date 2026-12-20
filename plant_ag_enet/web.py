@@ -950,10 +950,37 @@ class HarvesterController:
         if not running:
             self._stopping = False
             self._started_mono = None
-        elapsed = (time.monotonic() - self._started_mono) if (running and self._started_mono is not None) else None
         all_recent = _tail_lines(self.log_file, max_lines=0)
         metrics = _parse_run_metrics(all_recent)
         lines = all_recent[-max(1, tail_lines) :] if all_recent else []
+        elapsed: float | None = None
+        started_at: str | None = self._started_iso if running else metrics.get("started_at_log")
+        if running:
+            if self._started_mono is not None:
+                elapsed = max(0.0, time.monotonic() - self._started_mono)
+            else:
+                # Re-attached to an already-running harvester (e.g. after server reload
+                # or CLI launch): derive start time from the log header or PID file mtime.
+                now_wall = time.time()
+                pid_mtime: float | None = None
+                try:
+                    if self.pid_file.exists():
+                        pid_mtime = self.pid_file.stat().st_mtime
+                except OSError:
+                    pid_mtime = None
+                log_start = metrics.get("started_at_log")
+                if log_start:
+                    try:
+                        log_epoch = datetime.strptime(log_start, "%Y-%m-%d %H:%M:%S").timestamp()
+                        # Ignore a stale log banner from a previous run if the PID file is much newer.
+                        if pid_mtime is None or pid_mtime <= log_epoch + 60.0:
+                            elapsed = max(0.0, now_wall - log_epoch)
+                            started_at = log_start
+                    except ValueError:
+                        pass
+                if elapsed is None and pid_mtime is not None:
+                    elapsed = max(0.0, now_wall - pid_mtime)
+                    started_at = datetime.fromtimestamp(pid_mtime).strftime("%Y-%m-%d %H:%M:%S")
 
         active_tasks: list[dict[str, Any]] = []
         if running and self.source == "coordinated":
@@ -1062,7 +1089,7 @@ class HarvesterController:
             "running": running,
             "stopping": self._stopping if running else False,
             "pid": pid,
-            "started_at": self._started_iso if running else metrics.get("started_at_log"),
+            "started_at": started_at,
             "elapsed_seconds": round(elapsed, 1) if elapsed is not None else None,
             "config": dict(self._config),
             "log_file": str(self.log_file),
@@ -3945,7 +3972,7 @@ function renderOneHarvester(srcKey, st) {
     loadOverview();
   }
 
-  document.getElementById(`hv-${srcKey}-k-elapsed`).textContent = isRunning ? fmtDuration(st.elapsed_seconds) : (m.stopped_summary ? 'Finished' : 'Idle');
+  document.getElementById(`hv-${srcKey}-k-elapsed`).textContent = isRunning ? (st.elapsed_seconds != null ? fmtDuration(st.elapsed_seconds) : 'Running') : (m.stopped_summary ? 'Finished' : 'Idle');
   document.getElementById(`hv-${srcKey}-k-pid`).textContent = st.pid ? `PID ${st.pid}` : (st.started_at ? `Last: ${st.started_at}` : 'No active PID');
   document.getElementById(`hv-${srcKey}-k-cycles`).textContent = fmt(m.cycles || 0, 0);
   document.getElementById(`hv-${srcKey}-k-last`).textContent = m.current_year
