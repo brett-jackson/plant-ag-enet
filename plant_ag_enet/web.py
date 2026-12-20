@@ -303,6 +303,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         *,
         default_dur: float = 2.0,
         exact_start: float | None = None,
+        use_prev_delta: bool = False,
         max_dur: float = 55.0,
         obs_cnt: int = 0,
         source_tag: str = "",
@@ -313,7 +314,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         dur = default_dur
         if exact_start is not None and 0.4 <= (ts_val - exact_start) <= max_dur:
             dur = ts_val - exact_start
-        else:
+        elif use_prev_delta:
             prev = last_ts_by_lane.get(lane)
             if prev is not None and 0.4 <= (ts_val - prev) <= max_dur:
                 dur = ts_val - prev
@@ -419,10 +420,10 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 elif (
                     prev_src is not None
                     and ln_epoch is not None
-                    and 0.4 <= (ln_epoch - prev_src[0]) <= 45.0
+                    and 0.4 <= (ln_epoch - prev_src[0]) <= 15.0
                 ):
                     ev_exact_start = prev_src[0]
-                elif slice_started_epoch is not None and ln_epoch is not None and 0.4 <= (ln_epoch - slice_started_epoch) <= 45.0:
+                elif slice_started_epoch is not None and ln_epoch is not None and 0.4 <= (ln_epoch - slice_started_epoch) <= 15.0:
                     ev_exact_start = slice_started_epoch
                 if ln_epoch is not None:
                     last_ingest_by_src[last_source_tag] = (ln_epoch, is_exh)
@@ -3386,10 +3387,9 @@ function updateCoordTimingState(st) {
   }));
   const prevActive = COORD_TIMING_STATE.prevActiveByLane || {};
   const isFirstLoad = COORD_TIMING_STATE.seenEventKeys.size === 0;
+  const nowPerf = performance.now();
 
-  // Seamless zero-stutter detachment handoff:
-  // Logs have 1s integer precision; when an extruded live block finishes and appears as a brand-new
-  // completed event, pin its detached [start, end] to the exact on-screen [started_at, smoothNow]!
+  // Seamless zero-stutter detachment handoff + soft 220ms fade-in for fast <2s events
   for (const ev of newEvents) {
     if (ev.kind === 'sleep') continue;
     const evKey = `${ev.lane}:${ev.ts}:${ev.label}`;
@@ -3397,21 +3397,25 @@ function updateCoordTimingState(st) {
       const sp = COORD_TIMING_STATE.preservedSpan[evKey];
       ev.ts = sp.ts;
       ev.dur = sp.dur;
+      ev.fadeStartPerf = sp.fadeStartPerf;
       continue;
     }
     const isBrandNew = !isFirstLoad && !COORD_TIMING_STATE.seenEventKeys.has(evKey);
     COORD_TIMING_STATE.seenEventKeys.add(evKey);
     if (isBrandNew) {
       const prevTk = prevActive[ev.lane];
-      // Snap integer-second log timestamp up to smoothNow if it completed within this poll window
+      const wasExtruded = Boolean(prevTk && prevTk.kind !== 'sleep' && prevTk.started_at != null);
       const snappedEnd = (smoothNow - ev.ts >= -0.2 && smoothNow - ev.ts <= 2.4) ? smoothNow : ev.ts;
       let snappedDur = ev.dur || 1.2;
-      if (prevTk && prevTk.kind !== 'sleep' && prevTk.started_at != null && snappedEnd > Number(prevTk.started_at)) {
-        snappedDur = Math.min(60.0, Math.max(snappedDur, snappedEnd - Number(prevTk.started_at)));
+      if (wasExtruded && snappedEnd > Number(prevTk.started_at)) {
+        // Exact extruded span (never expands backward over idle space!)
+        snappedDur = Math.min(60.0, Math.max(0.6, snappedEnd - Number(prevTk.started_at)));
       }
+      const fadeStartPerf = wasExtruded ? 0 : nowPerf;
       ev.ts = Number(snappedEnd.toFixed(3));
       ev.dur = Number(snappedDur.toFixed(2));
-      COORD_TIMING_STATE.preservedSpan[evKey] = { ts: ev.ts, dur: ev.dur };
+      ev.fadeStartPerf = fadeStartPerf;
+      COORD_TIMING_STATE.preservedSpan[evKey] = { ts: ev.ts, dur: ev.dur, fadeStartPerf };
     }
   }
   const pKeys = Object.keys(COORD_TIMING_STATE.preservedSpan);
@@ -3573,17 +3577,18 @@ function drawCoordTimingFrame() {
 
     const isSleep = ev.kind === 'sleep';
     const age = Math.max(0, nowTs - ev.ts);
+    const fadeIn = ev.fadeStartPerf ? Math.min(1.0, Math.max(0.05, (performance.now() - ev.fadeStartPerf) / 220.0)) : 1.0;
     const glow = age <= 3.5 ? 1.0 : Math.exp(-(age - 3.5) / 5.0);
     const baseCol = isSleep ? '#f59e0b' : lm.color;
-    const fillOp = isSleep ? (0.14 + 0.24 * glow).toFixed(2) : (0.26 + 0.72 * glow).toFixed(2);
+    const fillOp = (fadeIn * (isSleep ? (0.14 + 0.24 * glow) : (0.26 + 0.72 * glow))).toFixed(2);
     const strokeCol = (!isSleep && glow > 0.55) ? '#ffffff' : baseCol;
     const strokeW = (0.9 + 1.0 * glow).toFixed(1);
-    const useFilter = glow > 0.48 ? 'filter="url(#hv-neon-glow)"' : '';
+    const useFilter = (glow > 0.48 && fadeIn > 0.6) ? 'filter="url(#hv-neon-glow)"' : '';
     const safeDetail = esc(`${ev.detail} (${age.toFixed(1)}s ago)`).replace(/'/g, '&#39;');
     const fittedLbl = fitSvgLabel(ev.label, bw);
 
     blockParts.push(`
-      <g style="cursor:pointer" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
+      <g style="cursor:pointer" opacity="${fadeIn.toFixed(2)}" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
         <rect x="${x1.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4"
               fill="${isSleep ? 'url(#hv-sleep-hatch)' : baseCol}" fill-opacity="${isSleep ? '1' : fillOp}"
               stroke="${strokeCol}" stroke-width="${strokeW}" ${isSleep ? 'stroke-dasharray="4 2"' : ''} ${useFilter} />
