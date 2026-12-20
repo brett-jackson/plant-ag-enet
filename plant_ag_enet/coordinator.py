@@ -15,6 +15,7 @@ end_year`) so that:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -301,6 +302,46 @@ def run_coordinated_sweep(
 
     rain_lock_path = db.path.parent / "rainfall.lock"
     stats_lock_path = db.path.parent / "stats.lock"
+    activity_path = db.path.parent / "harvester_coordinated_activity.json"
+    activity_lock = threading.Lock()
+    active_lanes: dict[str, dict[str, Any]] = {}
+    my_pid = os.getpid()
+
+    def _flush_activity() -> None:
+        try:
+            payload = {
+                "pid": my_pid,
+                "updated_at": round(time.time(), 3),
+                "lanes": dict(active_lanes),
+            }
+            tmp = activity_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(activity_path)
+        except OSError:
+            pass
+
+    def _set_lane_activity(
+        lane: str,
+        label: str | None,
+        detail: str = "",
+        *,
+        kind: str = "active",
+    ) -> None:
+        with activity_lock:
+            if label is None:
+                if lane in active_lanes:
+                    del active_lanes[lane]
+                    _flush_activity()
+            else:
+                active_lanes[lane] = {
+                    "lane": lane,
+                    "label": label,
+                    "detail": detail or label,
+                    "kind": kind,  # "active" | "sleep"
+                    "started_at": round(time.time(), 3),
+                }
+                _flush_activity()
+
     # Per-source circuit breaker so a single upstream API outage (e.g. USA-NPN timeout)
     # never stalls the other 3 sources for hours; automatically half-open retries every 15m.
     source_cooldown_until: dict[str, float] = {}
@@ -313,6 +354,7 @@ def run_coordinated_sweep(
             was_done = sweep_done.is_set()
             did = False
             try:
+                _set_lane_activity("ml_notes", "Notes NLP", "Classifying observer/habitat notes...")
                 n_proc, n_cls = classify_notes_batch(db, limit=ml_batch * 2)
                 if n_cls > 0:
                     did = True
@@ -321,10 +363,17 @@ def run_coordinated_sweep(
                     logger.info("[Consumer:ML] Notes substrate: %d/%d classified", n_cls, n_proc)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Consumer:ML] Notes error: %s", exc)
+            finally:
+                _set_lane_activity("ml_notes", None)
             if stop_event.is_set():
                 break
             if photo_clf is not None:
                 try:
+                    _set_lane_activity(
+                        "ml_gpu",
+                        "Prefetch + MPS FP16",
+                        f"Downloading photos & running {photo_clf.model_name} on MPS GPU...",
+                    )
                     p_att, p_ok = classify_photos_batch(db, photo_clf, limit=ml_batch)
                     if p_att > 0:
                         did = True
@@ -338,12 +387,14 @@ def run_coordinated_sweep(
                         )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Consumer:ML] Photo error: %s", exc)
+                finally:
+                    _set_lane_activity("ml_gpu", None)
             if was_done or (not did and sweep_done.is_set()):
                 break
             if not did:
                 work_available.wait(timeout=3.0)
 
-    # Background Consumer 2: 25-pt Batched gNATSGO Soil Worker
+    # Background Consumer 2: Hybrid 10m COG + 25-pt Batched gNATSGO Soil Worker
     def _gnatsgo_consumer() -> None:
         enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
         soil_batch = max(200, batch_size)
@@ -351,6 +402,11 @@ def run_coordinated_sweep(
             was_done = sweep_done.is_set()
             did = False
             try:
+                _set_lane_activity(
+                    "gnatsgo_cog",
+                    "10m COG + SDA",
+                    "Sampling 10m gNATSGO COG (3×3 interior) + SDA fallback...",
+                )
                 g_res = enricher.enrich_batch(limit=soil_batch, spatial_batch_size=25)
                 if g_res.processed > 0:
                     did = True
@@ -367,6 +423,8 @@ def run_coordinated_sweep(
                     )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Consumer:gNATSGO] Error: %s", exc)
+            finally:
+                _set_lane_activity("gnatsgo_cog", None)
             if was_done or (not did and sweep_done.is_set()):
                 break
             if not did:
@@ -452,7 +510,14 @@ def run_coordinated_sweep(
                 rem = (cap - src_ingested_in_year) if cap is not None else batch_size
                 ing_obs = 0
                 exhausted = False
+                src_lane = "inat" if src == "inaturalist" else "other_src"
+                src_lbl = {"inaturalist": "iNat", "seinet": "SEINet", "blm_aim": "BLM AIM", "usa_npn": "USA-NPN"}.get(src, src)
                 try:
+                    _set_lane_activity(
+                        src_lane,
+                        f"Fetch {src_lbl}",
+                        f"Fetching {src_lbl} ({state or 'US'} {slice_year})...",
+                    )
                     if src == "inaturalist" and inat is not None:
                         take = min(200, max(1, min(batch_size, rem)))
                         r = inat.ingest_batches(
@@ -554,6 +619,9 @@ def run_coordinated_sweep(
                     stop_event.wait(timeout=3.0)
                     continue
 
+                finally:
+                    _set_lane_activity(src_lane, None)
+
                 consecutive_errors = 0
                 with cooldown_lock:
                     source_cooldown_until.pop(src, None)
@@ -576,7 +644,14 @@ def run_coordinated_sweep(
                             status="exhausted",
                         )
                     break
+                _set_lane_activity(
+                    src_lane,
+                    "Sleep 1.2s",
+                    f"{src_lbl} inter-batch rate-limit sleep (1.2s)",
+                    kind="sleep",
+                )
                 stop_event.wait(timeout=1.2)
+                _set_lane_activity(src_lane, None)
 
     consumers = [
         threading.Thread(target=_ml_consumer, name="coord-ml-consumer", daemon=True),
@@ -630,14 +705,20 @@ def run_coordinated_sweep(
                     pt.join()
 
                 # Mid-year incremental rainfall & stats flush when sweeping many states in one year
-                if (
-                    not stop_event.is_set()
-                    and len(clean_states) > 1
-                    and _count_pending_rainfall_for_years(db, [yr]) >= 2500
-                ):
+                mid_pending = (
+                    _count_pending_rainfall_for_years(db, [yr])
+                    if (not stop_event.is_set() and len(clean_states) > 1)
+                    else 0
+                )
+                if mid_pending >= 2500:
                     with _try_file_lock(rain_lock_path) as got_rain_lock:
                         if got_rain_lock:
                             try:
+                                _set_lane_activity(
+                                    "rainfall",
+                                    f"Decoding {yr - 1}–{yr} rasters",
+                                    f"Decoding {yr - 1}–{yr} MRMS/Stage IV + GridMET rasters ({mid_pending:,} pending obs)...",
+                                )
                                 r_mid = radar.enrich_batch(limit=15_000, target_year=yr, group_by_year=False)
                                 added_mid = r_mid.conus_enriched + r_mid.non_conus_enriched
                                 with counters_lock:
@@ -654,9 +735,16 @@ def run_coordinated_sweep(
                                 )
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning("[Consumer:Rainfall] Mid-year %d error: %s", yr, exc)
+                            finally:
+                                _set_lane_activity("rainfall", None)
                     with _try_file_lock(stats_lock_path) as got_stats_lock:
                         if got_stats_lock:
                             try:
+                                _set_lane_activity(
+                                    "rainfall",
+                                    "Refreshing stats",
+                                    "Recomputing site-deduplicated species soil, substrate & rainfall stats...",
+                                )
                                 s_mid = compute_all_stats(db)
                                 logger.info(
                                     "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
@@ -665,6 +753,8 @@ def run_coordinated_sweep(
                                 )
                             except Exception as exc:  # noqa: BLE001
                                 logger.warning("[Consumer:Stats] Mid-year error: %s", exc)
+                            finally:
+                                _set_lane_activity("rainfall", None)
 
             if stop_event.is_set():
                 break
@@ -673,6 +763,11 @@ def run_coordinated_sweep(
             with _try_file_lock(rain_lock_path) as got_rain_lock:
                 if got_rain_lock:
                     try:
+                        _set_lane_activity(
+                            "rainfall",
+                            f"Decoding {yr - 1}–{yr} rasters",
+                            f"Decoding {yr - 1}–{yr} MRMS/Stage IV + GridMET rasters for full year {yr}...",
+                        )
                         r_res = radar.enrich_batch(limit=50_000, target_year=yr, group_by_year=False)
                         added_r = r_res.conus_enriched + r_res.non_conus_enriched
                         with counters_lock:
@@ -689,11 +784,18 @@ def run_coordinated_sweep(
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("[Consumer:Rainfall] Year %d error: %s", yr, exc)
+                    finally:
+                        _set_lane_activity("rainfall", None)
 
             # Refresh species stats at end of year
             with _try_file_lock(stats_lock_path) as got_stats_lock:
                 if got_stats_lock:
                     try:
+                        _set_lane_activity(
+                            "rainfall",
+                            "Refreshing stats",
+                            f"Recomputing species stats after year {yr}...",
+                        )
                         s_res = compute_all_stats(db)
                         logger.info(
                             "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
@@ -702,6 +804,8 @@ def run_coordinated_sweep(
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("[Consumer:Stats] Error: %s", exc)
+                    finally:
+                        _set_lane_activity("rainfall", None)
 
             with counters_lock:
                 totals["years"] += 1
@@ -761,6 +865,11 @@ def run_coordinated_sweep(
         if pid_file is not None and pid_file.exists():
             try:
                 pid_file.unlink()
+            except OSError:
+                pass
+        if activity_path.exists():
+            try:
+                activity_path.unlink()
             except OSError:
                 pass
 

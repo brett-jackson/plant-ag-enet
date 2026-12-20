@@ -10,6 +10,7 @@ Supports:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -199,6 +200,23 @@ def _downsample_series(points: list[dict[str, Any]], max_points: int = 120) -> l
     return [points[i] for i in indices]
 
 
+def _is_flock_held(lock_path: Path) -> bool:
+    """Return True if another process currently holds an exclusive flock on `lock_path`."""
+    if not lock_path.exists():
+        return False
+    try:
+        with lock_path.open("r+b") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                return False
+    except OSError:
+        return False
+
+
 def _parse_log_epoch(line: str) -> float | None:
     m = _RE_LOG_TS.match(line)
     if not m:
@@ -268,6 +286,11 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     has_explicit_progress = False
     raw_events: list[dict[str, Any]] = []
     last_ts_by_lane: dict[str, float] = {}
+    last_ingest_by_src: dict[str, tuple[float, bool]] = {}
+    slice_sources_expected: list[str] = []
+    slice_sources_exhausted: set[str] = set()
+    slice_started_epoch: float | None = None
+    last_rain_epoch: float | None = None
     start_epoch = _parse_log_epoch(run_lines[0]) if run_lines else None
     last_epoch: float | None = start_epoch
 
@@ -281,6 +304,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         max_dur: float = 12.0,
         obs_cnt: int = 0,
         source_tag: str = "",
+        kind: str = "active",
     ) -> None:
         if ts_val is None:
             return
@@ -298,6 +322,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 "detail": detail,
                 "obs": obs_cnt,
                 "src": source_tag,
+                "kind": kind,
             }
         )
 
@@ -326,6 +351,9 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 completed_regions_in_year.append(prev_reg)
             current_year = int(m.group(3))
             slice_srcs = [s.strip() for s in m.group(5).split(",") if s.strip()]
+            slice_sources_expected = list(slice_srcs)
+            slice_sources_exhausted = set()
+            slice_started_epoch = ln_epoch
             srcs_lbl = " + ".join(src_pretty.get(s, s) for s in slice_srcs)
             active_data_label = f"{current_year} · {srcs_lbl}"
         elif m := _RE_INGEST_OBS.search(ln):
@@ -346,6 +374,32 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 active_data_label = f"{yr_prefix}{last_source_tag} ({detail_inner})" if detail_inner else f"{yr_prefix}{last_source_tag}"
                 lane_id = "inat" if last_source_tag == "iNat" else "other_src"
                 ev_lbl = f"+{n_ing}" if lane_id == "inat" else f"{last_source_tag} +{n_ing}"
+                is_exh = "exhausted=True" in ln
+                src_key_norm = {"iNat": "inaturalist", "SEINet": "seinet", "BLM AIM": "blm_aim", "USA-NPN": "usa_npn"}.get(last_source_tag, "")
+                if is_exh and src_key_norm:
+                    slice_sources_exhausted.add(src_key_norm)
+                # Insert explicit 1.2s rate-limit sleep block between rapid consecutive producer cycles
+                prev_src = last_ingest_by_src.get(last_source_tag)
+                if (
+                    ln_epoch is not None
+                    and prev_src is not None
+                    and not prev_src[1]
+                    and 2.0 <= (ln_epoch - prev_src[0]) <= 22.0
+                ):
+                    raw_events.append(
+                        {
+                            "ts": round(prev_src[0] + 1.2, 3),
+                            "dur": 1.2,
+                            "lane": lane_id,
+                            "label": "Sleep 1.2s",
+                            "detail": f"{last_source_tag} inter-batch rate-limit sleep (1.2s)",
+                            "obs": 0,
+                            "src": last_source_tag,
+                            "kind": "sleep",
+                        }
+                    )
+                if ln_epoch is not None:
+                    last_ingest_by_src[last_source_tag] = (ln_epoch, is_exh)
                 _push_event(
                     ln_epoch,
                     lane_id,
@@ -442,6 +496,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         elif m := _RE_RAIN.search(ln):
             n_rain = int(m.group(1)) + int(m.group(2))
             rainfall_enriched += n_rain
+            last_rain_epoch = ln_epoch
             if len(planned_regions) > 1:
                 active_region = ",".join(planned_regions)
             yr_prefix = f"{current_year} · " if current_year else ""
@@ -535,12 +590,22 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         e for e in raw_events[-140:] if (ev_ref - e["ts"]) <= 180.0
     ][-90:]
 
+    all_slice_sources_done = bool(
+        slice_sources_expected
+        and all(s in slice_sources_exhausted for s in slice_sources_expected)
+        and (last_rain_epoch is None or (slice_started_epoch is not None and last_rain_epoch < slice_started_epoch))
+    )
+
     return {
         "started_at_log": started_at_log,
         "server_now_ts": round(now_epoch, 3),
         "last_event_ts": round(last_epoch, 3) if last_epoch is not None else None,
         "rates": rates,
         "recent_events": recent_events,
+        "slice_all_exhausted": all_slice_sources_done,
+        "last_ingest_sources": {
+            k: {"ts": round(v[0], 3), "exhausted": v[1]} for k, v in last_ingest_by_src.items()
+        },
         "planned_hours": planned_hours,
         "planned_regions": planned_regions,
         "planned_years": planned_years,
@@ -851,6 +916,104 @@ class HarvesterController:
         all_recent = _tail_lines(self.log_file, max_lines=0)
         metrics = _parse_run_metrics(all_recent)
         lines = all_recent[-max(1, tail_lines) :] if all_recent else []
+
+        active_tasks: list[dict[str, Any]] = []
+        if running and self.source == "coordinated":
+            # 1. Prefer exact live per-lane heartbeat written by coordinator.py
+            act_file = self.db_path.parent / "harvester_coordinated_activity.json"
+            if act_file.exists():
+                try:
+                    act_data = json.loads(act_file.read_text(encoding="utf-8"))
+                    if act_data.get("pid") == pid and isinstance(act_data.get("lanes"), dict):
+                        active_tasks = list(act_data["lanes"].values())
+                except Exception:  # noqa: BLE001
+                    active_tasks = []
+
+            # 2. Fallback inference (e.g. live PID started before heartbeat file existed):
+            #    always show the real active task (flock-verified raster decoding, stats, sleep, or fetch)
+            if not active_tasks:
+                now_ts = time.time()
+                last_ev_ts = metrics.get("last_event_ts") or now_ts
+                cur_yr = metrics.get("current_year")
+                cur_reg = metrics.get("active_region") or "US"
+                rain_locked = _is_flock_held(self.db_path.parent / "rainfall.lock")
+                stats_locked = _is_flock_held(self.db_path.parent / "stats.lock")
+
+                if rain_locked:
+                    yr_rng = f"{cur_yr - 1}–{cur_yr}" if cur_yr else "cached"
+                    active_tasks.append(
+                        {
+                            "lane": "rainfall",
+                            "label": f"Decoding {yr_rng} rasters",
+                            "detail": f"Decoding {yr_rng} MRMS/Stage IV + GridMET cached rasters & enriching rainfall...",
+                            "kind": "active",
+                            "started_at": last_ev_ts,
+                        }
+                    )
+                elif stats_locked:
+                    active_tasks.append(
+                        {
+                            "lane": "rainfall",
+                            "label": "Refreshing stats",
+                            "detail": "Recomputing site-deduplicated species soil, substrate & rainfall stats...",
+                            "kind": "active",
+                            "started_at": last_ev_ts,
+                        }
+                    )
+                elif metrics.get("slice_all_exhausted") and (now_ts - last_ev_ts) >= 2.0:
+                    yr_rng = f"{cur_yr - 1}–{cur_yr}" if cur_yr else "cached"
+                    active_tasks.append(
+                        {
+                            "lane": "rainfall",
+                            "label": f"Decoding {yr_rng} rasters",
+                            "detail": f"Decoding {yr_rng} cached rasters / draining slice ({cur_reg})...",
+                            "kind": "active",
+                            "started_at": last_ev_ts,
+                        }
+                    )
+                else:
+                    # Check whichever producer source is still mid-slice (exhausted=False)
+                    ing_map = metrics.get("last_ingest_sources") or {}
+                    in_prog = [
+                        (src_n, info)
+                        for src_n, info in ing_map.items()
+                        if not info.get("exhausted")
+                    ]
+                    if in_prog:
+                        src_n, info = max(in_prog, key=lambda kv: kv[1].get("ts", 0))
+                        lane_id = "inat" if src_n == "iNat" else "other_src"
+                        age = max(0.0, now_ts - float(info.get("ts") or last_ev_ts))
+                        if age <= 1.35:
+                            active_tasks.append(
+                                {
+                                    "lane": lane_id,
+                                    "label": "Sleep 1.2s",
+                                    "detail": f"{src_n} inter-batch rate-limit sleep (1.2s)",
+                                    "kind": "sleep",
+                                    "started_at": float(info.get("ts") or last_ev_ts),
+                                }
+                            )
+                        else:
+                            active_tasks.append(
+                                {
+                                    "lane": lane_id,
+                                    "label": f"Fetch {src_n}",
+                                    "detail": f"Fetching {src_n} ({cur_reg} {cur_yr or ''})...",
+                                    "kind": "active",
+                                    "started_at": float(info.get("ts") or last_ev_ts) + 1.2,
+                                }
+                            )
+                    else:
+                        active_tasks.append(
+                            {
+                                "lane": "other_src",
+                                "label": f"Slice {cur_reg}",
+                                "detail": f"Coordinated slice active ({cur_reg} {cur_yr or ''})...",
+                                "kind": "active",
+                                "started_at": last_ev_ts,
+                            }
+                        )
+        metrics["active_tasks"] = active_tasks
         return {
             "source": self.source,
             "running": running,
@@ -3119,6 +3282,7 @@ const COORD_TIMING_LANES = [
 ];
 let COORD_TIMING_STATE = {
   events: [],
+  activeTasks: [],
   rates: {},
   serverNow: 0,
   lastEventTs: 0,
@@ -3133,6 +3297,7 @@ function updateCoordTimingState(st) {
   if (!st) return;
   const m = st.metrics || {};
   COORD_TIMING_STATE.events = m.recent_events || [];
+  COORD_TIMING_STATE.activeTasks = m.active_tasks || [];
   COORD_TIMING_STATE.rates = m.rates || {};
   COORD_TIMING_STATE.serverNow = m.server_now_ts || (Date.now() / 1000);
   COORD_TIMING_STATE.lastEventTs = m.last_event_ts || COORD_TIMING_STATE.serverNow;
@@ -3187,7 +3352,16 @@ function drawCoordTimingFrame() {
   const xOf = t => padL + ((t - tMin) / winSec) * plotW;
 
   const laneMap = {};
-  COORD_TIMING_LANES.forEach((l, i) => { laneMap[l.id] = { ...l, idx: i, hottestAge: 999 }; });
+  COORD_TIMING_LANES.forEach((l, i) => { laneMap[l.id] = { ...l, idx: i, hottestAge: 999, hasActive: false }; });
+
+  const activeTasks = st.running ? (st.activeTasks || []) : [];
+  for (const tk of activeTasks) {
+    const lm = laneMap[tk.lane];
+    if (lm) {
+      lm.hottestAge = 0;
+      lm.hasActive = true;
+    }
+  }
 
   const visibleEvents = (st.events || []).filter(ev => ev.ts >= tMin - 15 && ev.ts <= nowTs + 2);
   let latestEv = null;
@@ -3199,6 +3373,8 @@ function drawCoordTimingFrame() {
     if (!latestEv || ev.ts >= latestEv.ts) latestEv = ev;
   }
 
+  const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 260.0);
+  const nowX = xOf(nowTs);
   let parts = [];
   parts.push(`
     <defs>
@@ -3206,6 +3382,9 @@ function drawCoordTimingFrame() {
         <feGaussianBlur stdDeviation="3.8" result="blur" />
         <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
       </filter>
+      <pattern id="hv-sleep-hatch" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+        <line x1="0" y1="0" x2="0" y2="8" stroke="#f59e0b" stroke-width="2.5" stroke-opacity="0.35" />
+      </pattern>
     </defs>
   `);
 
@@ -3213,8 +3392,8 @@ function drawCoordTimingFrame() {
   for (let dt = -60; dt <= 0; dt += 10) {
     const x = xOf(nowTs + dt).toFixed(1);
     const isNow = dt === 0;
-    parts.push(`<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + COORD_TIMING_LANES.length * rowH}" stroke="${isNow ? '#34d399' : '#1c2a25'}" stroke-width="${isNow ? '1.6' : '1'}" stroke-dasharray="${isNow ? '' : '3 3'}" />`);
-    parts.push(`<text x="${x}" y="15" text-anchor="${isNow ? 'end' : 'middle'}" fill="${isNow ? '#6ee7b7' : '#8ea398'}" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${isNow ? 'NOW' : dt + 's'}</text>`);
+    parts.push(`<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + COORD_TIMING_LANES.length * rowH}" stroke="${isNow ? '#34d399' : '#1c2a25'}" stroke-width="${isNow ? '2.0' : '1'}" stroke-dasharray="${isNow ? '' : '3 3'}" />`);
+    parts.push(`<text x="${x}" y="15" text-anchor="${isNow ? 'end' : 'middle'}" fill="${isNow ? '#6ee7b7' : '#8ea398'}" font-size="11" font-weight="${isNow ? '700' : '400'}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${isNow ? 'NOW' : dt + 's'}</text>`);
   }
 
   // Swimlanes + real-time active LED per lane
@@ -3222,21 +3401,20 @@ function drawCoordTimingFrame() {
     const lm = laneMap[lane.id];
     const y = padT + idx * rowH;
     const baseLineY = y + rowH - 7;
-    const hot = lm.hottestAge <= 4.0;
+    const hot = lm.hasActive || lm.hottestAge <= 4.0;
     const warm = lm.hottestAge <= 10.0;
-    const ledOp = hot ? 1.0 : (warm ? 0.55 : 0.18);
+    const ledOp = lm.hasActive ? (0.82 + 0.18 * pulse) : (hot ? 1.0 : (warm ? 0.55 : 0.18));
+    const ledR = lm.hasActive ? (4.6 + 1.0 * pulse) : (hot ? 4.8 : 3.6);
 
     parts.push(`<rect x="${padL}" y="${y}" width="${plotW}" height="${rowH}" fill="${idx % 2 === 0 ? '#0d1613' : 'transparent'}" />`);
     parts.push(`<line x1="${padL}" y1="${y + rowH}" x2="${W - padR}" y2="${y + rowH}" stroke="#192521" stroke-width="0.8" />`);
-    // Logic-LOW baseline
     parts.push(`<line x1="${padL}" y1="${baseLineY}" x2="${W - padR}" y2="${baseLineY}" stroke="#253630" stroke-width="1" />`);
-    // Active LED dot
-    parts.push(`<circle cx="14" cy="${y + rowH / 2}" r="${hot ? '5' : '3.8'}" fill="${lane.color}" opacity="${ledOp.toFixed(2)}" ${hot ? 'filter="url(#hv-neon-glow)"' : ''} />`);
+    parts.push(`<circle cx="14" cy="${y + rowH / 2}" r="${ledR.toFixed(1)}" fill="${lane.color}" opacity="${ledOp.toFixed(2)}" ${hot ? 'filter="url(#hv-neon-glow)"' : ''} />`);
     parts.push(`<text x="26" y="${y + 16}" fill="${hot ? '#ffffff' : '#d5e4dc'}" font-size="12" font-weight="${hot ? '700' : '600'}">${esc(lane.label)}</text>`);
     parts.push(`<text x="26" y="${y + 29}" fill="#8ea398" font-size="10">${esc(lane.sub)}</text>`);
   });
 
-  // Event pulse blocks: light up bright on arrival, smoothly dim over ~12s as they scroll left!
+  // 1. Completed event pulse blocks: bright on arrival, smoothly dim as they scroll left!
   for (const ev of visibleEvents) {
     const lm = laneMap[ev.lane];
     if (!lm) continue;
@@ -3250,12 +3428,13 @@ function drawCoordTimingFrame() {
     const y = padT + lm.idx * rowH + 6;
     const h = rowH - 13;
 
+    const isSleep = ev.kind === 'sleep';
     const age = Math.max(0, nowTs - ev.ts);
-    // Bright glow for first 3.5s, exponential smooth dim down to 0.28 historical trace
     const glow = age <= 3.5 ? 1.0 : Math.exp(-(age - 3.5) / 5.0);
-    const fillOp = (0.26 + 0.72 * glow).toFixed(2);
-    const strokeCol = glow > 0.55 ? '#ffffff' : lm.color;
-    const strokeW = (0.8 + 1.1 * glow).toFixed(1);
+    const baseCol = isSleep ? '#f59e0b' : lm.color;
+    const fillOp = isSleep ? (0.14 + 0.24 * glow).toFixed(2) : (0.26 + 0.72 * glow).toFixed(2);
+    const strokeCol = (!isSleep && glow > 0.55) ? '#ffffff' : baseCol;
+    const strokeW = (0.9 + 1.0 * glow).toFixed(1);
     const useFilter = glow > 0.48 ? 'filter="url(#hv-neon-glow)"' : '';
     const safeDetail = esc(`${ev.detail} (${age.toFixed(1)}s ago)`).replace(/'/g, '&#39;');
     const showLbl = bw >= 42;
@@ -3263,8 +3442,47 @@ function drawCoordTimingFrame() {
     parts.push(`
       <g style="cursor:pointer" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
         <rect x="${x1.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4"
-              fill="${lm.color}" fill-opacity="${fillOp}" stroke="${strokeCol}" stroke-width="${strokeW}" ${useFilter} />
-        ${showLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${glow > 0.35 ? '#06100c' : '#e6efe9'}" font-size="11" font-weight="700" pointer-events="none">${esc(ev.label)}</text>` : ''}
+              fill="${isSleep ? 'url(#hv-sleep-hatch)' : baseCol}" fill-opacity="${isSleep ? '1' : fillOp}"
+              stroke="${strokeCol}" stroke-width="${strokeW}" ${isSleep ? 'stroke-dasharray="4 2"' : ''} ${useFilter} />
+        ${isSleep ? `<rect x="${x1.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4" fill="#f59e0b" fill-opacity="${fillOp}" pointer-events="none" />` : ''}
+        ${showLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${(!isSleep && glow > 0.35) ? '#06100c' : '#e6efe9'}" font-size="11" font-weight="700" pointer-events="none">${esc(ev.label)}</text>` : ''}
+      </g>
+    `);
+  }
+
+  // 2. Live in-flight active blocks: extrude continuously leftward OUT OF the NOW line!
+  for (const tk of activeTasks) {
+    const lm = laneMap[tk.lane];
+    if (!lm) continue;
+    const started = Number(tk.started_at) || nowTs;
+    const durLive = Math.max(0.4, nowTs - started);
+    const tStart = Math.max(tMin, Math.min(nowTs - 0.9, started));
+    const x1 = xOf(tStart);
+    const x2 = nowX;
+    const bw = Math.max(14, x2 - x1);
+    const y = padT + lm.idx * rowH + 5;
+    const h = rowH - 11;
+    const isSleep = tk.kind === 'sleep';
+    const col = isSleep ? '#f59e0b' : lm.color;
+    const durTxt = durLive >= 60 ? `${Math.floor(durLive / 60)}m ${Math.floor(durLive % 60)}s` : `${durLive.toFixed(1)}s`;
+    const lblFull = `${tk.label} · ${durTxt}`;
+    const safeDetail = esc(`LIVE: ${tk.detail} (${durTxt} elapsed)`).replace(/'/g, '&#39;');
+    const rLeft = Math.min(4, bw / 2);
+    // Flat right edge flush against the NOW line, rounded left edge -> looks extruded from NOW!
+    const pathD = `M ${(x1 + rLeft).toFixed(1)},${y} L ${x2.toFixed(1)},${y} L ${x2.toFixed(1)},${y + h} L ${(x1 + rLeft).toFixed(1)},${y + h} Q ${x1.toFixed(1)},${y + h} ${x1.toFixed(1)},${y + h - rLeft} L ${x1.toFixed(1)},${y + rLeft} Q ${x1.toFixed(1)},${y} ${(x1 + rLeft).toFixed(1)},${y} Z`;
+    const glowOp = (0.78 + 0.20 * pulse).toFixed(2);
+    const showLbl = bw >= 54;
+    const txtToShow = bw >= 165 ? lblFull : (bw >= 95 ? tk.label : durTxt);
+
+    parts.push(`
+      <g style="cursor:pointer" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
+        <path d="${pathD}" fill="${isSleep ? 'url(#hv-sleep-hatch)' : col}" fill-opacity="${isSleep ? '1' : glowOp}"
+              stroke="${isSleep ? '#fbbf24' : '#ffffff'}" stroke-width="1.6" ${isSleep ? 'stroke-dasharray="4 2"' : ''}
+              filter="url(#hv-neon-glow)" />
+        ${isSleep ? `<path d="${pathD}" fill="#f59e0b" fill-opacity="${(0.28 + 0.14 * pulse).toFixed(2)}" pointer-events="none" />` : ''}
+        <line x1="${x2.toFixed(1)}" y1="${y - 1}" x2="${x2.toFixed(1)}" y2="${y + h + 1}" stroke="#ffffff" stroke-width="2.6" filter="url(#hv-neon-glow)" />
+        <circle cx="${x2.toFixed(1)}" cy="${(y + h / 2).toFixed(1)}" r="${(3.8 + 1.2 * pulse).toFixed(1)}" fill="#ffffff" filter="url(#hv-neon-glow)" />
+        ${showLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${isSleep ? '#fef3c7' : '#05100b'}" font-size="11" font-weight="800" pointer-events="none">${esc(txtToShow)}</text>` : ''}
       </g>
     `);
   }
@@ -3275,9 +3493,16 @@ function drawCoordTimingFrame() {
   if (!st.pinnedInfo) {
     const insp = document.getElementById('hv-timing-inspector');
     if (insp) {
-      insp.textContent = latestEv
-        ? `Latest: ${latestEv.detail} (${Math.max(0, nowTs - latestEv.ts).toFixed(1)}s ago)`
-        : 'Waiting for Coordinated harvester events...';
+      if (activeTasks.length > 0) {
+        const tk = activeTasks[0];
+        const durLive = Math.max(0, nowTs - (Number(tk.started_at) || nowTs));
+        const durTxt = durLive >= 60 ? `${Math.floor(durLive / 60)}m ${Math.floor(durLive % 60)}s` : `${durLive.toFixed(1)}s`;
+        insp.textContent = `ACTIVE: ${tk.detail} (${durTxt} elapsed)`;
+      } else {
+        insp.textContent = latestEv
+          ? `Latest: ${latestEv.detail} (${Math.max(0, nowTs - latestEv.ts).toFixed(1)}s ago)`
+          : 'Waiting for Coordinated harvester events...';
+      }
     }
   }
 }
@@ -3449,7 +3674,7 @@ function initHarvesterDom() {
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 <h4 style="margin:0;font-size:14px">Real-Time Pipeline Timing Diagram</h4>
                 <span id="hv-timing-live-badge" class="badge g-UNKN">IDLE</span>
-                <span class="muted" style="font-size:11px">Blocks light up on arrival &amp; dim as they scroll left across the 60s timeline</span>
+                <span class="muted" style="font-size:11px">Active blocks extrude live from the NOW line (incl. raster decoding &amp; 1.2s rate sleeps) and dim as they scroll left</span>
               </div>
               <div class="hv-rate-strip">
                 <span id="hv-rate-60s" class="hv-rate-pill">60s Live: <b>0.0 obs/s</b></span>
