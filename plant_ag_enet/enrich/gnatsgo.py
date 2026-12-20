@@ -18,6 +18,10 @@ from plant_ag_enet.config import (
     USER_AGENT,
 )
 from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.enrich.gnatsgo_cog import (
+    GnatsgoCogSampler,
+    is_coarse_or_placeholder_mapunit,
+)
 from plant_ag_enet.substrate.gnatsgo_infer import infer_substrate_from_gnatsgo
 
 
@@ -118,6 +122,7 @@ def build_sda_mapunits_batch_sql(mukeys: list[str]) -> str:
 WITH ranked AS (
     SELECT
         m.mukey,
+        l.areasymbol,
         m.musym,
         m.muname,
         c.compname,
@@ -145,6 +150,7 @@ WITH ranked AS (
         ch.ph1to1h2o_r,
         ROW_NUMBER() OVER (PARTITION BY m.mukey ORDER BY c.comppct_r DESC, {_MINERAL_HORIZON_ORDER_SQL}) AS rn
     FROM mapunit m
+    LEFT JOIN legend l ON l.lkey = m.lkey
     LEFT JOIN muaggatt mu ON mu.mukey = m.mukey
     LEFT JOIN component c ON c.mukey = m.mukey AND c.majcompflag = 'Yes'
     LEFT JOIN chorizon ch ON ch.cokey = c.cokey
@@ -152,6 +158,7 @@ WITH ranked AS (
 )
 SELECT
     r.mukey,
+    r.areasymbol,
     r.musym,
     r.muname,
     r.compname,
@@ -198,6 +205,7 @@ def _parse_soil_row(headers: list[str], values: list[Any]) -> dict[str, Any]:
     raw = dict(zip(headers, values, strict=False))
     return {
         "mukey": str(raw["mukey"]),
+        "areasymbol": raw.get("areasymbol"),
         "musym": raw.get("musym"),
         "muname": raw.get("muname"),
         "compname": raw.get("compname"),
@@ -235,10 +243,12 @@ class GnatsgoEnrichResult:
     cache_hits: int
     no_coverage: int
     errors: int
+    cog_hits: int = 0
+    cog_fallbacks: int = 0
 
 
 class GnatsgoEnricher:
-    """Batch enriches observations with NRCS gNATSGO/SSURGO soil data via Soil Data Access."""
+    """Batch enriches observations with 10 m gNATSGO COG + live NRCS SDA fallback."""
 
     def __init__(
         self,
@@ -248,12 +258,18 @@ class GnatsgoEnricher:
         min_interval_s: float = SDA_MIN_INTERVAL_S,
         timeout: int = 30,
         max_retries: int = 3,
+        use_cog: bool = True,
+        cog_sampler: GnatsgoCogSampler | None = None,
     ) -> None:
         self.db = db
         self.sda_url = sda_url
         self.min_interval_s = min_interval_s
         self.timeout = timeout
         self.max_retries = max_retries
+        self.use_cog = bool(use_cog)
+        self._cog_sampler = cog_sampler
+        self._cog_explicit = cog_sampler is not None
+        self._coarse_or_retired_mukeys: set[str] = set()
         self._session = requests.Session()
         self._session.headers.update(
             {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
@@ -380,6 +396,14 @@ class GnatsgoEnricher:
             and "query_point" not in self.__dict__
             and type(self).query_point is GnatsgoEnricher.query_point
         )
+        use_cog_now = self.use_cog and (
+            self._cog_explicit
+            or (
+                use_batched_sql
+                and "_post_sda" not in self.__dict__
+                and type(self)._post_sda is GnatsgoEnricher._post_sda
+            )
+        )
 
         coord_keys = sorted(
             {
@@ -404,21 +428,75 @@ class GnatsgoEnricher:
                     cached_hit_keys.add((lk, lonk))
                     point_cache[(lk, lonk)] = c["mukey"]
 
-            known_mukeys = {
-                str(r["mukey"])
-                for r in conn.execute("SELECT mukey FROM gnatsgo_mapunits").fetchall()
-            }
+            known_mukeys: set[str] = set()
+            for r in conn.execute("SELECT mukey, musym, muname FROM gnatsgo_mapunits").fetchall():
+                mk = str(r["mukey"])
+                known_mukeys.add(mk)
+                if is_coarse_or_placeholder_mapunit(dict(r)):
+                    self._coarse_or_retired_mukeys.add(mk)
 
         uncached_keys = [ck for ck in coord_keys if ck not in cached_hit_keys]
         errors = 0
+        cog_hits = 0
+        cog_fallbacks = 0
         now = utc_now_iso()
         new_soils_to_persist: dict[str, dict[str, Any]] = {}
         new_points_to_persist: dict[tuple[float, float], str | None] = {}
 
-        if uncached_keys:
+        sda_keys = list(uncached_keys)
+        if uncached_keys and use_cog_now:
+            try:
+                if self._cog_sampler is None:
+                    self._cog_sampler = GnatsgoCogSampler(timeout=self.timeout)
+                cog_results = self._cog_sampler.sample_points_batch(uncached_keys)
+                cog_candidates: dict[tuple[float, float], str] = {}
+                fallback_keys: list[tuple[float, float]] = []
+
+                for ck in uncached_keys:
+                    cres = cog_results.get(ck)
+                    if (
+                        cres is not None
+                        and cres.is_interior
+                        and cres.mukey is not None
+                        and cres.mukey not in self._coarse_or_retired_mukeys
+                    ):
+                        cog_candidates[ck] = cres.mukey
+                    else:
+                        fallback_keys.append(ck)
+
+                # Fetch soil attributes for unseen COG mukeys in batched tabular SQL (no spatial WKT!)
+                unseen_cog_mus = sorted(
+                    {mk for mk in cog_candidates.values() if mk not in known_mukeys}
+                )
+                if unseen_cog_mus:
+                    fetched_soils = self.fetch_mapunits_batch(unseen_cog_mus)
+                    for mk in unseen_cog_mus:
+                        soil = fetched_soils.get(mk)
+                        if soil is None or is_coarse_or_placeholder_mapunit(soil):
+                            # Retired 2020 mukey or coarse STATSGO2 ('US') -> verify live via vector SDA
+                            self._coarse_or_retired_mukeys.add(mk)
+                        else:
+                            new_soils_to_persist[mk] = soil
+                            known_mukeys.add(mk)
+
+                for ck, mk in cog_candidates.items():
+                    if mk in self._coarse_or_retired_mukeys:
+                        fallback_keys.append(ck)
+                    else:
+                        new_points_to_persist[ck] = mk
+                        point_cache[ck] = mk
+                        cog_hits += 1
+
+                cog_fallbacks = len(fallback_keys)
+                sda_keys = fallback_keys
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("gNATSGO COG sampling failed (%d pts), falling back to SDA: %s", len(uncached_keys), exc)
+                sda_keys = list(uncached_keys)
+
+        if sda_keys:
             if use_batched_sql:
-                for i in range(0, len(uncached_keys), spatial_batch_size):
-                    chunk = uncached_keys[i : i + spatial_batch_size]
+                for i in range(0, len(sda_keys), spatial_batch_size):
+                    chunk = sda_keys[i : i + spatial_batch_size]
                     try:
                         mk_map, new_soils = self.query_points_batch(chunk, known_mukeys=known_mukeys)
                         new_points_to_persist.update(mk_map)
@@ -440,7 +518,7 @@ class GnatsgoEnricher:
                                 logger.warning("gNATSGO point lookup failed for (%s,%s): %s", lat_k, lon_k, exc2)
                                 errors += 1
             else:
-                for lat_k, lon_k in uncached_keys:
+                for lat_k, lon_k in sda_keys:
                     try:
                         s = self.query_point(lat=lat_k, lon=lon_k)
                         mk = s["mukey"] if s else None
@@ -573,6 +651,8 @@ class GnatsgoEnricher:
             cache_hits=cache_hits,
             no_coverage=no_coverage,
             errors=errors,
+            cog_hits=cog_hits,
+            cog_fallbacks=cog_fallbacks,
         )
 
     def refresh_o_horizon_mapunits(

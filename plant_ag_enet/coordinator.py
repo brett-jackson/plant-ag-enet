@@ -357,9 +357,11 @@ def run_coordinated_sweep(
                     with counters_lock:
                         totals["gnatsgo"] += g_res.enriched
                     logger.info(
-                        "[Consumer:gNATSGO] +%d enriched (%d cache hits, %d no_cov, %d errors)",
+                        "[Consumer:gNATSGO] +%d enriched (%d cache, %d cog, %d sda_fallback, %d no_cov, %d errors)",
                         g_res.enriched,
                         g_res.cache_hits,
+                        g_res.cog_hits,
+                        g_res.cog_fallbacks,
                         g_res.no_coverage,
                         g_res.errors,
                     )

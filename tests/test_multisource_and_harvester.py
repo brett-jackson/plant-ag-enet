@@ -1293,3 +1293,126 @@ def test_cnn_batch_marks_permanent_404_unkn_without_retry_loop(tmp_path: Path, m
         assert row["substrate_code"] == "UNKN"
         assert row["confidence"] == 0.0
         assert "HTTP 404" in row["evidence_text"]
+
+
+def test_gnatsgo_cog_tiff_parser_and_hybrid_boundary_fallback(tmp_path: Path) -> None:
+    """Verify pure-Python COG TIFF decoding and all 4 hybrid COG -> SDA fallback triggers."""
+    import struct
+    import zlib
+
+    import numpy as np
+
+    from plant_ag_enet.enrich.gnatsgo import GnatsgoEnricher
+    from plant_ag_enet.enrich.gnatsgo_cog import (
+        CogSampleResult,
+        decode_subtile_int32,
+        is_coarse_or_placeholder_mapunit,
+        parse_tiff_ifd_bytes,
+    )
+
+    # 1. Build a minimal valid Classic TIFF with 1 zlib-compressed 4x4 int32 tile and decode it
+    arr_orig = np.arange(100, 116, dtype="<i4").reshape((4, 4))
+    comp_tile = zlib.compress(arr_orig.tobytes())
+    # Header (8B) + IFD at offset 8: 2B count (8 entries) + 8*12B (96B) + 4B next_ifd = 110B; tile at 112
+    tile_offset = 112
+    entries = [
+        (256, 3, 1, 4),                # ImageWidth
+        (257, 3, 1, 4),                # ImageLength
+        (258, 3, 1, 32),               # BitsPerSample
+        (259, 3, 1, 8),                # Compression = DEFLATE
+        (317, 3, 1, 1),                # Predictor = None
+        (322, 3, 1, 4),                # TileWidth
+        (323, 3, 1, 4),                # TileLength
+        (324, 4, 1, tile_offset),      # TileOffsets (1 tile stored inline)
+        (325, 4, 1, len(comp_tile)),   # TileByteCounts (1 tile stored inline)
+    ]
+    tile_offset = 8 + 2 + len(entries) * 12 + 4
+    entries[7] = (324, 4, 1, tile_offset)
+    tiff_buf = bytearray()
+    tiff_buf += b"II" + struct.pack("<HI", 42, 8)
+    tiff_buf += struct.pack("<H", len(entries))
+    for tag, typ, cnt, val in entries:
+        tiff_buf += struct.pack("<HHII", tag, typ, cnt, val)
+    tiff_buf += struct.pack("<I", 0)
+    assert len(tiff_buf) == tile_offset
+    tiff_buf += comp_tile
+
+    ifd, _ = parse_tiff_ifd_bytes(bytes(tiff_buf))
+    assert ifd is not None
+    assert (ifd.width, ifd.height, ifd.tile_w, ifd.tile_h, ifd.compression) == (4, 4, 4, 4, 8)
+    decoded = decode_subtile_int32(bytes(tiff_buf[ifd.offsets[0] : ifd.offsets[0] + ifd.counts[0]]), ifd)
+    assert np.array_equal(decoded, arr_orig)
+
+    # 2. Verify STATSGO2 / placeholder detector
+    assert is_coarse_or_placeholder_mapunit({"areasymbol": "US", "musym": "s1262", "muname": "Foo (s1262)"})
+    assert is_coarse_or_placeholder_mapunit({"areasymbol": "NH001", "musym": "NOTCOM", "muname": "No Digital Data Available"})
+    assert not is_coarse_or_placeholder_mapunit({"areasymbol": "CO013", "musym": "VaD", "muname": "Valmont cobbly clay loam"})
+
+    # 3. Hybrid COG + SDA enrich_batch: 1 clean interior + 3 fallback triggers (boundary, retired, STATSGO2)
+    db = Database(tmp_path / "cog_hybrid.db")
+    _seed_species(db)
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                latitude, longitude, obscured, data_source, ingested_at
+            ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2025-06-01', ?, ?, 0, 'inaturalist', ?)
+            """,
+            [
+                (2001, "https://x/2001", 40.0001, -105.0001, now),  # clean 3x3 interior SSURGO
+                (2002, "https://x/2002", 40.0002, -105.0002, now),  # 3x3 boundary (smoothed risk!)
+                (2003, "https://x/2003", 40.0003, -105.0003, now),  # interior but retired 2020 mukey
+                (2004, "https://x/2004", 40.0004, -105.0004, now),  # interior but coarse STATSGO2 ('US')
+            ],
+        )
+
+    class _FakeCogSampler:
+        def sample_points_batch(self, coords: list[tuple[float, float]]) -> dict[tuple[float, float], CogSampleResult]:
+            return {
+                (40.0001, -105.0001): CogSampleResult("100001", True, 1, "interior"),
+                (40.0002, -105.0002): CogSampleResult("100002", False, 2, "boundary"),
+                (40.0003, -105.0003): CogSampleResult("631574", True, 1, "interior"),  # retired
+                (40.0004, -105.0004): CogSampleResult("659583", True, 1, "interior"),  # STATSGO2
+            }
+
+    spatial_wkt_calls: list[str] = []
+    hdr = [
+        "mukey", "areasymbol", "musym", "muname", "compname", "comppct_r",
+        "taxorder", "texture_desc", "sandtotal_r", "silttotal_r", "claytotal_r",
+        "om_r", "ph1to1h2o_r", "rock_frag_vol_pct", "drclassdcd", "slopegraddcp",
+    ]
+
+    def _fake_post(sql: str, *, fmt: str = "JSON+COLUMNNAME") -> list[list[Any]]:
+        if "OUTER APPLY" in sql:
+            spatial_wkt_calls.append(sql)
+            # Only the 3 fallback coords (2002, 2003, 2004) should hit spatial SDA — NOT 2001!
+            assert "-105.000100 40.000100" not in sql
+            return [["0", "200002"], ["1", "3116293"], ["2", "3390174"]]
+        rows_out: list[list[Any]] = [hdr]
+        if "'100001'" in sql:
+            rows_out.append(["100001", "CO013", "VaD", "Valmont loam", "Valmont", "85", "Mollisols", "Loam", "45", "35", "20", "2.0", "7.1", "5", "Well drained", "4"])
+        if "'659583'" in sql:
+            # Coarse STATSGO2 -> should be rejected and routed to live spatial SDA!
+            rows_out.append(["659583", "US", "s1262", "Fluvaquents (s1262)", "Fluvaquents", "50", "Entisols", "Loam", "40", "40", "20", "1.0", "7.5", "0", "Poorly drained", "1"])
+        # Note: '631574' intentionally omitted -> simulates retired 2020 mukey!
+        if "'200002'" in sql:
+            rows_out.append(["200002", "CO013", "Rk", "Rock outcrop", "Rock", "90", "Entisols", "Gravelly sand", "80", "15", "5", "0.5", "6.8", "60", "Excessively drained", "35"])
+        if "'3116293'" in sql:
+            rows_out.append(["3116293", "FL086", "12", "Updated Miami loam", "Miami", "85", "Entisols", "Loam", "50", "30", "20", "1.5", "7.6", "10", "Well drained", "2"])
+        if "'3390174'" in sql:
+            rows_out.append(["3390174", "CO618", "UaB", "Updated Denver SSURGO loam", "Denver", "85", "Mollisols", "Clay loam", "30", "35", "35", "2.2", "7.4", "2", "Well drained", "2"])
+        return rows_out
+
+    enr = GnatsgoEnricher(db, min_interval_s=0.0, use_cog=True, cog_sampler=_FakeCogSampler())  # type: ignore[arg-type]
+    enr._post_sda = _fake_post  # type: ignore[method-assign]
+    res = enr.enrich_batch(limit=10, spatial_batch_size=25)
+
+    assert res.enriched == 4
+    assert res.cog_hits == 1
+    assert res.cog_fallbacks == 3
+    assert len(spatial_wkt_calls) == 1
+    with db.session() as conn:
+        got = dict(conn.execute("SELECT inat_id, mukey FROM observation_gnatsgo").fetchall())
+        assert got == {2001: "100001", 2002: "200002", 2003: "3116293", 2004: "3390174"}
