@@ -290,6 +290,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     slice_sources_expected: list[str] = []
     slice_sources_exhausted: set[str] = set()
     slice_started_epoch: float | None = None
+    slice_all_done_epoch: float | None = None
     last_rain_epoch: float | None = None
     start_epoch = _parse_log_epoch(run_lines[0]) if run_lines else None
     last_epoch: float | None = start_epoch
@@ -301,22 +302,26 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         detail: str,
         *,
         default_dur: float = 2.0,
-        max_dur: float = 12.0,
+        exact_start: float | None = None,
+        max_dur: float = 55.0,
         obs_cnt: int = 0,
         source_tag: str = "",
         kind: str = "active",
     ) -> None:
         if ts_val is None:
             return
-        prev = last_ts_by_lane.get(lane)
         dur = default_dur
-        if prev is not None and 0.3 <= (ts_val - prev) <= max_dur:
-            dur = min(default_dur, max(0.8, ts_val - prev))
+        if exact_start is not None and 0.4 <= (ts_val - exact_start) <= max_dur:
+            dur = ts_val - exact_start
+        else:
+            prev = last_ts_by_lane.get(lane)
+            if prev is not None and 0.4 <= (ts_val - prev) <= max_dur:
+                dur = ts_val - prev
         last_ts_by_lane[lane] = ts_val
         raw_events.append(
             {
                 "ts": round(ts_val, 3),
-                "dur": round(dur, 2),
+                "dur": round(max(0.6, dur), 2),
                 "lane": lane,
                 "label": label,
                 "detail": detail,
@@ -354,6 +359,7 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             slice_sources_expected = list(slice_srcs)
             slice_sources_exhausted = set()
             slice_started_epoch = ln_epoch
+            slice_all_done_epoch = None
             srcs_lbl = " + ".join(src_pretty.get(s, s) for s in slice_srcs)
             active_data_label = f"{current_year} · {srcs_lbl}"
         elif m := _RE_INGEST_OBS.search(ln):
@@ -378,17 +384,21 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 src_key_norm = {"iNat": "inaturalist", "SEINet": "seinet", "BLM AIM": "blm_aim", "USA-NPN": "usa_npn"}.get(last_source_tag, "")
                 if is_exh and src_key_norm:
                     slice_sources_exhausted.add(src_key_norm)
+                    if slice_sources_expected and all(s in slice_sources_exhausted for s in slice_sources_expected):
+                        slice_all_done_epoch = ln_epoch
                 # Insert explicit 1.2s rate-limit sleep block between rapid consecutive producer cycles
                 prev_src = last_ingest_by_src.get(last_source_tag)
+                ev_exact_start: float | None = None
                 if (
                     ln_epoch is not None
                     and prev_src is not None
                     and not prev_src[1]
-                    and 2.0 <= (ln_epoch - prev_src[0]) <= 22.0
+                    and 1.5 <= (ln_epoch - prev_src[0]) <= 60.0
                 ):
+                    sleep_end = prev_src[0] + 1.2
                     raw_events.append(
                         {
-                            "ts": round(prev_src[0] + 1.2, 3),
+                            "ts": round(sleep_end, 3),
                             "dur": 1.2,
                             "lane": lane_id,
                             "label": "Sleep 1.2s",
@@ -398,6 +408,9 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                             "kind": "sleep",
                         }
                     )
+                    ev_exact_start = sleep_end
+                elif slice_started_epoch is not None and ln_epoch is not None and 0.4 <= (ln_epoch - slice_started_epoch) <= 45.0:
+                    ev_exact_start = slice_started_epoch
                 if ln_epoch is not None:
                     last_ingest_by_src[last_source_tag] = (ln_epoch, is_exh)
                 _push_event(
@@ -406,6 +419,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                     ev_lbl,
                     f"{last_source_tag} ({detail_inner}): +{n_ing} obs",
                     default_dur=2.6 if lane_id == "inat" else 2.2,
+                    exact_start=ev_exact_start,
+                    max_dur=55.0,
                     obs_cnt=n_ing,
                     source_tag=last_source_tag,
                 )
@@ -507,7 +522,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 f"Rain +{n_rain:,}",
                 f"Radar+GridMET batch ({yr_prefix.strip(' ·')}): +{m.group(1)} CONUS, +{m.group(2)} AK/HI/PR",
                 default_dur=4.5,
-                max_dur=18.0,
+                exact_start=slice_all_done_epoch,
+                max_dur=60.0,
             )
         elif m := _RE_PRUNE.search(ln):
             pruned_gb += float(m.group(3))
@@ -528,6 +544,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                 "Stats",
                 f"Species stats refreshed ({species_count:,} substrate rows, {rain_pheno_rows:,} rain×pheno rows)",
                 default_dur=3.5,
+                exact_start=last_rain_epoch,
+                max_dur=60.0,
             )
             if first_seen_species is None:
                 first_seen_species = species_count
@@ -3283,6 +3301,8 @@ const COORD_TIMING_LANES = [
 let COORD_TIMING_STATE = {
   events: [],
   activeTasks: [],
+  prevActiveByLane: {},
+  preservedDurs: {},
   rates: {},
   serverNow: 0,
   lastEventTs: 0,
@@ -3296,8 +3316,37 @@ let COORD_LAST_DRAW_MS = 0;
 function updateCoordTimingState(st) {
   if (!st) return;
   const m = st.metrics || {};
-  COORD_TIMING_STATE.events = m.recent_events || [];
-  COORD_TIMING_STATE.activeTasks = m.active_tasks || [];
+  const newEvents = m.recent_events || [];
+  const newActive = m.active_tasks || [];
+  const prevActive = COORD_TIMING_STATE.prevActiveByLane || {};
+
+  // Seamless handoff: when an extruded live block finishes and becomes a completed event,
+  // lock its detached duration to the exact extruded span (ev.ts - started_at) so it never shrinks!
+  for (const ev of newEvents) {
+    if (ev.kind === 'sleep') continue;
+    const evKey = `${ev.lane}:${ev.ts}`;
+    if (COORD_TIMING_STATE.preservedDurs[evKey] != null) {
+      ev.dur = COORD_TIMING_STATE.preservedDurs[evKey];
+      continue;
+    }
+    const prevTk = prevActive[ev.lane];
+    if (prevTk && prevTk.kind !== 'sleep' && prevTk.started_at != null && ev.ts > prevTk.started_at) {
+      const extrudedDur = Math.min(60.0, Math.max(ev.dur || 0.8, ev.ts - Number(prevTk.started_at)));
+      ev.dur = Number(extrudedDur.toFixed(2));
+      COORD_TIMING_STATE.preservedDurs[evKey] = ev.dur;
+    }
+  }
+  // Keep preservedDurs bounded
+  const pKeys = Object.keys(COORD_TIMING_STATE.preservedDurs);
+  if (pKeys.length > 200) {
+    pKeys.slice(0, pKeys.length - 120).forEach(k => delete COORD_TIMING_STATE.preservedDurs[k]);
+  }
+  const nextActiveMap = {};
+  for (const tk of newActive) nextActiveMap[tk.lane] = tk;
+  COORD_TIMING_STATE.prevActiveByLane = nextActiveMap;
+
+  COORD_TIMING_STATE.events = newEvents;
+  COORD_TIMING_STATE.activeTasks = newActive;
   COORD_TIMING_STATE.rates = m.rates || {};
   COORD_TIMING_STATE.serverNow = m.server_now_ts || (Date.now() / 1000);
   COORD_TIMING_STATE.lastEventTs = m.last_event_ts || COORD_TIMING_STATE.serverNow;
