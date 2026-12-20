@@ -62,6 +62,22 @@ def _merge_intervals(intervals: list[tuple[date, date]]) -> list[tuple[date, dat
     return merged
 
 
+def _merge_intervals_with_counts(
+    intervals: list[tuple[date, date, int]],
+) -> list[tuple[date, date, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda x: (x[0], x[1]))
+    merged: list[tuple[date, date, int]] = [ordered[0]]
+    for start, end, cnt in ordered[1:]:
+        prev_s, prev_e, prev_cnt = merged[-1]
+        if start <= prev_e + timedelta(days=1):
+            merged[-1] = (prev_s, max(prev_e, end), min(1_000_000_000, max(0, prev_cnt) + max(0, cnt)))
+        else:
+            merged.append((start, end, min(1_000_000_000, max(0, cnt))))
+    return merged
+
+
 def record_covered_range(
     db: Database,
     *,
@@ -78,6 +94,7 @@ def record_covered_range(
     if s is None or e is None or s > e:
         return
     now = utc_now_iso()
+    clean_obs = min(1_000_000_000, max(0, int(obs_count)))
     with db.session() as conn:
         if status == "exhausted":
             existing = conn.execute(
@@ -87,26 +104,25 @@ def record_covered_range(
                 """,
                 (data_source, scope_key),
             ).fetchall()
-            intervals: list[tuple[date, date]] = [(s, e)]
-            tot_obs = obs_count
+            intervals: list[tuple[date, date, int]] = [(s, e, clean_obs)]
             for row in existing:
                 rs = _parse_date(row["d1"])
                 re_ = _parse_date(row["d2"])
                 if rs and re_:
-                    intervals.append((rs, re_))
-                    tot_obs += int(row["obs_count"] or 0)
-            merged = _merge_intervals(intervals)
+                    rc = min(1_000_000_000, max(0, int(row["obs_count"] or 0)))
+                    intervals.append((rs, re_, rc))
+            merged = _merge_intervals_with_counts(intervals)
             conn.execute(
                 "DELETE FROM harvest_coverage WHERE data_source = ? AND scope_key = ? AND status = 'exhausted'",
                 (data_source, scope_key),
             )
-            for ms, me in merged:
+            for ms, me, mcnt in merged:
                 conn.execute(
                     """
                     INSERT INTO harvest_coverage (data_source, scope_key, d1, d2, status, obs_count, updated_at)
                     VALUES (?, ?, ?, ?, 'exhausted', ?, ?)
                     """,
-                    (data_source, scope_key, ms.isoformat(), me.isoformat(), tot_obs, now),
+                    (data_source, scope_key, ms.isoformat(), me.isoformat(), mcnt, now),
                 )
         else:
             conn.execute(

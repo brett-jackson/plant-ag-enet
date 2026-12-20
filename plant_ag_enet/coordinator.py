@@ -131,6 +131,12 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
         return 0
     yr_strs = [str(y) for y in years]
     qm = ",".join("?" for _ in yr_strs)
+    # Pre-2021 non-CONUS (AK/HI/PR) has no AWS MRMS coverage; only require CONUS coverage for pre-2021 pruning
+    conus_clause = (
+        "AND o.latitude BETWEEN 24.0 AND 50.0 AND o.longitude BETWEEN -125.5 AND -66.5"
+        if max(years) < 2021
+        else ""
+    )
     with db.session() as conn:
         return int(
             conn.execute(
@@ -140,6 +146,7 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
                   AND o.longitude IS NOT NULL
                   AND o.observed_on IS NOT NULL
                   AND substr(o.observed_on, 1, 4) IN ({qm})
+                  {conus_clause}
                   AND NOT EXISTS (
                       SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id
                   )
@@ -415,6 +422,7 @@ def run_coordinated_sweep(
             # Adaptive USA-NPN window: full year pre-2009 (sparse historical data), 30d per-state 2009+, 7d nationwide
             npn_step_days = 365 if slice_year < 2009 else (30 if state else 7)
             gap_obs = 0
+            consecutive_errors = 0
 
             while not stop_event.is_set():
                 if hours > 0 and time.monotonic() >= deadline:
@@ -517,10 +525,21 @@ def run_coordinated_sweep(
                                 c_num, state or "US", w_start.isoformat(), w_end.isoformat(), r_n.observations_stored, r_n.phenology_stored, exhausted,
                             )
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("[Cycle %d] %s error (%s %s..%s): %s", c_num, src, state or "US", gap_d1, gap_d2, exc)
+                    consecutive_errors += 1
+                    logger.warning(
+                        "[Cycle %d] %s error (%s %s..%s, attempt %d/5): %s",
+                        c_num, src, state or "US", gap_d1, gap_d2, consecutive_errors, exc,
+                    )
+                    if consecutive_errors >= 5:
+                        logger.warning(
+                            "[Coord %s %s %s..%s] Aborting slice after 5 consecutive errors to prevent stall.",
+                            src, state or "US", gap_d1, gap_d2,
+                        )
+                        break
                     stop_event.wait(timeout=3.0)
                     continue
 
+                consecutive_errors = 0
                 src_ingested_in_year += ing_obs
                 gap_obs += ing_obs
                 with counters_lock:

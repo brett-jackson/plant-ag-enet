@@ -478,6 +478,15 @@ def test_date_coverage_gap_subtraction_and_batched_gnatsgo(tmp_path: Path) -> No
     record_covered_range(db, data_source="usa_npn", scope_key=scope, d1="2025-05-01", d2="2025-07-15", obs_count=400)
     record_covered_range(db, data_source="usa_npn", scope_key=scope, d1="2025-07-16", d2="2025-09-30", obs_count=500)
 
+    # Disjoint earlier year repeated 70 times must NOT exponentially double obs_count!
+    record_covered_range(db, data_source="usa_npn", scope_key=scope, d1="2018-01-01", d2="2018-12-31", obs_count=100)
+    for day in range(1, 25):
+        ds = f"2000-01-{day:02d}"
+        record_covered_range(db, data_source="usa_npn", scope_key=scope, d1=ds, d2=ds, obs_count=1)
+    with db.session() as conn:
+        max_cnt = conn.execute("SELECT MAX(obs_count) FROM harvest_coverage").fetchone()[0]
+        assert max_cnt == 900  # 400 + 500 only; disjoint intervals never double!
+
     # Fully covered sub-range -> 0 gaps!
     assert subtract_covered_ranges(db, data_source="usa_npn", scope_key=scope, d1="2025-06-01", d2="2025-08-31") == []
     # Wider range -> only uncovered before/after gaps!
