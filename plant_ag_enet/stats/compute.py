@@ -112,7 +112,7 @@ def compute_species_substrate_stats(
 ) -> int:
     """Compute and materialize `species_substrate_stats` for every observed species."""
     now = utc_now_iso()
-    with db.session() as conn:
+    with db.read_session() as conn:
         species_rows = conn.execute(
             """
             SELECT
@@ -319,7 +319,7 @@ def compute_species_rainfall_phenology_stats(
     """Compute and materialize `species_rainfall_phenology_stats` per (species, phenology)."""
     now = utc_now_iso()
 
-    with db.session() as conn:
+    with db.read_session() as conn:
         obs_rain_rows = conn.execute(
             """
             SELECT

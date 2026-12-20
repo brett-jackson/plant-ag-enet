@@ -118,7 +118,7 @@ def _configure_logger(log_file: Path | None) -> logging.Logger:
 
 
 def _count_db_species_and_obs(db: Database) -> tuple[int, int]:
-    with db.session() as conn:
+    with db.read_session() as conn:
         sp = int(
             conn.execute(
                 "SELECT COUNT(DISTINCT species_symbol) FROM observations WHERE species_symbol IS NOT NULL"
@@ -130,7 +130,7 @@ def _count_db_species_and_obs(db: Database) -> tuple[int, int]:
 
 def _count_pending_backlogs(db: Database) -> dict[str, int]:
     """Quick SQLite counts of pending work per consumer queue."""
-    with db.session() as conn:
+    with db.read_session() as conn:
         pending_gnatsgo = int(
             conn.execute(
                 """

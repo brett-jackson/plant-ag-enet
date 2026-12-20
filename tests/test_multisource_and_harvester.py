@@ -1457,3 +1457,36 @@ def test_harvester_reattached_pid_recovers_elapsed_and_started_at(tmp_path: Path
     assert st["elapsed_seconds"] is not None
     assert 740.0 <= st["elapsed_seconds"] <= 770.0
 
+
+def test_ingested_at_index_and_lock_free_read_session(tmp_path: Path) -> None:
+    """Verify idx_obs_ingested_at exists and read_session() does not block on _write_lock."""
+    import threading
+
+    db = Database(tmp_path / "wal_read.db")
+    db.init_db()
+
+    with db.read_session() as conn:
+        idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observations)").fetchall()}
+        assert "idx_obs_ingested_at" in idxs
+
+    # Hold _write_lock on main thread; a worker thread using read_session() must NOT deadlock!
+    result_box: list[int] = []
+    err_box: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            with db.read_session() as rconn:
+                result_box.append(int(rconn.execute("SELECT COUNT(*) FROM observations").fetchone()[0]))
+        except BaseException as exc:  # noqa: BLE001
+            err_box.append(exc)
+
+    with db.session():
+        t = threading.Thread(target=_reader)
+        t.start()
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "read_session() blocked on active write session lock!"
+
+    assert not err_box
+    assert result_box == [0]
+
+

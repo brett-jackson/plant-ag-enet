@@ -371,7 +371,7 @@ class GnatsgoEnricher:
     ) -> GnatsgoEnrichResult:
         """Enrich up to `limit` unenriched observations with gNATSGO soil records (batched SQL)."""
         obscured_filter = "" if include_obscured else "AND o.obscured = 0"
-        with self.db.session() as conn:
+        with self.db.read_session() as conn:
             rows = conn.execute(
                 f"""
                 SELECT o.inat_id, o.latitude, o.longitude, o.obscured
@@ -418,7 +418,7 @@ class GnatsgoEnricher:
         cached_hit_keys: set[tuple[float, float]] = set()
         soil_by_mukey: dict[str, dict[str, Any]] = {}
 
-        with self.db.session() as conn:
+        with self.db.read_session() as conn:
             for lk, lonk in coord_keys:
                 c = conn.execute(
                     "SELECT mukey FROM gnatsgo_point_cache WHERE lat_key = ? AND lon_key = ?",

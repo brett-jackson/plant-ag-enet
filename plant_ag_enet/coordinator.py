@@ -139,7 +139,7 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
         if max(years) < 2021
         else ""
     )
-    with db.session() as conn:
+    with db.read_session() as conn:
         return int(
             conn.execute(
                 f"""
@@ -147,13 +147,15 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
                 WHERE o.latitude IS NOT NULL
                   AND o.longitude IS NOT NULL
                   AND o.observed_on IS NOT NULL
+                  AND o.observed_on >= ?
+                  AND o.observed_on <= ?
                   AND substr(o.observed_on, 1, 4) IN ({qm})
                   {conus_clause}
                   AND NOT EXISTS (
                       SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id
                   )
                 """,
-                yr_strs,
+                [f"{min(years)}-01-01", f"{max(years)}-12-31", *yr_strs],
             ).fetchone()[0]
         )
 
@@ -161,7 +163,7 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
 def plan_auto_states(db: Database) -> list[str]:
     """Return all 51 US states (+DC) ordered from fewest to most observations in the DB."""
     db.init_db()
-    with db.session() as conn:
+    with db.read_session() as conn:
         counts = dict(
             conn.execute(
                 """

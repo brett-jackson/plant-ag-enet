@@ -592,7 +592,7 @@ def classify_photos_batch(
         )
     """
 
-    with db.session() as conn:
+    with db.read_session() as conn:
         rows = conn.execute(
             f"""
             SELECT p.photo_id, p.inat_id, COALESCE(p.url_medium, p.url_large, p.url_square) AS photo_url,

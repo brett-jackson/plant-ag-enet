@@ -338,7 +338,7 @@ def classify_notes_batch(
             WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' AND s.photo_id = 0
         )
     """
-    with db.session() as conn:
+    with db.read_session() as conn:
         rows = conn.execute(
             f"""
             SELECT o.inat_id, o.description, o.tags_json, o.place_guess,

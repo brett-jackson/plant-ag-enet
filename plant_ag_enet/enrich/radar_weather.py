@@ -393,7 +393,7 @@ class RadarGridmetEnricher:
 
         today_str = date.today().isoformat()
         selected_year = target_year
-        with self.db.session() as conn:
+        with self.db.read_session() as conn:
             if selected_year is None and group_by_year and not only_open_meteo and not re_enrich:
                 yr_row = conn.execute(
                     f"""
@@ -402,19 +402,21 @@ class RadarGridmetEnricher:
                     WHERE o.latitude IS NOT NULL
                       AND o.longitude IS NOT NULL
                       AND o.observed_on IS NOT NULL
+                      AND o.observed_on >= ?
                       AND o.observed_on <= ?
-                      AND CAST(substr(o.observed_on, 1, 4) AS INTEGER) >= ?
                       {where_extra}
                     GROUP BY yr
                     ORDER BY cnt DESC, yr DESC
                     LIMIT 1
                     """,
-                    (today_str, GRIDMET_START_YEAR + 1),
+                    (f"{GRIDMET_START_YEAR + 1}-01-01", today_str),
                 ).fetchone()
                 if yr_row and yr_row["yr"]:
                     selected_year = int(yr_row["yr"])
 
             if selected_year is not None:
+                yr_start = f"{selected_year}-01-01"
+                yr_end = min(today_str, f"{selected_year}-12-31")
                 rows = conn.execute(
                     f"""
                     SELECT o.inat_id, o.latitude, o.longitude, o.observed_on
@@ -422,13 +424,13 @@ class RadarGridmetEnricher:
                     WHERE o.latitude IS NOT NULL
                       AND o.longitude IS NOT NULL
                       AND o.observed_on IS NOT NULL
+                      AND o.observed_on >= ?
                       AND o.observed_on <= ?
-                      AND substr(o.observed_on, 1, 4) = ?
                       {where_extra}
                     ORDER BY o.observed_on DESC, o.inat_id ASC
                     LIMIT ?
                     """,
-                    (today_str, str(selected_year), limit),
+                    (yr_start, yr_end, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(

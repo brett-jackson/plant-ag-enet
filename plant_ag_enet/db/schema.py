@@ -124,6 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_obs_observed_on ON observations (observed_on);
 CREATE INDEX IF NOT EXISTS idx_obs_coords ON observations (latitude, longitude);
 CREATE INDEX IF NOT EXISTS idx_obs_state ON observations (state_code);
 CREATE INDEX IF NOT EXISTS idx_obs_data_source ON observations (data_source);
+CREATE INDEX IF NOT EXISTS idx_obs_ingested_at ON observations (ingested_at DESC, inat_id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_obs_source_record
     ON observations (data_source, source_record_id)
     WHERE source_record_id IS NOT NULL;
@@ -482,11 +483,23 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=45.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA busy_timeout = 45000;")
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
+
+    @contextmanager
+    def read_session(self) -> Iterator[sqlite3.Connection]:
+        """Lock-free read-only WAL session so SELECT queries never block concurrent writers."""
+        conn = sqlite3.connect(self.path, timeout=45.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 45000;")
+        conn.execute("PRAGMA query_only = ON;")
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     @contextmanager
     def session(self) -> Iterator[sqlite3.Connection]:

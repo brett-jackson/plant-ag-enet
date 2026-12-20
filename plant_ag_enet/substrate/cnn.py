@@ -523,7 +523,7 @@ def classify_photos_cnn_batch(
               AND s.photo_id = p.photo_id
         )
     """
-    with db.session() as conn:
+    with db.read_session() as conn:
         rows = conn.execute(
             f"""
             SELECT p.photo_id, p.inat_id,
