@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 
 from plant_ag_enet.config import USER_AGENT
 from plant_ag_enet.db.schema import Database, utc_now_iso
@@ -132,18 +134,61 @@ class _BackboneExtractor:
         return (concat_emb, cnn_emb)
 
 
-def _load_pil_image(url_or_path: str, timeout: int = 20) -> Any | None:
+_PERMANENT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 410, 451})
+_TLS_SESSIONS = threading.local()
+
+
+def _get_thread_session() -> requests.Session:
+    sess = getattr(_TLS_SESSIONS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": USER_AGENT})
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _TLS_SESSIONS.session = sess
+    return sess
+
+
+def _fetch_pil_image(url_or_path: str, timeout: int = 20) -> tuple[Any | None, str | None]:
+    """Download/open a photo as RGB PIL Image, distinguishing permanent vs transient errors.
+
+    Returns:
+        `(pil_image, permanent_error_reason)` where `permanent_error_reason` is non-None
+        only for unrecoverable failures (HTTP 400/401/403/404/410/451, missing local file,
+        or corrupt/unreadable image bytes) so batch runners can mark them UNKN once instead
+        of infinitely retrying dead URLs.
+    """
     _torch, Image, _joblib, _LR, _norm = _require_cnn_deps()
     try:
         if url_or_path.startswith(("http://", "https://")):
-            resp = requests.get(url_or_path, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+            sess = _get_thread_session()
+            resp = sess.get(url_or_path, timeout=timeout)
+            if resp.status_code in _PERMANENT_HTTP_STATUSES:
+                return (None, f"HTTP {resp.status_code}")
             resp.raise_for_status()
-            with Image.open(io.BytesIO(resp.content)) as im:
-                return im.convert("RGB")
-        with Image.open(url_or_path) as im:
-            return im.convert("RGB")
+            try:
+                with Image.open(io.BytesIO(resp.content)) as im:
+                    return (im.convert("RGB"), None)
+            except Exception as exc:  # noqa: BLE001
+                return (None, f"unreadable_image:{type(exc).__name__}")
+        p = Path(url_or_path)
+        if not p.exists():
+            return (None, "file_not_found")
+        try:
+            with Image.open(p) as im:
+                return (im.convert("RGB"), None)
+        except Exception as exc:  # noqa: BLE001
+            return (None, f"unreadable_image:{type(exc).__name__}")
+    except requests.RequestException:
+        return (None, None)
     except Exception:  # noqa: BLE001
-        return None
+        return (None, None)
+
+
+def _load_pil_image(url_or_path: str, timeout: int = 20) -> Any | None:
+    img, _err = _fetch_pil_image(url_or_path, timeout=timeout)
+    return img
 
 
 def _make_logistic_regression(lr_cls: Any, *, inv_reg: float) -> Any:
@@ -482,35 +527,19 @@ def classify_photos_cnn_batch(
         for start in range(0, len(rows), chunk_size):
             chunk = rows[start : start + chunk_size]
             urls = [r["photo_url"] for r in chunk]
-            pil_images = list(pool.map(_load_pil_image, urls))
+            fetched = list(pool.map(_fetch_pil_image, urls))
 
-            valid_pairs = [(r, im) for r, im in zip(chunk, pil_images) if im is not None]
-            if not valid_pairs:
-                continue
+            valid_pairs = [(r, im) for r, (im, _err) in zip(chunk, fetched) if im is not None]
+            perm_failed = [(r, err) for r, (im, err) in zip(chunk, fetched) if im is None and err is not None]
 
-            preds = classifier.predict_pil_batch(
-                [im for _, im in valid_pairs], batch_size=gpu_batch_size
-            )
             now = utc_now_iso()
-            with db.session() as conn:
-                conn.executemany(
-                    """
-                    INSERT INTO observation_substrates (
-                        inat_id, source, substrate_code, substrate_group,
-                        secondary_code, confidence, model_name, evidence_text,
-                        photo_id, classified_at
-                    )
-                    VALUES (?, 'photo_vision', ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
-                        substrate_code = excluded.substrate_code,
-                        substrate_group = excluded.substrate_group,
-                        secondary_code = excluded.secondary_code,
-                        confidence = excluded.confidence,
-                        model_name = excluded.model_name,
-                        evidence_text = excluded.evidence_text,
-                        classified_at = excluded.classified_at
-                    """,
-                    [
+            db_rows: list[tuple[Any, ...]] = []
+            if valid_pairs:
+                preds = classifier.predict_pil_batch(
+                    [im for _, im in valid_pairs], batch_size=gpu_batch_size
+                )
+                for (r, _), pred in zip(valid_pairs, preds):
+                    db_rows.append(
                         (
                             int(r["inat_id"]),
                             pred.primary_code.value,
@@ -522,9 +551,45 @@ def classify_photos_cnn_batch(
                             int(r["photo_id"]),
                             now,
                         )
-                        for (r, _), pred in zip(valid_pairs, preds)
-                    ],
+                    )
+                succeeded += len(valid_pairs)
+
+            # Persist permanent URL/decode failures as UNKN (conf=0.0) so they are not infinitely retried
+            for r, err_reason in perm_failed:
+                db_rows.append(
+                    (
+                        int(r["inat_id"]),
+                        SubstrateCode.UNKN.value,
+                        SubstrateCode.UNKN.group.value,
+                        None,
+                        0.0,
+                        classifier.model_name,
+                        f"Photo permanently unavailable ({err_reason})",
+                        int(r["photo_id"]),
+                        now,
+                    )
                 )
-            succeeded += len(valid_pairs)
+
+            if db_rows:
+                with db.session() as conn:
+                    conn.executemany(
+                        """
+                        INSERT INTO observation_substrates (
+                            inat_id, source, substrate_code, substrate_group,
+                            secondary_code, confidence, model_name, evidence_text,
+                            photo_id, classified_at
+                        )
+                        VALUES (?, 'photo_vision', ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
+                            substrate_code = excluded.substrate_code,
+                            substrate_group = excluded.substrate_group,
+                            secondary_code = excluded.secondary_code,
+                            confidence = excluded.confidence,
+                            model_name = excluded.model_name,
+                            evidence_text = excluded.evidence_text,
+                            classified_at = excluded.classified_at
+                        """,
+                        db_rows,
+                    )
 
     return (attempted, succeeded)

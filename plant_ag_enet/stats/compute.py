@@ -153,6 +153,7 @@ def compute_species_substrate_stats(
             f"""
             SELECT
                 o.species_symbol,
+                o.latitude, o.longitude, og.mukey,
                 gm.sand_pct, gm.silt_pct, gm.clay_pct, gm.organic_matter_pct,
                 gm.ph_h2o, gm.slope_pct, gm.rock_frag_vol_pct, gm.bedrock_depth_cm,
                 gm.aws_0_25cm, gm.aws_0_100cm,
@@ -216,22 +217,48 @@ def compute_species_substrate_stats(
             for src, cnt in by_source_counts.items()
         }
 
-        # Summarize gNATSGO soil attributes for this species
+        # Summarize gNATSGO soil attributes site-deduplicated (~100 m cells, 0.001 deg)
+        # so repeat fixed-station visits (e.g. USA-NPN) get 1 equal vote per site.
+        sites_map: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+        for idx, row in enumerate(g_list):
+            lat = row.get("latitude")
+            lon = row.get("longitude")
+            if lat is not None and lon is not None:
+                site_key: Any = (round(float(lat), 3), round(float(lon), 3))
+            else:
+                site_key = ("mukey", row.get("mukey"), idx)
+            sites_map[site_key].append(row)
+
         gnatsgo_summary: dict[str, Any] = {
             "n_records": len(g_list),
+            "n_sites": len(sites_map),
+            "site_dedup_precision_deg": 0.001,
             "continuous": {},
             "categorical": {},
         }
         if g_list:
+            raw_ph_vals = [row["ph_h2o"] for row in g_list if row["ph_h2o"] is not None]
+            raw_ph_sum = _summarize_numeric(raw_ph_vals)
+            if raw_ph_sum is not None:
+                gnatsgo_summary["raw_ph_h2o"] = raw_ph_sum
+
             for field in GNATSGO_CONTINUOUS_FIELDS:
-                vals = [row[field] for row in g_list if row[field] is not None]
-                summary = _summarize_numeric(vals)
+                site_vals: list[float] = []
+                for s_rows in sites_map.values():
+                    f_vals = [float(r[field]) for r in s_rows if r[field] is not None]
+                    if f_vals:
+                        site_vals.append(sum(f_vals) / len(f_vals))
+                summary = _summarize_numeric(site_vals)
                 if summary is not None:
                     gnatsgo_summary["continuous"][field] = summary
             for field in GNATSGO_CATEGORICAL_FIELDS:
-                vals = [str(row[field]).strip() for row in g_list if row[field]]
-                if vals:
-                    c = Counter(vals)
+                site_modals: list[str] = []
+                for s_rows in sites_map.values():
+                    f_vals = [str(r[field]).strip() for r in s_rows if r[field]]
+                    if f_vals:
+                        site_modals.append(Counter(f_vals).most_common(1)[0][0])
+                if site_modals:
+                    c = Counter(site_modals)
                     gnatsgo_summary["categorical"][field] = {
                         "modal": c.most_common(1)[0][0],
                         "counts": dict(c.most_common(8)),

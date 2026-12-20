@@ -867,8 +867,11 @@ class ExplorerQueries:
                     "common_name": r["common_name"],
                     "family": r["family"],
                     "nwpl_status": r["nwpl_status"],
+                    "n_sites": n_ph,
                     "n_gnatsgo_ph": n_ph,
+                    "n_gnatsgo_obs": int(gsum.get("n_records") or r["n_with_gnatsgo"] or n_ph),
                     "obs_median_ph": round(med_f, 2),
+                    "raw_median_ph": (gsum.get("raw_ph_h2o") or {}).get("median"),
                     "obs_p25_ph": ph_info.get("p25"),
                     "obs_p75_ph": ph_info.get("p75"),
                     "usda_ph_min": pmin,
@@ -907,6 +910,7 @@ class ExplorerQueries:
             cap = max(1, min(100, limit))
             return {
                 "min_obs": min_g,
+                "site_deduplicated": True,
                 "n_species": total,
                 "n_in_range": in_range,
                 "n_below": below,
@@ -1148,20 +1152,29 @@ class ExplorerQueries:
                 nwpl_info["regions"] = json.loads(nwpl_info.pop("regions_json") or "{}")
             detail["nwpl"] = nwpl_info
 
-            # Exact-coord gNATSGO pH distribution vs USDA [ph_min, ph_max]
+            # Site-deduplicated (~100 m grid: 0.001 deg) exact-coord gNATSGO pH distribution vs USDA [ph_min, ph_max]
             ph_rows = conn.execute(
                 """
-                SELECT gm.ph_h2o
+                SELECT o.latitude, o.longitude, og.mukey, gm.ph_h2o
                 FROM observations o
                 INNER JOIN observation_gnatsgo og
                     ON og.inat_id = o.inat_id AND og.is_obscured_coord = 0
                 INNER JOIN gnatsgo_mapunits gm ON gm.mukey = og.mukey
                 WHERE o.species_symbol = ? AND gm.ph_h2o IS NOT NULL
-                ORDER BY gm.ph_h2o ASC
                 """,
                 (detail["species_symbol"],),
             ).fetchall()
-            ph_vals = [float(r[0]) for r in ph_rows]
+            raw_ph_vals = sorted(float(r["ph_h2o"]) for r in ph_rows)
+            site_buckets: dict[Any, list[float]] = defaultdict(list)
+            for idx, r in enumerate(ph_rows):
+                lat, lon = r["latitude"], r["longitude"]
+                s_key: Any = (
+                    (round(float(lat), 3), round(float(lon), 3))
+                    if lat is not None and lon is not None
+                    else ("mukey", r["mukey"], idx)
+                )
+                site_buckets[s_key].append(float(r["ph_h2o"]))
+            ph_vals = sorted(sum(v) / len(v) for v in site_buckets.values())
 
             def _pct(sorted_vals: list[float], q: float) -> float | None:
                 if not sorted_vals:
@@ -1178,11 +1191,14 @@ class ExplorerQueries:
             usda_pmax = usda_chars.get("ph_max") if usda_chars else None
             if ph_vals or (usda_pmin is not None and usda_pmax is not None):
                 ph_comp = {
-                    "n_exact_ph": len(ph_vals),
+                    "site_deduplicated": True,
+                    "n_sites_ph": len(ph_vals),
+                    "n_exact_ph": len(raw_ph_vals),
                     "obs_min": round(ph_vals[0], 2) if ph_vals else None,
                     "obs_p10": _pct(ph_vals, 0.10),
                     "obs_p25": _pct(ph_vals, 0.25),
                     "obs_median": _pct(ph_vals, 0.50),
+                    "raw_obs_median": _pct(raw_ph_vals, 0.50),
                     "obs_p75": _pct(ph_vals, 0.75),
                     "obs_p90": _pct(ph_vals, 0.90),
                     "obs_max": round(ph_vals[-1], 2) if ph_vals else None,
@@ -1196,7 +1212,8 @@ class ExplorerQueries:
                         ph_comp["obs_median"] = ph_sum.get("median")
                         ph_comp["obs_p25"] = ph_sum.get("p25")
                         ph_comp["obs_p75"] = ph_sum.get("p75")
-                        ph_comp["n_exact_ph"] = int(ph_sum.get("n") or 0)
+                        ph_comp["n_sites_ph"] = int(ph_sum.get("n") or 0)
+                        ph_comp["n_exact_ph"] = int((detail.get("gnatsgo_summary") or {}).get("n_records") or ph_comp["n_sites_ph"])
 
                 if usda_pmin is not None and usda_pmax is not None and ph_vals:
                     n_below = sum(1 for v in ph_vals if v < usda_pmin)
@@ -2009,7 +2026,7 @@ async function loadOverview() {
   const phSection = (phCmp && phCmp.n_species > 0) ? `
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <h3 style="margin:0">USDA PLANTS pH Range vs. Observed gNATSGO Soil pH <span class="muted" style="font-size:12px;font-weight:400">(species with ≥${phCmp.min_obs} exact-coord soil records, N=${fmt(phCmp.n_species,0)})</span></h3>
+        <h3 style="margin:0">USDA PLANTS pH Range vs. Observed gNATSGO Soil pH <span class="muted" style="font-size:12px;font-weight:400">(site-deduped ~100 m cells, ≥${phCmp.min_obs} unique sites, N=${fmt(phCmp.n_species,0)})</span></h3>
         <div>
           <span class="pill ph-ok">In range: <b>${fmt(phCmp.pct_in_range,1)}%</b> (${fmt(phCmp.n_in_range,0)})</span>
           <span class="pill ph-low">More acidic: <b>${fmt(phCmp.pct_below,1)}%</b> (${fmt(phCmp.n_below,0)})</span>
@@ -2025,7 +2042,7 @@ async function loadOverview() {
             <tbody>
               ${(phCmp.top_below||[]).map(r => `
                 <tr class="clickable" onclick="showSpecies('${esc(r.species_symbol)}')">
-                  <td><i>${esc(r.scientific_name)}</i> ${nwplBadge(r.nwpl_status)}<div class="muted" style="font-size:11px">n=${fmt(r.n_gnatsgo_ph,0)}</div></td>
+                  <td><i>${esc(r.scientific_name)}</i> ${nwplBadge(r.nwpl_status)}<div class="muted" style="font-size:11px">${fmt(r.n_sites??r.n_gnatsgo_ph,0)} sites (${fmt(r.n_gnatsgo_obs??r.n_gnatsgo_ph,0)} obs)</div></td>
                   <td><b>${fmt(r.obs_median_ph,2)}</b> <span class="muted">(${fmt(r.obs_p25_ph,1)}–${fmt(r.obs_p75_ph,1)})</span></td>
                   <td>${fmt(r.usda_ph_min,1)}–${fmt(r.usda_ph_max,1)}</td>
                   <td><span class="pill ph-low">${fmt(r.delta_ph,2)}</span></td>
@@ -2040,7 +2057,7 @@ async function loadOverview() {
             <tbody>
               ${(phCmp.top_above||[]).map(r => `
                 <tr class="clickable" onclick="showSpecies('${esc(r.species_symbol)}')">
-                  <td><i>${esc(r.scientific_name)}</i> ${nwplBadge(r.nwpl_status)}<div class="muted" style="font-size:11px">n=${fmt(r.n_gnatsgo_ph,0)}</div></td>
+                  <td><i>${esc(r.scientific_name)}</i> ${nwplBadge(r.nwpl_status)}<div class="muted" style="font-size:11px">${fmt(r.n_sites??r.n_gnatsgo_ph,0)} sites (${fmt(r.n_gnatsgo_obs??r.n_gnatsgo_ph,0)} obs)</div></td>
                   <td><b>${fmt(r.obs_median_ph,2)}</b> <span class="muted">(${fmt(r.obs_p25_ph,1)}–${fmt(r.obs_p75_ph,1)})</span></td>
                   <td>${fmt(r.usda_ph_min,1)}–${fmt(r.usda_ph_max,1)}</td>
                   <td><span class="pill ph-high">+${fmt(r.delta_ph,2)}</span></td>
@@ -2181,14 +2198,15 @@ async function showSpecies(symbol) {
       uc.adapted_fine_soil === 1 ? '<span class="pill ph-ok">Fine ✓</span>' : (uc.adapted_fine_soil === 0 ? '<span class="pill">Fine ✗</span>' : ''),
     ].filter(Boolean).join('') : '';
 
-    const phSummaryLine = (pc && pc.usda_ph_min != null && pc.n_exact_ph > 0) ? `
+    const phSummaryLine = (pc && pc.usda_ph_min != null && (pc.n_sites_ph || pc.n_exact_ph) > 0) ? `
       <div style="font-size:12px;margin-top:6px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">
-        <span class="pill">Exact-coord n=${fmt(pc.n_exact_ph,0)}</span>
+        <span class="pill">${fmt(pc.n_sites_ph ?? pc.n_exact_ph,0)} unique ~100m sites (${fmt(pc.n_exact_ph,0)} obs)</span>
         <span class="pill">p10–p90: ${fmt(pc.obs_p10,1)}–${fmt(pc.obs_p90,1)}</span>
         <span class="pill">IQR: ${fmt(pc.obs_p25,1)}–${fmt(pc.obs_p75,1)}</span>
-        ${pc.pct_in_range != null ? `<span class="pill ph-ok">${fmt(pc.pct_in_range,1)}% in USDA</span>` : ''}
+        ${pc.pct_in_range != null ? `<span class="pill ph-ok">${fmt(pc.pct_in_range,1)}% of sites in USDA</span>` : ''}
         ${pc.pct_below > 0 ? `<span class="pill ph-low">${fmt(pc.pct_below,1)}% below</span>` : ''}
         ${pc.pct_above > 0 ? `<span class="pill ph-high">${fmt(pc.pct_above,1)}% above</span>` : ''}
+        ${(pc.raw_obs_median != null && pc.obs_median != null && Math.abs(pc.raw_obs_median - pc.obs_median) >= 0.25) ? `<span class="pill" title="Unweighted observation median before ~100m site deduplication">raw obs med: ${fmt(pc.raw_obs_median,2)}</span>` : ''}
       </div>` : '';
 
     const traitItems = uc ? [
@@ -2227,7 +2245,7 @@ async function showSpecies(symbol) {
         <h4 style="margin-top:0">Reference Traits: USDA PLANTS Characteristics &amp; USACE NWPL</h4>
         ${(pc && (pc.usda_ph_min != null || pc.obs_median != null)) ? `
           <div style="margin-bottom:10px">
-            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Observed gNATSGO Soil pH Distribution (p10–p90 whisker, p25–p75 box, median dot) vs. USDA PLANTS [pH min–max]</div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Site-Deduplicated (~100 m) gNATSGO Soil pH Distribution (p10–p90 whisker, p25–p75 box, median dot) vs. USDA PLANTS [pH min–max]</div>
             ${renderPhComparisonSvg(pc)}
             ${phSummaryLine}
           </div>` : ''}
@@ -2260,7 +2278,7 @@ async function showSpecies(symbol) {
           </div>`).join('') || '<span class="muted">No substrates classified yet</span>'}
       </div>
       <div class="card">
-        <h4 style="margin-top:0">gNATSGO Soil Profile (n=${fmt((d.gnatsgo_summary||{}).n_records||0,0)})</h4>
+        <h4 style="margin-top:0">gNATSGO Soil Profile (${fmt((d.gnatsgo_summary||{}).n_sites||(d.gnatsgo_summary||{}).n_records||0,0)} sites · ${fmt((d.gnatsgo_summary||{}).n_records||0,0)} obs)</h4>
         <div style="font-size:12px;display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
           ${Object.entries(cat).map(([k,v]) => `<span class="pill">${esc(k)}: <b>${esc(v.modal)}</b></span>`).join('')}
         </div>

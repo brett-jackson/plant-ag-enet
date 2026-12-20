@@ -1132,12 +1132,16 @@ def test_usda_characteristics_nwpl_and_ph_comparison(tmp_path: Path, monkeypatch
     assert uc_res.stored == 2
     assert uc_res.errors == 0
 
-    # 4. Seed exact-coord observations + gNATSGO pH and verify ExplorerQueries & HTTP endpoints
+    # 4. Seed exact-coord observations + gNATSGO pH (including 40 pseudoreplicated repeat obs at 1 site)
     now = utc_now_iso()
     with db.session() as conn:
         conn.executemany(
             "INSERT INTO gnatsgo_mapunits (mukey, muname, texture_desc, ph_h2o, fetched_at) VALUES (?, ?, 'Loam', ?, ?)",
-            [("MU_ACRU", "Red maple loam", 5.5, now), ("MU_ERFA", "Acid sand", 5.2, now)],
+            [
+                ("MU_ACRU", "Red maple loam", 5.5, now),
+                ("MU_ACRU_PSEUDO", "Single acidic repeat site", 4.0, now),
+                ("MU_ERFA", "Acid sand", 5.2, now),
+            ],
         )
         for i in range(6):
             conn.execute(
@@ -1145,9 +1149,9 @@ def test_usda_characteristics_nwpl_and_ph_comparison(tmp_path: Path, monkeypatch
                 INSERT INTO observations (
                     inat_id, url, species_symbol, scientific_name, observed_on,
                     latitude, longitude, obscured, data_source, ingested_at
-                ) VALUES (?, ?, 'ACRU', 'Acer rubrum', '2024-05-01', 42.0, -71.0, 0, 'inaturalist', ?)
+                ) VALUES (?, ?, 'ACRU', 'Acer rubrum', '2024-05-01', ?, -71.0, 0, 'inaturalist', ?)
                 """,
-                (8000 + i, f"https://example.org/{8000 + i}", now),
+                (8000 + i, f"https://example.org/{8000 + i}", 42.0 + i * 0.01, now),
             )
             conn.execute(
                 "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_ACRU', 0, 'ok', ?)",
@@ -1158,17 +1162,44 @@ def test_usda_characteristics_nwpl_and_ph_comparison(tmp_path: Path, monkeypatch
                 INSERT INTO observations (
                     inat_id, url, species_symbol, scientific_name, observed_on,
                     latitude, longitude, obscured, data_source, ingested_at
-                ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01', 34.0, -118.0, 0, 'inaturalist', ?)
+                ) VALUES (?, ?, 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01', ?, -118.0, 0, 'inaturalist', ?)
                 """,
-                (9000 + i, f"https://example.org/{9000 + i}", now),
+                (9000 + i, f"https://example.org/{9000 + i}", 34.0 + i * 0.01, now),
             )
             conn.execute(
                 "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_ERFA', 0, 'ok', ?)",
                 (9000 + i, now),
             )
+        # Add 40 repeat USA-NPN observations of ACRU at ONE fixed site (42.999, -71.999) with pH=4.0
+        for j in range(40):
+            oid = 8500 + j
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    inat_id, url, species_symbol, scientific_name, observed_on,
+                    latitude, longitude, obscured, data_source, ingested_at
+                ) VALUES (?, ?, 'ACRU', 'Acer rubrum', '2024-05-01', 42.999, -71.999, 0, 'usa_npn', ?)
+                """,
+                (oid, f"https://example.org/{oid}", now),
+            )
+            conn.execute(
+                "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (?, 'MU_ACRU_PSEUDO', 0, 'ok', ?)",
+                (oid, now),
+            )
     compute_all_stats(db)
 
     queries = ExplorerQueries(db)
+    # Site-deduplication keeps ACRU at median 5.5 (6 sites @ 5.5 + 1 site @ 4.0) instead of raw 4.0!
+    acru_detail = queries.get_species_detail("ACRU")
+    assert acru_detail is not None
+    assert acru_detail["gnatsgo_summary"]["n_sites"] == 7
+    assert acru_detail["gnatsgo_summary"]["n_records"] == 46
+    assert acru_detail["ph_comparison"]["n_sites_ph"] == 7
+    assert acru_detail["ph_comparison"]["n_exact_ph"] == 46
+    assert acru_detail["ph_comparison"]["obs_median"] == 5.5
+    assert acru_detail["ph_comparison"]["raw_obs_median"] == 4.0
+    assert acru_detail["ph_comparison"]["median_status"] == "in_range"
+
     below = queries.list_species(usda_traits="ph_below")
     assert below["total"] == 1
     assert below["items"][0]["species_symbol"] == "ERFA2"
@@ -1183,11 +1214,13 @@ def test_usda_characteristics_nwpl_and_ph_comparison(tmp_path: Path, monkeypatch
     assert detail is not None
     assert detail["nwpl"]["modal_status"] == "UPL"
     assert detail["usda_characteristics"]["ph_min"] == 6.5
+    assert detail["ph_comparison"]["n_sites_ph"] == 6
     assert detail["ph_comparison"]["n_exact_ph"] == 6
     assert detail["ph_comparison"]["median_status"] == "below"
     assert detail["ph_comparison"]["pct_below"] == 100.0
 
     ph_cmp = queries.get_ph_comparison(min_obs=5)
+    assert ph_cmp["site_deduplicated"] is True
     assert ph_cmp["n_species"] == 2
     assert ph_cmp["n_in_range"] == 1
     assert ph_cmp["n_below"] == 1
@@ -1207,3 +1240,56 @@ def test_usda_characteristics_nwpl_and_ph_comparison(tmp_path: Path, monkeypatch
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_cnn_batch_marks_permanent_404_unkn_without_retry_loop(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify HTTP 404 photos are marked UNKN once (no 0/1 infinite loop) while timeouts stay retryable."""
+    from plant_ag_enet.substrate import cnn as cnn_mod
+
+    db = Database(tmp_path / "dead_photo.db")
+    _seed_species(db)
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on, data_source, ingested_at
+            ) VALUES (?, ?, 'ACRU', 'Acer rubrum', '2024-05-01', 'inaturalist', ?)
+            """,
+            [(101, "https://example.org/101", now), (102, "https://example.org/102", now)],
+        )
+        conn.executemany(
+            """
+            INSERT INTO observation_photos (photo_id, inat_id, photo_index, url_medium)
+            VALUES (?, ?, 0, ?)
+            """,
+            [
+                (557457, 101, "https://example.org/404.JPG"),
+                (557458, 102, "https://example.org/timeout.jpg"),
+            ],
+        )
+
+    def _fake_fetch(url: str, timeout: int = 20) -> tuple[Any | None, str | None]:
+        if "404" in url:
+            return (None, "HTTP 404")
+        return (None, None)  # transient timeout
+
+    monkeypatch.setattr(cnn_mod, "_fetch_pil_image", _fake_fetch)
+
+    class _DummyClf:
+        model_name = "cnn:convnext+dinov2"
+
+    att1, ok1 = cnn_mod.classify_photos_cnn_batch(db, _DummyClf(), limit=10, download_workers=2)  # type: ignore[arg-type]
+    assert (att1, ok1) == (2, 0)
+
+    # On second run, the 404 photo is permanently marked UNKN and skipped; only the timeout photo is retried!
+    att2, ok2 = cnn_mod.classify_photos_cnn_batch(db, _DummyClf(), limit=10, download_workers=2)  # type: ignore[arg-type]
+    assert (att2, ok2) == (1, 0)
+
+    with db.session() as conn:
+        row = conn.execute(
+            "SELECT substrate_code, confidence, evidence_text FROM observation_substrates WHERE inat_id = 101"
+        ).fetchone()
+        assert row["substrate_code"] == "UNKN"
+        assert row["confidence"] == 0.0
+        assert "HTTP 404" in row["evidence_text"]
