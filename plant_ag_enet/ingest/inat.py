@@ -7,6 +7,7 @@ import logging
 import re
 import sqlite3
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -99,25 +100,49 @@ class INatIngestor:
         db: Database,
         *,
         min_interval_s: float = INAT_MIN_INTERVAL_S,
+        max_requests_per_day: int = 9000,
         timeout: int = 30,
         max_retries: int = 3,
     ) -> None:
         self.db = db
         self.min_interval_s = min_interval_s
+        self.max_requests_per_day = max(0, int(max_requests_per_day))
         self.timeout = timeout
         self.max_retries = max_retries
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": USER_AGENT})
         self._last_req_ts = 0.0
+        self._req_timestamps: deque[float] = deque()
         self._genus_family_cache: dict[str, str | None] = {}
+
+    def _pace_request(self) -> None:
+        """Enforce both per-second politeness (`min_interval_s`) and rolling 24h daily cap (`max_requests_per_day`)."""
+        now = time.monotonic()
+        elapsed = now - self._last_req_ts
+        if elapsed < self.min_interval_s:
+            time.sleep(self.min_interval_s - elapsed)
+            now = time.monotonic()
+
+        if self.max_requests_per_day > 0:
+            cutoff_24h = now - 86400.0
+            while self._req_timestamps and self._req_timestamps[0] < cutoff_24h:
+                self._req_timestamps.popleft()
+            if len(self._req_timestamps) >= self.max_requests_per_day:
+                wait_s = max(0.5, (self._req_timestamps[0] + 86400.0) - now)
+                logger.info(
+                    "iNat daily cap (%d req/24h) reached; pacing %.1fs...",
+                    self.max_requests_per_day,
+                    wait_s,
+                )
+                time.sleep(min(wait_s, 60.0))
+                now = time.monotonic()
+            self._req_timestamps.append(now)
+        self._last_req_ts = now
 
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         url = f"{INAT_API_BASE}/{path.lstrip('/')}"
         for attempt in range(self.max_retries):
-            elapsed = time.monotonic() - self._last_req_ts
-            if elapsed < self.min_interval_s:
-                time.sleep(self.min_interval_s - elapsed)
-            self._last_req_ts = time.monotonic()
+            self._pace_request()
 
             try:
                 resp = self._session.get(url, params=params, timeout=self.timeout)

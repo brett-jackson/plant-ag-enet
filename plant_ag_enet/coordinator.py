@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import re
 import signal
 import sys
@@ -266,7 +267,7 @@ def run_coordinated_sweep(
         if ("inaturalist" not in selected_sources or photo_provider == "skip")
         else get_photo_classifier(photo_provider)
     )
-    baseline_species, _ = _count_db_species_and_obs(db)
+    baseline_species, baseline_obs = _count_db_species_and_obs(db)
 
     totals = {
         "years": 0,
@@ -349,7 +350,7 @@ def run_coordinated_sweep(
 
     # Background Consumer 1: ML Worker (Notes ML + Photo CNN)
     def _ml_consumer() -> None:
-        ml_batch = max(200, batch_size)
+        ml_batch = max(256, batch_size)
         while not stop_event.is_set():
             was_done = sweep_done.is_set()
             did = False
@@ -397,7 +398,7 @@ def run_coordinated_sweep(
     # Background Consumer 2: Hybrid 10m COG + 25-pt Batched gNATSGO Soil Worker
     def _gnatsgo_consumer() -> None:
         enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
-        soil_batch = max(200, batch_size)
+        soil_batch = max(250, batch_size)
         while not stop_event.is_set():
             was_done = sweep_done.is_set()
             did = False
@@ -430,12 +431,25 @@ def run_coordinated_sweep(
             if not did:
                 work_available.wait(timeout=3.0)
 
+    progress_cache = {"ts": 0.0, "sp": baseline_species, "obs": baseline_obs}
+
     def _emit_progress(cycle_num: int) -> None:
         try:
-            cur_sp, cur_obs = _count_db_species_and_obs(db)
-            new_sp = max(0, cur_sp - baseline_species)
+            now_m = time.monotonic()
             with counters_lock:
                 obs_tot = totals["obs"]
+                need_refresh = (now_m - progress_cache["ts"]) >= 10.0
+            if need_refresh:
+                cur_sp, cur_obs = _count_db_species_and_obs(db)
+                with counters_lock:
+                    progress_cache["ts"] = now_m
+                    progress_cache["sp"] = cur_sp
+                    progress_cache["obs"] = cur_obs
+            else:
+                with counters_lock:
+                    cur_sp = progress_cache["sp"]
+                    cur_obs = max(progress_cache["obs"], baseline_obs + obs_tot)
+            new_sp = max(0, cur_sp - baseline_species)
             logger.info(
                 "[Cycle %d] Progress: total_obs_added=+%d, new_species_added=+%d, db_species=%d, db_obs=%d",
                 cycle_num,
@@ -447,7 +461,19 @@ def run_coordinated_sweep(
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Cycle %d] Progress metric error: %s", cycle_num, exc)
 
-    def _harvest_one_source_slice(src: str, state: str | None, yr_d1: str, yr_d2: str) -> None:
+    # Persistent per-source ingestors (preserve HTTP keep-alive pools, genus->family cache,
+    # and the rolling 9,000 req/24h iNat budget across all states & years).
+    source_ingestors: dict[str, Any] = {}
+    if "inaturalist" in selected_sources:
+        source_ingestors["inaturalist"] = INatIngestor(db, max_requests_per_day=9000)
+    if "seinet" in selected_sources:
+        source_ingestors["seinet"] = SEINetIngestor(db)
+    if "blm_aim" in selected_sources:
+        source_ingestors["blm_aim"] = BlmAimIngestor(db)
+    if "usa_npn" in selected_sources:
+        source_ingestors["usa_npn"] = UsaNpnIngestor(db, timeout=20, max_retries=2)
+
+    def _harvest_one_source_slice(src: str, state: str | None, yr_d1: str, yr_d2: str) -> int:
         slice_year = int(yr_d1[:4])
         scope = make_scope_key(
             src,
@@ -460,25 +486,25 @@ def run_coordinated_sweep(
             record_covered_range(
                 db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2, obs_count=0, status="exhausted"
             )
-            return
+            return 0
 
         with cooldown_lock:
             cd_until = source_cooldown_until.get(src, 0.0)
         if time.monotonic() < cd_until:
-            return
+            return 0
 
         gaps = subtract_covered_ranges(db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2)
         if not gaps:
             logger.info("[Coord %s %s %s..%s] Already covered in DB — skipping.", src, state or "US", yr_d1, yr_d2)
-            return
+            return 0
 
         src_ingested_in_year = 0
         cap = max_obs_per_source_per_year if max_obs_per_source_per_year > 0 else None
 
-        inat = INatIngestor(db) if src == "inaturalist" else None
-        seinet = SEINetIngestor(db) if src == "seinet" else None
-        aim = BlmAimIngestor(db) if src == "blm_aim" else None
-        npn = UsaNpnIngestor(db, timeout=20, max_retries=2) if src == "usa_npn" else None
+        inat = source_ingestors.get("inaturalist") if src == "inaturalist" else None
+        seinet = source_ingestors.get("seinet") if src == "seinet" else None
+        aim = source_ingestors.get("blm_aim") if src == "blm_aim" else None
+        npn = source_ingestors.get("usa_npn") if src == "usa_npn" else None
 
         for gap_d1, gap_d2 in gaps:
             if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
@@ -615,7 +641,7 @@ def run_coordinated_sweep(
                             "cooling down for 15 min so other sources continue unobstructed.",
                             src, consecutive_errors, state or "US", gap_d1, gap_d2,
                         )
-                        return
+                        return src_ingested_in_year
                     stop_event.wait(timeout=3.0)
                     continue
 
@@ -644,25 +670,157 @@ def run_coordinated_sweep(
                             status="exhausted",
                         )
                     break
-                _set_lane_activity(
-                    src_lane,
-                    "Sleep 1.2s",
-                    f"{src_lbl} inter-batch rate-limit sleep (1.2s)",
-                    kind="sleep",
-                )
-                stop_event.wait(timeout=1.2)
-                _set_lane_activity(src_lane, None)
+                # INatIngestor already enforces INAT_MIN_INTERVAL_S (1.05s) + 9,000 req/24h cap
+                # internally; avoid redundant 1.2s post-batch double-sleeping on iNat!
+                if src != "inaturalist":
+                    _set_lane_activity(
+                        src_lane,
+                        "Sleep 1.2s",
+                        f"{src_lbl} inter-batch rate-limit sleep (1.2s)",
+                        kind="sleep",
+                    )
+                    stop_event.wait(timeout=1.2)
+                    _set_lane_activity(src_lane, None)
+        return src_ingested_in_year
+
+    radar = RadarGridmetEnricher(db, cache_dir=weather_cache_dir)
+    # Async Rainfall + Stats + Rolling Prune Consumer (runs in background so producers NEVER stall
+    # during 2-minute MRMS/Stage IV + GridMET raster decoding or species stats recomputation!)
+    rain_queue: queue.Queue[tuple[int, bool, int] | None] = queue.Queue()
+    rain_queued_years: set[tuple[int, bool]] = set()
+    rain_queue_lock = threading.Lock()
+
+    def _enqueue_rainfall(target_yr: int, *, is_end_of_year: bool, limit: int = 50_000) -> bool:
+        key = (target_yr, is_end_of_year)
+        with rain_queue_lock:
+            if key in rain_queued_years:
+                return False
+            rain_queued_years.add(key)
+        rain_queue.put((target_yr, is_end_of_year, limit))
+        return True
+
+    def _rainfall_consumer() -> None:
+        while True:
+            try:
+                job = rain_queue.get(timeout=1.5)
+            except queue.Empty:
+                if sweep_done.is_set() or stop_event.is_set():
+                    break
+                continue
+            if job is None:
+                rain_queue.task_done()
+                break
+            target_yr, is_eoy, job_limit = job
+            try:
+                if stop_event.is_set():
+                    continue
+                pend_cnt = _count_pending_rainfall_for_years(db, [target_yr])
+                if pend_cnt > 0:
+                    with _try_file_lock(rain_lock_path) as got_rain_lock:
+                        if got_rain_lock:
+                            try:
+                                _set_lane_activity(
+                                    "rainfall",
+                                    f"Decoding {target_yr - 1}–{target_yr} rasters",
+                                    f"Async decoding {target_yr - 1}–{target_yr} MRMS/Stage IV + GridMET rasters ({pend_cnt:,} pending obs)...",
+                                )
+                                r_res = radar.enrich_batch(limit=job_limit, target_year=target_yr, group_by_year=False)
+                                added_r = r_res.conus_enriched + r_res.non_conus_enriched
+                                with counters_lock:
+                                    totals["rain"] += added_r
+                                logger.info(
+                                    "[Consumer:Rainfall] Radar+GridMET batch (year=%d): +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
+                                    target_yr,
+                                    r_res.conus_enriched,
+                                    r_res.non_conus_enriched,
+                                    r_res.radar_days_downloaded,
+                                    r_res.radar_days_cached,
+                                    r_res.gridmet_files_downloaded,
+                                    r_res.errors,
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("[Consumer:Rainfall] Year %d error: %s", target_yr, exc)
+                            finally:
+                                _set_lane_activity("rainfall", None)
+
+                if stop_event.is_set():
+                    continue
+
+                with _try_file_lock(stats_lock_path) as got_stats_lock:
+                    if got_stats_lock:
+                        try:
+                            _set_lane_activity(
+                                "rainfall",
+                                "Refreshing stats",
+                                f"Async recomputing site-deduplicated species stats (year {target_yr})...",
+                            )
+                            s_res = compute_all_stats(db)
+                            logger.info(
+                                "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
+                                s_res.species_substrate_rows,
+                                s_res.species_rainfall_phenology_rows,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("[Consumer:Stats] Year %d error: %s", target_yr, exc)
+                        finally:
+                            _set_lane_activity("rainfall", None)
+
+                # Safe rolling pruning after end-of-year rainfall completes:
+                # prune `target_yr - 1` ONLY if 0 pending rainfall rows remain in `[target_yr - 1, target_yr]`.
+                if is_eoy and prune_rasters and target_yr > y0 and not stop_event.is_set():
+                    prune_yr = target_yr - 1
+                    pending_prev = _count_pending_rainfall_for_years(db, [prune_yr, target_yr])
+                    if pending_prev == 0:
+                        _set_lane_activity(
+                            "rainfall",
+                            f"Prune {prune_yr}",
+                            f"Pruning completed {prune_yr} weather rasters...",
+                        )
+                        try:
+                            n_del, b_freed = prune_weather_rasters_for_year(weather_cache_dir, prune_yr)
+                            with counters_lock:
+                                totals["pruned_files"] += n_del
+                                totals["pruned_bytes"] += b_freed
+                            rem_gb = weather_cache_size_bytes(weather_cache_dir) / (1024**3)
+                            logger.info(
+                                "[Prune] Pruned year %d rasters: %d files, %.2f GB freed (weather cache now %.2f GB)",
+                                prune_yr,
+                                n_del,
+                                b_freed / (1024**3),
+                                rem_gb,
+                            )
+                        finally:
+                            _set_lane_activity("rainfall", None)
+                    else:
+                        logger.info(
+                            "[Prune] Kept year %d rasters (%d pending rainfall obs remain in %d/%d).",
+                            prune_yr,
+                            pending_prev,
+                            prune_yr,
+                            target_yr,
+                        )
+            finally:
+                with rain_queue_lock:
+                    rain_queued_years.discard((target_yr, is_eoy))
+                rain_queue.task_done()
 
     consumers = [
         threading.Thread(target=_ml_consumer, name="coord-ml-consumer", daemon=True),
         threading.Thread(target=_gnatsgo_consumer, name="coord-gnatsgo-consumer", daemon=True),
+        threading.Thread(target=_rainfall_consumer, name="coord-rain-consumer", daemon=True),
     ]
     for w in consumers:
         w.start()
 
-    radar = RadarGridmetEnricher(db, cache_dir=weather_cache_dir)
+    # Decoupled per-source worker loops: each source walks (years × states) independently so
+    # high-throughput iNat (up to 9,000 req/day) NEVER sits idle waiting on USA-NPN or rainfall!
+    year_state_lock = threading.Lock()
+    year_logged_started: set[int] = set()
+    year_completed_sources: dict[int, set[str]] = {yr: set() for yr in years}
+    year_obs_since_rain_chk: dict[int, int] = {yr: 0 for yr in years}
 
-    try:
+    def _source_worker(src: str) -> None:
+        nonlocal stop_reason
         for yr in years:
             if stop_event.is_set():
                 break
@@ -677,169 +835,69 @@ def run_coordinated_sweep(
             yr_d1 = yr_start_d.isoformat()
             yr_d2 = yr_end_d.isoformat()
 
-            logger.info("=== Coordinated Year %d (%s..%s) starting across regions=[%s] sources=[%s] ===", yr, yr_d1, yr_d2, region_label, ",".join(selected_sources))
+            with year_state_lock:
+                if yr not in year_logged_started:
+                    year_logged_started.add(yr)
+                    logger.info(
+                        "=== Coordinated Year %d (%s..%s) starting across regions=[%s] sources=[%s] ===",
+                        yr, yr_d1, yr_d2, region_label, ",".join(selected_sources),
+                    )
 
             for st in clean_states:
                 if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
                     break
-                logger.info(
-                    "=== Coordinated Slice region=%s year=%d (%s..%s) sources=[%s] ===",
-                    st or "ALL_US",
-                    yr,
-                    yr_d1,
-                    yr_d2,
-                    ",".join(selected_sources),
-                )
-                # Launch all selected sources in parallel for this (Region, Year)
-                prod_threads = [
-                    threading.Thread(
-                        target=_harvest_one_source_slice,
-                        args=(src, st, yr_d1, yr_d2),
-                        name=f"coord-{src}-{st or 'US'}-{yr}",
+                if src == "inaturalist" or "inaturalist" not in selected_sources:
+                    logger.info(
+                        "=== Coordinated Slice region=%s year=%d (%s..%s) sources=[%s] ===",
+                        st or "ALL_US",
+                        yr,
+                        yr_d1,
+                        yr_d2,
+                        ",".join(selected_sources),
                     )
-                    for src in selected_sources
-                ]
-                for pt in prod_threads:
-                    pt.start()
-                for pt in prod_threads:
-                    pt.join()
-
-                # Mid-year incremental rainfall & stats flush when sweeping many states in one year
-                mid_pending = (
-                    _count_pending_rainfall_for_years(db, [yr])
-                    if (not stop_event.is_set() and len(clean_states) > 1)
-                    else 0
-                )
-                if mid_pending >= 2500:
-                    with _try_file_lock(rain_lock_path) as got_rain_lock:
-                        if got_rain_lock:
-                            try:
-                                _set_lane_activity(
-                                    "rainfall",
-                                    f"Decoding {yr - 1}–{yr} rasters",
-                                    f"Decoding {yr - 1}–{yr} MRMS/Stage IV + GridMET rasters ({mid_pending:,} pending obs)...",
-                                )
-                                r_mid = radar.enrich_batch(limit=15_000, target_year=yr, group_by_year=False)
-                                added_mid = r_mid.conus_enriched + r_mid.non_conus_enriched
-                                with counters_lock:
-                                    totals["rain"] += added_mid
-                                logger.info(
-                                    "[Consumer:Rainfall] Radar+GridMET batch (year=%d): +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
-                                    yr,
-                                    r_mid.conus_enriched,
-                                    r_mid.non_conus_enriched,
-                                    r_mid.radar_days_downloaded,
-                                    r_mid.radar_days_cached,
-                                    r_mid.gridmet_files_downloaded,
-                                    r_mid.errors,
-                                )
-                            except Exception as exc:  # noqa: BLE001
-                                logger.warning("[Consumer:Rainfall] Mid-year %d error: %s", yr, exc)
-                            finally:
-                                _set_lane_activity("rainfall", None)
-                    with _try_file_lock(stats_lock_path) as got_stats_lock:
-                        if got_stats_lock:
-                            try:
-                                _set_lane_activity(
-                                    "rainfall",
-                                    "Refreshing stats",
-                                    "Recomputing site-deduplicated species soil, substrate & rainfall stats...",
-                                )
-                                s_mid = compute_all_stats(db)
-                                logger.info(
-                                    "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
-                                    s_mid.species_substrate_rows,
-                                    s_mid.species_rainfall_phenology_rows,
-                                )
-                            except Exception as exc:  # noqa: BLE001
-                                logger.warning("[Consumer:Stats] Mid-year error: %s", exc)
-                            finally:
-                                _set_lane_activity("rainfall", None)
+                added_slice = _harvest_one_source_slice(src, st, yr_d1, yr_d2)
+                if added_slice > 0 and not stop_event.is_set():
+                    check_rain = False
+                    with year_state_lock:
+                        year_obs_since_rain_chk[yr] = year_obs_since_rain_chk.get(yr, 0) + added_slice
+                        if year_obs_since_rain_chk[yr] >= 2500:
+                            year_obs_since_rain_chk[yr] = 0
+                            check_rain = True
+                    if check_rain:
+                        mid_pending = _count_pending_rainfall_for_years(db, [yr])
+                        if mid_pending >= 15_000 and _enqueue_rainfall(yr, is_end_of_year=False, limit=50_000):
+                            logger.info(
+                                "[Consumer:Rainfall] Queued async mid-year %d pass (%d pending obs; producers continuing unobstructed).",
+                                yr,
+                                mid_pending,
+                            )
 
             if stop_event.is_set():
                 break
 
-            # Single shared year-targeted Rainfall + GridMET pass for ALL 4 sources in `yr`!
-            with _try_file_lock(rain_lock_path) as got_rain_lock:
-                if got_rain_lock:
-                    try:
-                        _set_lane_activity(
-                            "rainfall",
-                            f"Decoding {yr - 1}–{yr} rasters",
-                            f"Decoding {yr - 1}–{yr} MRMS/Stage IV + GridMET rasters for full year {yr}...",
-                        )
-                        r_res = radar.enrich_batch(limit=50_000, target_year=yr, group_by_year=False)
-                        added_r = r_res.conus_enriched + r_res.non_conus_enriched
-                        with counters_lock:
-                            totals["rain"] += added_r
-                        logger.info(
-                            "[Consumer:Rainfall] Radar+GridMET batch (year=%d): +%d CONUS, +%d AK/HI/PR (radar dl=%d cached=%d, gridmet dl=%d, err=%d)",
-                            yr,
-                            r_res.conus_enriched,
-                            r_res.non_conus_enriched,
-                            r_res.radar_days_downloaded,
-                            r_res.radar_days_cached,
-                            r_res.gridmet_files_downloaded,
-                            r_res.errors,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[Consumer:Rainfall] Year %d error: %s", yr, exc)
-                    finally:
-                        _set_lane_activity("rainfall", None)
+            all_done_for_yr = False
+            with year_state_lock:
+                year_completed_sources.setdefault(yr, set()).add(src)
+                if len(year_completed_sources[yr]) >= len(selected_sources):
+                    all_done_for_yr = True
+            if all_done_for_yr:
+                _enqueue_rainfall(yr, is_end_of_year=True, limit=100_000)
+                with counters_lock:
+                    totals["years"] += 1
 
-            # Refresh species stats at end of year
-            with _try_file_lock(stats_lock_path) as got_stats_lock:
-                if got_stats_lock:
-                    try:
-                        _set_lane_activity(
-                            "rainfall",
-                            "Refreshing stats",
-                            f"Recomputing species stats after year {yr}...",
-                        )
-                        s_res = compute_all_stats(db)
-                        logger.info(
-                            "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
-                            s_res.species_substrate_rows,
-                            s_res.species_rainfall_phenology_rows,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[Consumer:Stats] Error: %s", exc)
-                    finally:
-                        _set_lane_activity("rainfall", None)
-
-            with counters_lock:
-                totals["years"] += 1
-
-            # Safe rolling pruning: after Year `yr` is rainfall-enriched, we can prune `yr - 1`
-            # ONLY if 0 pending rainfall rows remain in `yr - 1` AND `yr` (since `yr` needed `yr - 1` lookback,
-            # and `yr + 1` will only look back into `yr`!).
-            if prune_rasters and yr > y0:
-                prune_yr = yr - 1
-                pending_prev = _count_pending_rainfall_for_years(db, [prune_yr, yr])
-                if pending_prev == 0:
-                    n_del, b_freed = prune_weather_rasters_for_year(weather_cache_dir, prune_yr)
-                    with counters_lock:
-                        totals["pruned_files"] += n_del
-                        totals["pruned_bytes"] += b_freed
-                    rem_gb = weather_cache_size_bytes(weather_cache_dir) / (1024**3)
-                    logger.info(
-                        "[Prune] Pruned year %d rasters: %d files, %.2f GB freed (weather cache now %.2f GB)",
-                        prune_yr,
-                        n_del,
-                        b_freed / (1024**3),
-                        rem_gb,
-                    )
-                else:
-                    logger.info(
-                        "[Prune] Kept year %d rasters (%d pending rainfall obs remain in %d/%d).",
-                        prune_yr,
-                        pending_prev,
-                        prune_yr,
-                        yr,
-                    )
+    try:
+        src_threads = [
+            threading.Thread(target=_source_worker, args=(src,), name=f"coord-src-{src}")
+            for src in selected_sources
+        ]
+        for st_t in src_threads:
+            st_t.start()
+        for st_t in src_threads:
+            st_t.join()
 
         sweep_done.set()
         work_available.set()
+        rain_queue.put(None)
         for w in consumers:
             w.join(timeout=180.0 if not stop_event.is_set() else 20.0)
 

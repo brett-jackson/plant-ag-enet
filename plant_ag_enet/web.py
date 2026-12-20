@@ -593,11 +593,17 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
         for e in raw_events
         if e["obs"] > 0 and e["src"] == "iNat" and (ref_end - e["ts"]) <= 300.0
     )
+    inat_req_5m = sum(
+        1
+        for e in raw_events
+        if e["kind"] != "sleep" and e["src"] == "iNat" and (ref_end - e["ts"]) <= 300.0
+    )
     run_span_s = max(1.0, (ref_end - start_epoch)) if start_epoch is not None else None
     rates = {
         "obs_per_s_60s": round(obs_60s / 60.0, 2),
         "obs_per_s_5m": round(obs_5m / 300.0, 2),
         "inat_per_s_5m": round(inat_5m / 300.0, 2),
+        "inat_req_per_day_5m": round((inat_req_5m / 300.0) * 86400.0),
         "obs_per_s_run": round(obs_added / run_span_s, 2) if run_span_s is not None else None,
         "obs_60s": obs_60s,
         "obs_5m": obs_5m,
@@ -3361,7 +3367,8 @@ function updateCoordTimingState(st) {
   if (r60) r60.innerHTML = `60s Live: <b>${fmt(r.obs_per_s_60s ?? 0, 1)} obs/s</b> <span class="muted">(+${fmt(r.obs_60s ?? 0, 0)})</span>`;
   if (r5m) {
     const pm = (r.obs_per_s_5m || 0) * 60;
-    r5m.innerHTML = `5m Rolling: <b>${fmt(r.obs_per_s_5m ?? 0, 1)} obs/s</b> <span class="muted">(${fmt(pm, 0)}/min · iNat ${fmt(r.inat_per_s_5m ?? 0, 1)}/s)</span>`;
+    const reqDay = r.inat_req_per_day_5m ? ` · ~${fmt(r.inat_req_per_day_5m, 0)} iNat req/d` : '';
+    r5m.innerHTML = `5m Rolling: <b>${fmt(r.obs_per_s_5m ?? 0, 1)} obs/s</b> <span class="muted">(${fmt(pm, 0)}/min · iNat ${fmt(r.inat_per_s_5m ?? 0, 1)}/s${reqDay})</span>`;
   }
   if (rRun) {
     const hr = (r.obs_per_s_run || 0) * 3600;
