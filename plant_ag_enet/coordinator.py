@@ -536,7 +536,12 @@ def run_coordinated_sweep(
                 rem = (cap - src_ingested_in_year) if cap is not None else batch_size
                 ing_obs = 0
                 exhausted = False
-                src_lane = "inat" if src == "inaturalist" else "other_src"
+                src_lane = {
+                    "inaturalist": "inat",
+                    "seinet": "seinet",
+                    "blm_aim": "blm_aim",
+                    "usa_npn": "usa_npn",
+                }.get(src, "usa_npn")
                 src_lbl = {"inaturalist": "iNat", "seinet": "SEINet", "blm_aim": "BLM AIM", "usa_npn": "USA-NPN"}.get(src, src)
                 try:
                     _set_lane_activity(

@@ -378,22 +378,29 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                             break
                 yr_prefix = f"{current_year} · " if current_year else ""
                 active_data_label = f"{yr_prefix}{last_source_tag} ({detail_inner})" if detail_inner else f"{yr_prefix}{last_source_tag}"
-                lane_id = "inat" if last_source_tag == "iNat" else "other_src"
-                ev_lbl = f"+{n_ing}" if lane_id == "inat" else f"{last_source_tag} +{n_ing}"
+                lane_id = {
+                    "iNat": "inat",
+                    "SEINet": "seinet",
+                    "BLM AIM": "blm_aim",
+                    "USA-NPN": "usa_npn",
+                }.get(last_source_tag, "usa_npn")
+                ev_lbl = f"+{n_ing}"
                 is_exh = "exhausted=True" in ln
                 src_key_norm = {"iNat": "inaturalist", "SEINet": "seinet", "BLM AIM": "blm_aim", "USA-NPN": "usa_npn"}.get(last_source_tag, "")
                 if is_exh and src_key_norm:
                     slice_sources_exhausted.add(src_key_norm)
                     if slice_sources_expected and all(s in slice_sources_exhausted for s in slice_sources_expected):
                         slice_all_done_epoch = ln_epoch
-                # Insert explicit 1.2s rate-limit sleep block between rapid consecutive producer cycles
+                # Insert explicit 1.2s rate-limit sleep block between rapid consecutive non-iNat producer cycles
+                # (iNat enforces 1.05s politeness internally without an extra 1.2s post-batch sleep)
                 prev_src = last_ingest_by_src.get(last_source_tag)
                 ev_exact_start: float | None = None
                 if (
-                    ln_epoch is not None
+                    last_source_tag != "iNat"
+                    and ln_epoch is not None
                     and prev_src is not None
                     and not prev_src[1]
-                    and 1.5 <= (ln_epoch - prev_src[0]) <= 60.0
+                    and 1.6 <= (ln_epoch - prev_src[0]) <= 60.0
                 ):
                     sleep_end = prev_src[0] + 1.2
                     raw_events.append(
@@ -409,6 +416,12 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                         }
                     )
                     ev_exact_start = sleep_end
+                elif (
+                    prev_src is not None
+                    and ln_epoch is not None
+                    and 0.4 <= (ln_epoch - prev_src[0]) <= 45.0
+                ):
+                    ev_exact_start = prev_src[0]
                 elif slice_started_epoch is not None and ln_epoch is not None and 0.4 <= (ln_epoch - slice_started_epoch) <= 45.0:
                     ev_exact_start = slice_started_epoch
                 if ln_epoch is not None:
@@ -1005,9 +1018,14 @@ class HarvesterController:
                     ]
                     if in_prog:
                         src_n, info = max(in_prog, key=lambda kv: kv[1].get("ts", 0))
-                        lane_id = "inat" if src_n == "iNat" else "other_src"
+                        lane_id = {
+                            "iNat": "inat",
+                            "SEINet": "seinet",
+                            "BLM AIM": "blm_aim",
+                            "USA-NPN": "usa_npn",
+                        }.get(src_n, "usa_npn")
                         age = max(0.0, now_ts - float(info.get("ts") or last_ev_ts))
-                        if age <= 1.35:
+                        if src_n != "iNat" and age <= 1.35:
                             active_tasks.append(
                                 {
                                     "lane": lane_id,
@@ -1024,13 +1042,13 @@ class HarvesterController:
                                     "label": f"Fetch {src_n}",
                                     "detail": f"Fetching {src_n} ({cur_reg} {cur_yr or ''})...",
                                     "kind": "active",
-                                    "started_at": float(info.get("ts") or last_ev_ts) + 1.2,
+                                    "started_at": float(info.get("ts") or last_ev_ts) + (0.0 if src_n == "iNat" else 1.2),
                                 }
                             )
                     else:
                         active_tasks.append(
                             {
-                                "lane": "other_src",
+                                "lane": "inat",
                                 "label": f"Slice {cur_reg}",
                                 "detail": f"Coordinated slice active ({cur_reg} {cur_yr or ''})...",
                                 "kind": "active",
@@ -3296,56 +3314,112 @@ function setHarvesterFilter(key) {
 }
 
 const COORD_TIMING_LANES = [
-  { id: 'inat',        label: 'iNat Producer',        sub: '200 obs/req API',    color: '#38bdf8' },
-  { id: 'other_src',   label: 'SEINet / BLM / NPN',   sub: 'Multi-source fetch', color: '#818cf8' },
+  { id: 'inat',        label: 'iNat Producer',        sub: '200 obs/req · 9k/d', color: '#38bdf8' },
+  { id: 'seinet',      label: 'SEINet Producer',      sub: 'Symbiota herbaria',  color: '#60a5fa' },
+  { id: 'blm_aim',     label: 'BLM AIM Producer',     sub: 'TerrADat LPI plots', color: '#818cf8' },
+  { id: 'usa_npn',     label: 'USA-NPN Producer',     sub: 'CC0 phenology',      color: '#6366f1' },
   { id: 'ml_gpu',      label: 'ML Photo CNN (MPS)',   sub: 'Net + ConvNeXt+DINO',color: '#a78bfa' },
   { id: 'ml_notes',    label: 'ML Notes / Habitat',   sub: 'BGE + TF-IDF NLP',   color: '#c084fc' },
   { id: 'gnatsgo_cog', label: 'gNATSGO 10m COG',      sub: '3×3 interior / cache',color: '#34d399' },
   { id: 'gnatsgo_sda', label: 'gNATSGO SDA Vector',   sub: 'Boundary / STATSGO2',color: '#fbbf24' },
-  { id: 'rainfall',    label: 'Radar + GridMET',      sub: 'Rain / Stats / Prune',color: '#2dd4bf' },
+  { id: 'rainfall',    label: 'Radar + GridMET',      sub: 'Async rain / stats', color: '#2dd4bf' },
 ];
+function resolveTimingLane(rawLane, labelOrDetail) {
+  if (rawLane && rawLane !== 'other_src') return rawLane;
+  const txt = String(labelOrDetail || '').toUpperCase();
+  if (txt.includes('SEINET')) return 'seinet';
+  if (txt.includes('BLM') || txt.includes('AIM')) return 'blm_aim';
+  if (txt.includes('NPN')) return 'usa_npn';
+  return 'usa_npn';
+}
+function fitSvgLabel(text, blockWidthPx) {
+  const avail = blockWidthPx - 12;
+  if (avail < 16) return '';
+  const maxChars = Math.floor(avail / 6.9);
+  if (maxChars < 2) return '';
+  const s = String(text || '');
+  return s.length <= maxChars ? s : (s.slice(0, maxChars - 1) + '…');
+}
 let COORD_TIMING_STATE = {
   events: [],
   activeTasks: [],
   prevActiveByLane: {},
-  preservedDurs: {},
+  seenEventKeys: new Set(),
+  preservedSpan: {},
   rates: {},
-  serverNow: 0,
+  clockOffset: null,
   lastEventTs: 0,
-  fetchedAtPerf: 0,
   running: false,
   pinnedInfo: '',
 };
 let COORD_TIMING_RAF = null;
 let COORD_LAST_DRAW_MS = 0;
 
+function getSmoothNowTs() {
+  const st = COORD_TIMING_STATE;
+  const localNow = Date.now() / 1000.0;
+  if (!st.running) return st.lastEventTs || (st.clockOffset != null ? localNow + st.clockOffset : localNow);
+  return localNow + (st.clockOffset ?? 0);
+}
+
 function updateCoordTimingState(st) {
   if (!st) return;
   const m = st.metrics || {};
-  const newEvents = m.recent_events || [];
-  const newActive = m.active_tasks || [];
-  const prevActive = COORD_TIMING_STATE.prevActiveByLane || {};
+  const localNow = Date.now() / 1000.0;
+  const srvNow = m.server_now_ts || localNow;
+  const sampleOff = srvNow - localNow;
+  // Smooth low-pass clock offset so 2s HTTP poll jitter never snaps the timeline horizontally
+  if (COORD_TIMING_STATE.clockOffset === null || Math.abs(sampleOff - COORD_TIMING_STATE.clockOffset) > 2.5) {
+    COORD_TIMING_STATE.clockOffset = sampleOff;
+  } else {
+    COORD_TIMING_STATE.clockOffset = 0.85 * COORD_TIMING_STATE.clockOffset + 0.15 * sampleOff;
+  }
+  const smoothNow = localNow + COORD_TIMING_STATE.clockOffset;
 
-  // Seamless handoff: when an extruded live block finishes and becomes a completed event,
-  // lock its detached duration to the exact extruded span (ev.ts - started_at) so it never shrinks!
+  const newEvents = (m.recent_events || []).map(ev => ({
+    ...ev,
+    lane: resolveTimingLane(ev.lane, (ev.label || '') + ' ' + (ev.detail || '')),
+  }));
+  const newActive = (m.active_tasks || []).map(tk => ({
+    ...tk,
+    lane: resolveTimingLane(tk.lane, (tk.label || '') + ' ' + (tk.detail || '')),
+  }));
+  const prevActive = COORD_TIMING_STATE.prevActiveByLane || {};
+  const isFirstLoad = COORD_TIMING_STATE.seenEventKeys.size === 0;
+
+  // Seamless zero-stutter detachment handoff:
+  // Logs have 1s integer precision; when an extruded live block finishes and appears as a brand-new
+  // completed event, pin its detached [start, end] to the exact on-screen [started_at, smoothNow]!
   for (const ev of newEvents) {
     if (ev.kind === 'sleep') continue;
-    const evKey = `${ev.lane}:${ev.ts}`;
-    if (COORD_TIMING_STATE.preservedDurs[evKey] != null) {
-      ev.dur = COORD_TIMING_STATE.preservedDurs[evKey];
+    const evKey = `${ev.lane}:${ev.ts}:${ev.label}`;
+    if (COORD_TIMING_STATE.preservedSpan[evKey]) {
+      const sp = COORD_TIMING_STATE.preservedSpan[evKey];
+      ev.ts = sp.ts;
+      ev.dur = sp.dur;
       continue;
     }
-    const prevTk = prevActive[ev.lane];
-    if (prevTk && prevTk.kind !== 'sleep' && prevTk.started_at != null && ev.ts > prevTk.started_at) {
-      const extrudedDur = Math.min(60.0, Math.max(ev.dur || 0.8, ev.ts - Number(prevTk.started_at)));
-      ev.dur = Number(extrudedDur.toFixed(2));
-      COORD_TIMING_STATE.preservedDurs[evKey] = ev.dur;
+    const isBrandNew = !isFirstLoad && !COORD_TIMING_STATE.seenEventKeys.has(evKey);
+    COORD_TIMING_STATE.seenEventKeys.add(evKey);
+    if (isBrandNew) {
+      const prevTk = prevActive[ev.lane];
+      // Snap integer-second log timestamp up to smoothNow if it completed within this poll window
+      const snappedEnd = (smoothNow - ev.ts >= -0.2 && smoothNow - ev.ts <= 2.4) ? smoothNow : ev.ts;
+      let snappedDur = ev.dur || 1.2;
+      if (prevTk && prevTk.kind !== 'sleep' && prevTk.started_at != null && snappedEnd > Number(prevTk.started_at)) {
+        snappedDur = Math.min(60.0, Math.max(snappedDur, snappedEnd - Number(prevTk.started_at)));
+      }
+      ev.ts = Number(snappedEnd.toFixed(3));
+      ev.dur = Number(snappedDur.toFixed(2));
+      COORD_TIMING_STATE.preservedSpan[evKey] = { ts: ev.ts, dur: ev.dur };
     }
   }
-  // Keep preservedDurs bounded
-  const pKeys = Object.keys(COORD_TIMING_STATE.preservedDurs);
-  if (pKeys.length > 200) {
-    pKeys.slice(0, pKeys.length - 120).forEach(k => delete COORD_TIMING_STATE.preservedDurs[k]);
+  const pKeys = Object.keys(COORD_TIMING_STATE.preservedSpan);
+  if (pKeys.length > 220) {
+    pKeys.slice(0, pKeys.length - 140).forEach(k => delete COORD_TIMING_STATE.preservedSpan[k]);
+  }
+  if (COORD_TIMING_STATE.seenEventKeys.size > 400) {
+    COORD_TIMING_STATE.seenEventKeys = new Set(Array.from(COORD_TIMING_STATE.seenEventKeys).slice(-200));
   }
   const nextActiveMap = {};
   for (const tk of newActive) nextActiveMap[tk.lane] = tk;
@@ -3354,9 +3428,7 @@ function updateCoordTimingState(st) {
   COORD_TIMING_STATE.events = newEvents;
   COORD_TIMING_STATE.activeTasks = newActive;
   COORD_TIMING_STATE.rates = m.rates || {};
-  COORD_TIMING_STATE.serverNow = m.server_now_ts || (Date.now() / 1000);
-  COORD_TIMING_STATE.lastEventTs = m.last_event_ts || COORD_TIMING_STATE.serverNow;
-  COORD_TIMING_STATE.fetchedAtPerf = performance.now();
+  COORD_TIMING_STATE.lastEventTs = m.last_event_ts || smoothNow;
   COORD_TIMING_STATE.running = Boolean(st.running);
 
   // Update empirical acquisition rate pills
@@ -3396,30 +3468,38 @@ function drawCoordTimingFrame() {
   if (!svg) return;
   const st = COORD_TIMING_STATE;
   const winSec = 60.0;
-  const elapsedSinceFetch = st.fetchedAtPerf ? Math.min(8.0, (performance.now() - st.fetchedAtPerf) / 1000.0) : 0.0;
-  const nowTs = st.running
-    ? (st.serverNow + elapsedSinceFetch)
-    : (st.lastEventTs || st.serverNow || (Date.now() / 1000));
+  const nowTs = getSmoothNowTs();
   const tMin = nowTs - winSec;
 
-  const W = 1040, padL = 178, padR = 20, padT = 24, rowH = 36;
-  const H = padT + COORD_TIMING_LANES.length * rowH + 14;
+  const W = 1040, padL = 178, padR = 20, padT = 24, rowH = 33;
+  const H = padT + COORD_TIMING_LANES.length * rowH + 12;
   const plotW = W - padL - padR;
   const xOf = t => padL + ((t - tMin) / winSec) * plotW;
 
   const laneMap = {};
   COORD_TIMING_LANES.forEach((l, i) => { laneMap[l.id] = { ...l, idx: i, hottestAge: 999, hasActive: false }; });
 
-  const activeTasks = st.running ? (st.activeTasks || []) : [];
+  const activeTasks = (st.running ? (st.activeTasks || []) : []).map(tk => ({
+    ...tk,
+    lane: resolveTimingLane(tk.lane, (tk.label || '') + ' ' + (tk.detail || '')),
+  }));
+  const activeStartByLane = {};
   for (const tk of activeTasks) {
     const lm = laneMap[tk.lane];
     if (lm) {
       lm.hottestAge = 0;
       lm.hasActive = true;
+      const s = Number(tk.started_at) || nowTs;
+      activeStartByLane[tk.lane] = activeStartByLane[tk.lane] != null ? Math.min(activeStartByLane[tk.lane], s) : s;
     }
   }
 
-  const visibleEvents = (st.events || []).filter(ev => ev.ts >= tMin - 15 && ev.ts <= nowTs + 2);
+  // Keep any block whose right edge is still visible (> tMin); blocks scroll behind left edge unshrunk & derender once <= tMin!
+  const visibleEvents = (st.events || [])
+    .map(ev => ({ ...ev, lane: resolveTimingLane(ev.lane, (ev.label || '') + ' ' + (ev.detail || '')) }))
+    .filter(ev => ev.ts > tMin && ev.ts <= nowTs + 2)
+    .sort((a, b) => a.ts - b.ts);
+
   let latestEv = null;
   for (const ev of visibleEvents) {
     const lm = laneMap[ev.lane];
@@ -3434,6 +3514,9 @@ function drawCoordTimingFrame() {
   let parts = [];
   parts.push(`
     <defs>
+      <clipPath id="hv-plot-clip">
+        <rect x="${padL}" y="${padT}" width="${plotW + 8}" height="${COORD_TIMING_LANES.length * rowH}" />
+      </clipPath>
       <filter id="hv-neon-glow" x="-30%" y="-40%" width="160%" height="180%">
         <feGaussianBlur stdDeviation="3.8" result="blur" />
         <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
@@ -3444,6 +3527,15 @@ function drawCoordTimingFrame() {
     </defs>
   `);
 
+  // Lane background bands + baselines (drawn first, behind blocks)
+  COORD_TIMING_LANES.forEach((lane, idx) => {
+    const y = padT + idx * rowH;
+    const baseLineY = y + rowH - 6;
+    parts.push(`<rect x="${padL}" y="${y}" width="${plotW}" height="${rowH}" fill="${idx % 2 === 0 ? '#0d1613' : 'transparent'}" />`);
+    parts.push(`<line x1="${padL}" y1="${y + rowH}" x2="${W - padR}" y2="${y + rowH}" stroke="#192521" stroke-width="0.8" />`);
+    parts.push(`<line x1="${padL}" y1="${baseLineY}" x2="${W - padR}" y2="${baseLineY}" stroke="#253630" stroke-width="1" />`);
+  });
+
   // Shared X-axis grid (-60s ... NOW every 10s)
   for (let dt = -60; dt <= 0; dt += 10) {
     const x = xOf(nowTs + dt).toFixed(1);
@@ -3452,37 +3544,32 @@ function drawCoordTimingFrame() {
     parts.push(`<text x="${x}" y="15" text-anchor="${isNow ? 'end' : 'middle'}" fill="${isNow ? '#6ee7b7' : '#8ea398'}" font-size="11" font-weight="${isNow ? '700' : '400'}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${isNow ? 'NOW' : dt + 's'}</text>`);
   }
 
-  // Swimlanes + real-time active LED per lane
-  COORD_TIMING_LANES.forEach((lane, idx) => {
-    const lm = laneMap[lane.id];
-    const y = padT + idx * rowH;
-    const baseLineY = y + rowH - 7;
-    const hot = lm.hasActive || lm.hottestAge <= 4.0;
-    const warm = lm.hottestAge <= 10.0;
-    const ledOp = lm.hasActive ? (0.82 + 0.18 * pulse) : (hot ? 1.0 : (warm ? 0.55 : 0.18));
-    const ledR = lm.hasActive ? (4.6 + 1.0 * pulse) : (hot ? 4.8 : 3.6);
+  // Clipped plot layer: blocks & labels glide behind the left -60s wall unshrunk (negative z) and derender once <= tMin!
+  let blockParts = [];
+  const lanePrevEnd = {};
 
-    parts.push(`<rect x="${padL}" y="${y}" width="${plotW}" height="${rowH}" fill="${idx % 2 === 0 ? '#0d1613' : 'transparent'}" />`);
-    parts.push(`<line x1="${padL}" y1="${y + rowH}" x2="${W - padR}" y2="${y + rowH}" stroke="#192521" stroke-width="0.8" />`);
-    parts.push(`<line x1="${padL}" y1="${baseLineY}" x2="${W - padR}" y2="${baseLineY}" stroke="#253630" stroke-width="1" />`);
-    parts.push(`<circle cx="14" cy="${y + rowH / 2}" r="${ledR.toFixed(1)}" fill="${lane.color}" opacity="${ledOp.toFixed(2)}" ${hot ? 'filter="url(#hv-neon-glow)"' : ''} />`);
-    parts.push(`<text x="26" y="${y + 16}" fill="${hot ? '#ffffff' : '#d5e4dc'}" font-size="12" font-weight="${hot ? '700' : '600'}">${esc(lane.label)}</text>`);
-    parts.push(`<text x="26" y="${y + 29}" fill="#8ea398" font-size="10">${esc(lane.sub)}</text>`);
-  });
-
-  // 1. Completed event pulse blocks: bright on arrival, smoothly dim as they scroll left!
+  // 1. Completed event pulse blocks (strictly non-overlapping per lane!)
   for (const ev of visibleEvents) {
     const lm = laneMap[ev.lane];
     if (!lm) continue;
     const tEnd = Math.min(nowTs, ev.ts);
-    const tStart = Math.max(tMin, tEnd - Math.max(0.8, ev.dur || 1.8));
     if (tEnd <= tMin) continue;
+
+    // Preserve true duration (NO left clamping to tMin!), only prevent overlap with preceding block on same lane
+    let tStart = tEnd - Math.max(0.6, ev.dur || 1.8);
+    if (lanePrevEnd[ev.lane] != null) {
+      tStart = Math.max(tStart, lanePrevEnd[ev.lane] + 0.14);
+    }
+    if (tEnd - tStart < 0.35) {
+      tStart = tEnd - 0.35;
+    }
+    lanePrevEnd[ev.lane] = tEnd;
 
     const x1 = xOf(tStart);
     const x2 = xOf(tEnd);
-    const bw = Math.max(7, x2 - x1);
-    const y = padT + lm.idx * rowH + 6;
-    const h = rowH - 13;
+    const bw = Math.max(6, x2 - x1);
+    const y = padT + lm.idx * rowH + 5;
+    const h = rowH - 11;
 
     const isSleep = ev.kind === 'sleep';
     const age = Math.max(0, nowTs - ev.ts);
@@ -3493,44 +3580,51 @@ function drawCoordTimingFrame() {
     const strokeW = (0.9 + 1.0 * glow).toFixed(1);
     const useFilter = glow > 0.48 ? 'filter="url(#hv-neon-glow)"' : '';
     const safeDetail = esc(`${ev.detail} (${age.toFixed(1)}s ago)`).replace(/'/g, '&#39;');
-    const showLbl = bw >= 42;
+    const fittedLbl = fitSvgLabel(ev.label, bw);
 
-    parts.push(`
+    blockParts.push(`
       <g style="cursor:pointer" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
         <rect x="${x1.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4"
               fill="${isSleep ? 'url(#hv-sleep-hatch)' : baseCol}" fill-opacity="${isSleep ? '1' : fillOp}"
               stroke="${strokeCol}" stroke-width="${strokeW}" ${isSleep ? 'stroke-dasharray="4 2"' : ''} ${useFilter} />
         ${isSleep ? `<rect x="${x1.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4" fill="#f59e0b" fill-opacity="${fillOp}" pointer-events="none" />` : ''}
-        ${showLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${(!isSleep && glow > 0.35) ? '#06100c' : '#e6efe9'}" font-size="11" font-weight="700" pointer-events="none">${esc(ev.label)}</text>` : ''}
+        ${fittedLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${(!isSleep && glow > 0.35) ? '#06100c' : '#e6efe9'}" font-size="11" font-weight="700" pointer-events="none">${esc(fittedLbl)}</text>` : ''}
       </g>
     `);
   }
 
-  // 2. Live in-flight active blocks: extrude continuously leftward OUT OF the NOW line!
+  // 2. Live in-flight active blocks: extrude continuously leftward OUT OF the NOW line (and glide unshrunk past -60s!)
   for (const tk of activeTasks) {
     const lm = laneMap[tk.lane];
     if (!lm) continue;
     const started = Number(tk.started_at) || nowTs;
     const durLive = Math.max(0.4, nowTs - started);
-    const tStart = Math.max(tMin, Math.min(nowTs - 0.9, started));
+    // Keep true unshrunk left edge (passes behind -60s smoothly via clipPath); avoid overlapping prior block on same lane
+    let tStart = Math.min(nowTs - 0.8, started);
+    if (lanePrevEnd[tk.lane] != null) {
+      tStart = Math.max(tStart, lanePrevEnd[tk.lane] + 0.14);
+    }
     const x1 = xOf(tStart);
     const x2 = nowX;
-    const bw = Math.max(14, x2 - x1);
-    const y = padT + lm.idx * rowH + 5;
-    const h = rowH - 11;
+    const bw = Math.max(12, x2 - x1);
+    const visibleLeft = Math.max(padL, x1);
+    const visibleW = Math.max(0, x2 - visibleLeft);
+    const y = padT + lm.idx * rowH + 4;
+    const h = rowH - 9;
     const isSleep = tk.kind === 'sleep';
     const col = isSleep ? '#f59e0b' : lm.color;
     const durTxt = durLive >= 60 ? `${Math.floor(durLive / 60)}m ${Math.floor(durLive % 60)}s` : `${durLive.toFixed(1)}s`;
     const lblFull = `${tk.label} · ${durTxt}`;
     const safeDetail = esc(`LIVE: ${tk.detail} (${durTxt} elapsed)`).replace(/'/g, '&#39;');
     const rLeft = Math.min(4, bw / 2);
-    // Flat right edge flush against the NOW line, rounded left edge -> looks extruded from NOW!
     const pathD = `M ${(x1 + rLeft).toFixed(1)},${y} L ${x2.toFixed(1)},${y} L ${x2.toFixed(1)},${y + h} L ${(x1 + rLeft).toFixed(1)},${y + h} Q ${x1.toFixed(1)},${y + h} ${x1.toFixed(1)},${y + h - rLeft} L ${x1.toFixed(1)},${y + rLeft} Q ${x1.toFixed(1)},${y} ${(x1 + rLeft).toFixed(1)},${y} Z`;
     const glowOp = (0.78 + 0.20 * pulse).toFixed(2);
-    const showLbl = bw >= 54;
-    const txtToShow = bw >= 165 ? lblFull : (bw >= 95 ? tk.label : durTxt);
+    // For ultra-long (>60s) active blocks like raster decoding, center label in the visible window; otherwise center in true block width
+    const labelCenterX = (x1 < padL) ? (visibleLeft + visibleW / 2) : (x1 + bw / 2);
+    const labelAvailW = (x1 < padL) ? visibleW : bw;
+    const fittedLbl = fitSvgLabel(lblFull, labelAvailW) || fitSvgLabel(durTxt, labelAvailW);
 
-    parts.push(`
+    blockParts.push(`
       <g style="cursor:pointer" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
         <path d="${pathD}" fill="${isSleep ? 'url(#hv-sleep-hatch)' : col}" fill-opacity="${isSleep ? '1' : glowOp}"
               stroke="${isSleep ? '#fbbf24' : '#ffffff'}" stroke-width="1.6" ${isSleep ? 'stroke-dasharray="4 2"' : ''}
@@ -3538,10 +3632,27 @@ function drawCoordTimingFrame() {
         ${isSleep ? `<path d="${pathD}" fill="#f59e0b" fill-opacity="${(0.28 + 0.14 * pulse).toFixed(2)}" pointer-events="none" />` : ''}
         <line x1="${x2.toFixed(1)}" y1="${y - 1}" x2="${x2.toFixed(1)}" y2="${y + h + 1}" stroke="#ffffff" stroke-width="2.6" filter="url(#hv-neon-glow)" />
         <circle cx="${x2.toFixed(1)}" cy="${(y + h / 2).toFixed(1)}" r="${(3.8 + 1.2 * pulse).toFixed(1)}" fill="#ffffff" filter="url(#hv-neon-glow)" />
-        ${showLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${isSleep ? '#fef3c7' : '#05100b'}" font-size="11" font-weight="800" pointer-events="none">${esc(txtToShow)}</text>` : ''}
+        ${fittedLbl ? `<text x="${labelCenterX.toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${isSleep ? '#fef3c7' : '#05100b'}" font-size="11" font-weight="800" pointer-events="none">${esc(fittedLbl)}</text>` : ''}
       </g>
     `);
   }
+
+  parts.push(`<g clip-path="url(#hv-plot-clip)">${blockParts.join('')}</g>`);
+
+  // Opaque foreground left-header panel (higher z-index so blocks visibly pass behind it at -60s!)
+  parts.push(`<rect x="0" y="${padT}" width="${padL}" height="${COORD_TIMING_LANES.length * rowH}" fill="#070b09" />`);
+  parts.push(`<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + COORD_TIMING_LANES.length * rowH}" stroke="#253630" stroke-width="1.2" />`);
+  COORD_TIMING_LANES.forEach((lane, idx) => {
+    const lm = laneMap[lane.id];
+    const y = padT + idx * rowH;
+    const hot = lm.hasActive || lm.hottestAge <= 4.0;
+    const warm = lm.hottestAge <= 10.0;
+    const ledOp = lm.hasActive ? (0.82 + 0.18 * pulse) : (hot ? 1.0 : (warm ? 0.55 : 0.18));
+    const ledR = lm.hasActive ? (4.4 + 0.9 * pulse) : (hot ? 4.6 : 3.4);
+    parts.push(`<circle cx="14" cy="${y + rowH / 2}" r="${ledR.toFixed(1)}" fill="${lane.color}" opacity="${ledOp.toFixed(2)}" ${hot ? 'filter="url(#hv-neon-glow)"' : ''} />`);
+    parts.push(`<text x="26" y="${y + 15}" fill="${hot ? '#ffffff' : '#d5e4dc'}" font-size="12" font-weight="${hot ? '700' : '600'}">${esc(lane.label)}</text>`);
+    parts.push(`<text x="26" y="${y + 27}" fill="#8ea398" font-size="10">${esc(lane.sub)}</text>`);
+  });
 
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.innerHTML = parts.join('');
@@ -3570,7 +3681,7 @@ function ensureCoordTimingLoop() {
       COORD_TIMING_RAF = null;
       return;
     }
-    if (nowMs - COORD_LAST_DRAW_MS >= 65) { // ~15 fps smooth glow/dim & scrolling playhead
+    if (nowMs - COORD_LAST_DRAW_MS >= 33) { // ~30 fps silky-smooth scrolling & detachment
       COORD_LAST_DRAW_MS = nowMs;
       drawCoordTimingFrame();
     }
