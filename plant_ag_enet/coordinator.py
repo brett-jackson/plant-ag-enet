@@ -301,6 +301,10 @@ def run_coordinated_sweep(
 
     rain_lock_path = db.path.parent / "rainfall.lock"
     stats_lock_path = db.path.parent / "stats.lock"
+    # Per-source circuit breaker so a single upstream API outage (e.g. USA-NPN timeout)
+    # never stalls the other 3 sources for hours; automatically half-open retries every 15m.
+    source_cooldown_until: dict[str, float] = {}
+    cooldown_lock = threading.Lock()
 
     # Background Consumer 1: ML Worker (Notes ML + Photo CNN)
     def _ml_consumer() -> None:
@@ -391,11 +395,16 @@ def run_coordinated_sweep(
             phenology_only=phenology_only if src == "inaturalist" else False,
             seinet_collid=seinet_collid if src == "seinet" else None,
         )
-        # BLM AIM Terrestrial plots launched in 2011; skip pre-2011 cleanly without wasted API calls
-        if src == "blm_aim" and slice_year < 2011:
+        # Skip sources before their network launch years cleanly without wasted API calls
+        if (src == "blm_aim" and slice_year < 2011) or (src == "usa_npn" and slice_year < 2009):
             record_covered_range(
                 db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2, obs_count=0, status="exhausted"
             )
+            return
+
+        with cooldown_lock:
+            cd_until = source_cooldown_until.get(src, 0.0)
+        if time.monotonic() < cd_until:
             return
 
         gaps = subtract_covered_ranges(db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2)
@@ -409,7 +418,7 @@ def run_coordinated_sweep(
         inat = INatIngestor(db) if src == "inaturalist" else None
         seinet = SEINetIngestor(db) if src == "seinet" else None
         aim = BlmAimIngestor(db) if src == "blm_aim" else None
-        npn = UsaNpnIngestor(db) if src == "usa_npn" else None
+        npn = UsaNpnIngestor(db, timeout=20, max_retries=2) if src == "usa_npn" else None
 
         for gap_d1, gap_d2 in gaps:
             if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
@@ -526,20 +535,26 @@ def run_coordinated_sweep(
                             )
                 except Exception as exc:  # noqa: BLE001
                     consecutive_errors += 1
+                    max_err = 2 if src == "usa_npn" else 3
                     logger.warning(
-                        "[Cycle %d] %s error (%s %s..%s, attempt %d/5): %s",
-                        c_num, src, state or "US", gap_d1, gap_d2, consecutive_errors, exc,
+                        "[Cycle %d] %s error (%s %s..%s, attempt %d/%d): %s",
+                        c_num, src, state or "US", gap_d1, gap_d2, consecutive_errors, max_err, exc,
                     )
-                    if consecutive_errors >= 5:
+                    if consecutive_errors >= max_err:
+                        with cooldown_lock:
+                            source_cooldown_until[src] = time.monotonic() + 900.0
                         logger.warning(
-                            "[Coord %s %s %s..%s] Aborting slice after 5 consecutive errors to prevent stall.",
-                            src, state or "US", gap_d1, gap_d2,
+                            "[CircuitBreaker] %s failed %d consecutive times (%s %s..%s); "
+                            "cooling down for 15 min so other sources continue unobstructed.",
+                            src, consecutive_errors, state or "US", gap_d1, gap_d2,
                         )
-                        break
+                        return
                     stop_event.wait(timeout=3.0)
                     continue
 
                 consecutive_errors = 0
+                with cooldown_lock:
+                    source_cooldown_until.pop(src, None)
                 src_ingested_in_year += ing_obs
                 gap_obs += ing_obs
                 with counters_lock:
