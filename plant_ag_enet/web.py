@@ -143,6 +143,11 @@ _RE_INGEST_DETAIL = re.compile(
 _RE_NOTES = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Notes substrate: (\d+)/")
 _RE_PHOTOS = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Photo substrate \([^)]+\): (\d+)/")
 _RE_GNATSGO = re.compile(r"\[(?:Cycle \d+|Consumer:gNATSGO)\](?: gNATSGO:)? \+(\d+) enriched")
+_RE_GNATSGO_HYBRID = re.compile(r"\((\d+) cache,\s*(\d+) cog,\s*(\d+) sda_fallback")
+_RE_GNATSGO_LEGACY = re.compile(r"\((\d+) cache hits")
+_RE_LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b")
+_RE_PHOTOS_PAIR = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Photo substrate \([^)]+\): (\d+)/(\d+)")
+_RE_NOTES_PAIR = re.compile(r"\[(?:Cycle \d+|Consumer:ML)\] Notes substrate: (\d+)/(\d+)")
 _RE_RAIN = re.compile(
     r"\[(?:Cycle \d+|Consumer:Rainfall|Shutdown flush)\] Radar\+GridMET(?: batch)?(?: \(year=\d+\))?: \+(\d+) CONUS, \+(\d+) AK/HI/PR"
 )
@@ -192,6 +197,16 @@ def _downsample_series(points: list[dict[str, Any]], max_points: int = 120) -> l
     step = (len(points) - 1) / (max_points - 1)
     indices = sorted({round(i * step) for i in range(max_points - 1)} | {len(points) - 1})
     return [points[i] for i in indices]
+
+
+def _parse_log_epoch(line: str) -> float | None:
+    m = _RE_LOG_TS.match(line)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return None
 
 
 def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
@@ -251,8 +266,45 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
     cur_cycle = 0
     cur_ts = started_at_log or ""
     has_explicit_progress = False
+    raw_events: list[dict[str, Any]] = []
+    last_ts_by_lane: dict[str, float] = {}
+    start_epoch = _parse_log_epoch(run_lines[0]) if run_lines else None
+    last_epoch: float | None = start_epoch
+
+    def _push_event(
+        ts_val: float | None,
+        lane: str,
+        label: str,
+        detail: str,
+        *,
+        default_dur: float = 2.0,
+        max_dur: float = 12.0,
+        obs_cnt: int = 0,
+        source_tag: str = "",
+    ) -> None:
+        if ts_val is None:
+            return
+        prev = last_ts_by_lane.get(lane)
+        dur = default_dur
+        if prev is not None and 0.3 <= (ts_val - prev) <= max_dur:
+            dur = min(default_dur, max(0.8, ts_val - prev))
+        last_ts_by_lane[lane] = ts_val
+        raw_events.append(
+            {
+                "ts": round(ts_val, 3),
+                "dur": round(dur, 2),
+                "lane": lane,
+                "label": label,
+                "detail": detail,
+                "obs": obs_cnt,
+                "src": source_tag,
+            }
+        )
 
     for ln in run_lines:
+        ln_epoch = _parse_log_epoch(ln)
+        if ln_epoch is not None:
+            last_epoch = ln_epoch
         if m := _RE_CYCLE.match(ln):
             cur_ts = m.group(1)
             last_cycle_at = cur_ts
@@ -277,7 +329,8 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             srcs_lbl = " + ".join(src_pretty.get(s, s) for s in slice_srcs)
             active_data_label = f"{current_year} · {srcs_lbl}"
         elif m := _RE_INGEST_OBS.search(ln):
-            obs_added += int(m.group(1))
+            n_ing = int(m.group(1))
+            obs_added += n_ing
             md = _RE_INGEST_DETAIL.search(ln)
             if md:
                 last_source_tag = md.group(1)
@@ -291,6 +344,17 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                             break
                 yr_prefix = f"{current_year} · " if current_year else ""
                 active_data_label = f"{yr_prefix}{last_source_tag} ({detail_inner})" if detail_inner else f"{yr_prefix}{last_source_tag}"
+                lane_id = "inat" if last_source_tag == "iNat" else "other_src"
+                ev_lbl = f"+{n_ing}" if lane_id == "inat" else f"{last_source_tag} +{n_ing}"
+                _push_event(
+                    ln_epoch,
+                    lane_id,
+                    ev_lbl,
+                    f"{last_source_tag} ({detail_inner}): +{n_ing} obs",
+                    default_dur=2.6 if lane_id == "inat" else 2.2,
+                    obs_cnt=n_ing,
+                    source_tag=last_source_tag,
+                )
             if cur_cycle > 0 and not has_explicit_progress:
                 series_by_cycle[cur_cycle] = {
                     "cycle": cur_cycle,
@@ -299,23 +363,117 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
                     "new_species_added": new_species_added,
                 }
         elif m := _RE_NOTES.search(ln):
-            notes_classified += int(m.group(1))
+            n_notes = int(m.group(1))
+            notes_classified += n_notes
+            mp = _RE_NOTES_PAIR.search(ln)
+            tot_n = int(mp.group(2)) if mp else n_notes
+            _push_event(
+                ln_epoch,
+                "ml_notes",
+                f"Notes {n_notes}/{tot_n}",
+                f"Notes/Habitat ML classified {n_notes}/{tot_n} records",
+                default_dur=1.4,
+            )
         elif m := _RE_PHOTOS.search(ln):
-            photos_classified += int(m.group(1))
+            n_ph = int(m.group(1))
+            photos_classified += n_ph
+            mp = _RE_PHOTOS_PAIR.search(ln)
+            tot_p = int(mp.group(2)) if mp else n_ph
+            if tot_p > 0 and (n_ph > 0 or tot_p > 1):
+                est_dur = max(1.0, min(14.0, tot_p / 32.0))
+                _push_event(
+                    ln_epoch,
+                    "ml_gpu",
+                    f"CNN {n_ph}/{tot_p}",
+                    f"Photo Net + MPS GPU (ConvNeXt+DINOv2): {n_ph}/{tot_p} classified",
+                    default_dur=est_dur,
+                    max_dur=16.0,
+                )
         elif m := _RE_GNATSGO.search(ln):
-            gnatsgo_enriched += int(m.group(1))
+            n_soil = int(m.group(1))
+            gnatsgo_enriched += n_soil
+            mh = _RE_GNATSGO_HYBRID.search(ln)
+            if mh:
+                c_hit, cog_hit, sda_fb = int(mh.group(1)), int(mh.group(2)), int(mh.group(3))
+                if cog_hit > 0 or c_hit > 0:
+                    _push_event(
+                        ln_epoch,
+                        "gnatsgo_cog",
+                        f"COG {cog_hit}" if cog_hit > 0 else f"Cache {c_hit}",
+                        f"gNATSGO 10m COG/Cache: {cog_hit} COG interior, {c_hit} point-cache hits (+{n_soil} total)",
+                        default_dur=1.0,
+                    )
+                if sda_fb > 0:
+                    _push_event(
+                        ln_epoch,
+                        "gnatsgo_sda",
+                        f"SDA {sda_fb}",
+                        f"gNATSGO SDA Vector Fallback: {sda_fb} boundary/STATSGO2/retired points",
+                        default_dur=max(1.0, min(6.0, sda_fb / 18.0)),
+                    )
+            else:
+                ml = _RE_GNATSGO_LEGACY.search(ln)
+                c_hit = int(ml.group(1)) if ml else 0
+                uncached = max(0, n_soil - c_hit)
+                if c_hit > 0 and uncached == 0:
+                    _push_event(
+                        ln_epoch,
+                        "gnatsgo_cog",
+                        f"Cache {c_hit}",
+                        f"gNATSGO SQLite point cache: {c_hit}/{n_soil} hits",
+                        default_dur=0.8,
+                    )
+                else:
+                    if c_hit > 0:
+                        _push_event(
+                            ln_epoch,
+                            "gnatsgo_cog",
+                            f"Cache {c_hit}",
+                            f"gNATSGO point cache hits: {c_hit}",
+                            default_dur=0.8,
+                        )
+                    _push_event(
+                        ln_epoch,
+                        "gnatsgo_sda",
+                        f"SDA +{uncached or n_soil}",
+                        f"gNATSGO SDA batch: +{n_soil} enriched ({c_hit} cache hits, {uncached} SDA)",
+                        default_dur=max(1.2, min(6.0, (uncached or n_soil) / 30.0)),
+                    )
         elif m := _RE_RAIN.search(ln):
-            rainfall_enriched += int(m.group(1)) + int(m.group(2))
+            n_rain = int(m.group(1)) + int(m.group(2))
+            rainfall_enriched += n_rain
             if len(planned_regions) > 1:
                 active_region = ",".join(planned_regions)
             yr_prefix = f"{current_year} · " if current_year else ""
             active_data_label = f"{yr_prefix}Radar + GridMET Rainfall"
+            _push_event(
+                ln_epoch,
+                "rainfall",
+                f"Rain +{n_rain:,}",
+                f"Radar+GridMET batch ({yr_prefix.strip(' ·')}): +{m.group(1)} CONUS, +{m.group(2)} AK/HI/PR",
+                default_dur=4.5,
+                max_dur=18.0,
+            )
         elif m := _RE_PRUNE.search(ln):
             pruned_gb += float(m.group(3))
             active_data_label = f"Pruned {m.group(1)} Rasters ({m.group(3)} GB freed)"
+            _push_event(
+                ln_epoch,
+                "rainfall",
+                f"Prune {m.group(3)}GB",
+                f"Pruned year {m.group(1)} rasters: {m.group(2)} files, {m.group(3)} GB freed",
+                default_dur=2.0,
+            )
         elif m := _RE_STATS.search(ln):
             species_count = int(m.group(1))
             rain_pheno_rows = int(m.group(2))
+            _push_event(
+                ln_epoch,
+                "rainfall",
+                "Stats",
+                f"Species stats refreshed ({species_count:,} substrate rows, {rain_pheno_rows:,} rain×pheno rows)",
+                default_dur=3.5,
+            )
             if first_seen_species is None:
                 first_seen_species = species_count
             if not has_explicit_progress and first_seen_species is not None:
@@ -353,8 +511,36 @@ def _parse_run_metrics(lines: list[str]) -> dict[str, Any]:
             *_downsample_series(ordered_series, max_points=120),
         ]
 
+    now_epoch = time.time()
+    ref_end = now_epoch if (last_epoch is None or (now_epoch - last_epoch) < 600) else last_epoch
+    obs_60s = sum(int(e["obs"]) for e in raw_events if e["obs"] > 0 and (ref_end - e["ts"]) <= 60.0)
+    obs_5m = sum(int(e["obs"]) for e in raw_events if e["obs"] > 0 and (ref_end - e["ts"]) <= 300.0)
+    inat_5m = sum(
+        int(e["obs"])
+        for e in raw_events
+        if e["obs"] > 0 and e["src"] == "iNat" and (ref_end - e["ts"]) <= 300.0
+    )
+    run_span_s = max(1.0, (ref_end - start_epoch)) if start_epoch is not None else None
+    rates = {
+        "obs_per_s_60s": round(obs_60s / 60.0, 2),
+        "obs_per_s_5m": round(obs_5m / 300.0, 2),
+        "inat_per_s_5m": round(inat_5m / 300.0, 2),
+        "obs_per_s_run": round(obs_added / run_span_s, 2) if run_span_s is not None else None,
+        "obs_60s": obs_60s,
+        "obs_5m": obs_5m,
+        "inat_5m": inat_5m,
+    }
+    ev_ref = last_epoch if last_epoch is not None else now_epoch
+    recent_events = [
+        e for e in raw_events[-140:] if (ev_ref - e["ts"]) <= 180.0
+    ][-90:]
+
     return {
         "started_at_log": started_at_log,
+        "server_now_ts": round(now_epoch, 3),
+        "last_event_ts": round(last_epoch, 3) if last_epoch is not None else None,
+        "rates": rates,
+        "recent_events": recent_events,
         "planned_hours": planned_hours,
         "planned_regions": planned_regions,
         "planned_years": planned_years,
@@ -1881,6 +2067,13 @@ INDEX_HTML = """<!doctype html>
   .trait-item { background: #09120f; border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-size: 12px; }
   .trait-item .tlbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--muted); }
   .trait-item .tval { font-weight: 600; margin-top: 2px; color: var(--text); }
+  .hv-timing-wrap { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .hv-timing-hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .hv-rate-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .hv-rate-pill { background: #09120f; border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .hv-rate-pill b { color: #6ee7b7; }
+  .hv-timing-box { background: #070b09; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; overflow-x: auto; }
+  .hv-timing-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-top: 8px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -1999,7 +2192,10 @@ document.querySelectorAll('nav button').forEach(btn => {
     if (tab === 'taxa') loadTaxa();
     if (tab === 'observations') loadObservations();
     if (tab === 'outliers') loadOutliers();
-    if (tab === 'harvester') loadHarvester();
+    if (tab === 'harvester') {
+      loadHarvester();
+      if (HV_FILTER === 'coordinated') ensureCoordTimingLoop();
+    }
   });
 });
 
@@ -2902,6 +3098,204 @@ function setHarvesterFilter(key) {
     const panel = document.getElementById(`hv-panel-${s.key}`);
     if (panel) panel.style.display = (key === 'all' || key === s.key) ? '' : 'none';
   });
+  const tWrap = document.getElementById('hv-coord-timing-wrap');
+  if (tWrap) {
+    tWrap.style.display = (key === 'coordinated') ? '' : 'none';
+    if (key === 'coordinated') {
+      ensureCoordTimingLoop();
+      drawCoordTimingFrame();
+    }
+  }
+}
+
+const COORD_TIMING_LANES = [
+  { id: 'inat',        label: 'iNat Producer',        sub: '200 obs/req API',    color: '#38bdf8' },
+  { id: 'other_src',   label: 'SEINet / BLM / NPN',   sub: 'Multi-source fetch', color: '#818cf8' },
+  { id: 'ml_gpu',      label: 'ML Photo CNN (MPS)',   sub: 'Net + ConvNeXt+DINO',color: '#a78bfa' },
+  { id: 'ml_notes',    label: 'ML Notes / Habitat',   sub: 'BGE + TF-IDF NLP',   color: '#c084fc' },
+  { id: 'gnatsgo_cog', label: 'gNATSGO 10m COG',      sub: '3×3 interior / cache',color: '#34d399' },
+  { id: 'gnatsgo_sda', label: 'gNATSGO SDA Vector',   sub: 'Boundary / STATSGO2',color: '#fbbf24' },
+  { id: 'rainfall',    label: 'Radar + GridMET',      sub: 'Rain / Stats / Prune',color: '#2dd4bf' },
+];
+let COORD_TIMING_STATE = {
+  events: [],
+  rates: {},
+  serverNow: 0,
+  lastEventTs: 0,
+  fetchedAtPerf: 0,
+  running: false,
+  pinnedInfo: '',
+};
+let COORD_TIMING_RAF = null;
+let COORD_LAST_DRAW_MS = 0;
+
+function updateCoordTimingState(st) {
+  if (!st) return;
+  const m = st.metrics || {};
+  COORD_TIMING_STATE.events = m.recent_events || [];
+  COORD_TIMING_STATE.rates = m.rates || {};
+  COORD_TIMING_STATE.serverNow = m.server_now_ts || (Date.now() / 1000);
+  COORD_TIMING_STATE.lastEventTs = m.last_event_ts || COORD_TIMING_STATE.serverNow;
+  COORD_TIMING_STATE.fetchedAtPerf = performance.now();
+  COORD_TIMING_STATE.running = Boolean(st.running);
+
+  // Update empirical acquisition rate pills
+  const r = COORD_TIMING_STATE.rates;
+  const r60 = document.getElementById('hv-rate-60s');
+  const r5m = document.getElementById('hv-rate-5m');
+  const rRun = document.getElementById('hv-rate-run');
+  if (r60) r60.innerHTML = `60s Live: <b>${fmt(r.obs_per_s_60s ?? 0, 1)} obs/s</b> <span class="muted">(+${fmt(r.obs_60s ?? 0, 0)})</span>`;
+  if (r5m) {
+    const pm = (r.obs_per_s_5m || 0) * 60;
+    r5m.innerHTML = `5m Rolling: <b>${fmt(r.obs_per_s_5m ?? 0, 1)} obs/s</b> <span class="muted">(${fmt(pm, 0)}/min · iNat ${fmt(r.inat_per_s_5m ?? 0, 1)}/s)</span>`;
+  }
+  if (rRun) {
+    const hr = (r.obs_per_s_run || 0) * 3600;
+    rRun.innerHTML = `Run Avg: <b>${fmt(r.obs_per_s_run ?? 0, 1)} obs/s</b> <span class="muted">(${fmt(hr, 0)} obs/hr)</span>`;
+  }
+  const badge = document.getElementById('hv-timing-live-badge');
+  if (badge) {
+    badge.textContent = COORD_TIMING_STATE.running ? 'LIVE · 60s WINDOW' : 'LAST 60s TRACE';
+    badge.className = COORD_TIMING_STATE.running ? 'badge g-ORGN' : 'badge g-UNKN';
+  }
+  if (ACTIVE_TAB === 'harvester' && HV_FILTER === 'coordinated') {
+    ensureCoordTimingLoop();
+    drawCoordTimingFrame();
+  }
+}
+
+function pinCoordTimingInfo(msg) {
+  COORD_TIMING_STATE.pinnedInfo = msg;
+  const el = document.getElementById('hv-timing-inspector');
+  if (el) el.textContent = msg;
+}
+
+function drawCoordTimingFrame() {
+  const svg = document.getElementById('hv-coord-timing-svg');
+  if (!svg) return;
+  const st = COORD_TIMING_STATE;
+  const winSec = 60.0;
+  const elapsedSinceFetch = st.fetchedAtPerf ? Math.min(8.0, (performance.now() - st.fetchedAtPerf) / 1000.0) : 0.0;
+  const nowTs = st.running
+    ? (st.serverNow + elapsedSinceFetch)
+    : (st.lastEventTs || st.serverNow || (Date.now() / 1000));
+  const tMin = nowTs - winSec;
+
+  const W = 1040, padL = 178, padR = 20, padT = 24, rowH = 36;
+  const H = padT + COORD_TIMING_LANES.length * rowH + 14;
+  const plotW = W - padL - padR;
+  const xOf = t => padL + ((t - tMin) / winSec) * plotW;
+
+  const laneMap = {};
+  COORD_TIMING_LANES.forEach((l, i) => { laneMap[l.id] = { ...l, idx: i, hottestAge: 999 }; });
+
+  const visibleEvents = (st.events || []).filter(ev => ev.ts >= tMin - 15 && ev.ts <= nowTs + 2);
+  let latestEv = null;
+  for (const ev of visibleEvents) {
+    const lm = laneMap[ev.lane];
+    if (!lm) continue;
+    const age = Math.max(0, nowTs - ev.ts);
+    if (age < lm.hottestAge) lm.hottestAge = age;
+    if (!latestEv || ev.ts >= latestEv.ts) latestEv = ev;
+  }
+
+  let parts = [];
+  parts.push(`
+    <defs>
+      <filter id="hv-neon-glow" x="-30%" y="-40%" width="160%" height="180%">
+        <feGaussianBlur stdDeviation="3.8" result="blur" />
+        <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+      </filter>
+    </defs>
+  `);
+
+  // Shared X-axis grid (-60s ... NOW every 10s)
+  for (let dt = -60; dt <= 0; dt += 10) {
+    const x = xOf(nowTs + dt).toFixed(1);
+    const isNow = dt === 0;
+    parts.push(`<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + COORD_TIMING_LANES.length * rowH}" stroke="${isNow ? '#34d399' : '#1c2a25'}" stroke-width="${isNow ? '1.6' : '1'}" stroke-dasharray="${isNow ? '' : '3 3'}" />`);
+    parts.push(`<text x="${x}" y="15" text-anchor="${isNow ? 'end' : 'middle'}" fill="${isNow ? '#6ee7b7' : '#8ea398'}" font-size="11" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${isNow ? 'NOW' : dt + 's'}</text>`);
+  }
+
+  // Swimlanes + real-time active LED per lane
+  COORD_TIMING_LANES.forEach((lane, idx) => {
+    const lm = laneMap[lane.id];
+    const y = padT + idx * rowH;
+    const baseLineY = y + rowH - 7;
+    const hot = lm.hottestAge <= 4.0;
+    const warm = lm.hottestAge <= 10.0;
+    const ledOp = hot ? 1.0 : (warm ? 0.55 : 0.18);
+
+    parts.push(`<rect x="${padL}" y="${y}" width="${plotW}" height="${rowH}" fill="${idx % 2 === 0 ? '#0d1613' : 'transparent'}" />`);
+    parts.push(`<line x1="${padL}" y1="${y + rowH}" x2="${W - padR}" y2="${y + rowH}" stroke="#192521" stroke-width="0.8" />`);
+    // Logic-LOW baseline
+    parts.push(`<line x1="${padL}" y1="${baseLineY}" x2="${W - padR}" y2="${baseLineY}" stroke="#253630" stroke-width="1" />`);
+    // Active LED dot
+    parts.push(`<circle cx="14" cy="${y + rowH / 2}" r="${hot ? '5' : '3.8'}" fill="${lane.color}" opacity="${ledOp.toFixed(2)}" ${hot ? 'filter="url(#hv-neon-glow)"' : ''} />`);
+    parts.push(`<text x="26" y="${y + 16}" fill="${hot ? '#ffffff' : '#d5e4dc'}" font-size="12" font-weight="${hot ? '700' : '600'}">${esc(lane.label)}</text>`);
+    parts.push(`<text x="26" y="${y + 29}" fill="#8ea398" font-size="10">${esc(lane.sub)}</text>`);
+  });
+
+  // Event pulse blocks: light up bright on arrival, smoothly dim over ~12s as they scroll left!
+  for (const ev of visibleEvents) {
+    const lm = laneMap[ev.lane];
+    if (!lm) continue;
+    const tEnd = Math.min(nowTs, ev.ts);
+    const tStart = Math.max(tMin, tEnd - Math.max(0.8, ev.dur || 1.8));
+    if (tEnd <= tMin) continue;
+
+    const x1 = xOf(tStart);
+    const x2 = xOf(tEnd);
+    const bw = Math.max(7, x2 - x1);
+    const y = padT + lm.idx * rowH + 6;
+    const h = rowH - 13;
+
+    const age = Math.max(0, nowTs - ev.ts);
+    // Bright glow for first 3.5s, exponential smooth dim down to 0.28 historical trace
+    const glow = age <= 3.5 ? 1.0 : Math.exp(-(age - 3.5) / 5.0);
+    const fillOp = (0.26 + 0.72 * glow).toFixed(2);
+    const strokeCol = glow > 0.55 ? '#ffffff' : lm.color;
+    const strokeW = (0.8 + 1.1 * glow).toFixed(1);
+    const useFilter = glow > 0.48 ? 'filter="url(#hv-neon-glow)"' : '';
+    const safeDetail = esc(`${ev.detail} (${age.toFixed(1)}s ago)`).replace(/'/g, '&#39;');
+    const showLbl = bw >= 42;
+
+    parts.push(`
+      <g style="cursor:pointer" onmouseenter="pinCoordTimingInfo('${safeDetail}')" onclick="pinCoordTimingInfo('${safeDetail}')">
+        <rect x="${x1.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4"
+              fill="${lm.color}" fill-opacity="${fillOp}" stroke="${strokeCol}" stroke-width="${strokeW}" ${useFilter} />
+        ${showLbl ? `<text x="${(x1 + bw / 2).toFixed(1)}" y="${y + h / 2 + 4}" text-anchor="middle" fill="${glow > 0.35 ? '#06100c' : '#e6efe9'}" font-size="11" font-weight="700" pointer-events="none">${esc(ev.label)}</text>` : ''}
+      </g>
+    `);
+  }
+
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.innerHTML = parts.join('');
+
+  if (!st.pinnedInfo) {
+    const insp = document.getElementById('hv-timing-inspector');
+    if (insp) {
+      insp.textContent = latestEv
+        ? `Latest: ${latestEv.detail} (${Math.max(0, nowTs - latestEv.ts).toFixed(1)}s ago)`
+        : 'Waiting for Coordinated harvester events...';
+    }
+  }
+}
+
+function ensureCoordTimingLoop() {
+  if (COORD_TIMING_RAF !== null) return;
+  const tick = (nowMs) => {
+    if (ACTIVE_TAB !== 'harvester' || HV_FILTER !== 'coordinated') {
+      COORD_TIMING_RAF = null;
+      return;
+    }
+    if (nowMs - COORD_LAST_DRAW_MS >= 65) { // ~15 fps smooth glow/dim & scrolling playhead
+      COORD_LAST_DRAW_MS = nowMs;
+      drawCoordTimingFrame();
+    }
+    COORD_TIMING_RAF = requestAnimationFrame(tick);
+  };
+  COORD_TIMING_RAF = requestAnimationFrame(tick);
 }
 
 function harvesterFieldsHtml(s) {
@@ -3049,6 +3443,28 @@ function initHarvesterDom() {
             <div id="hv-${s.key}-map" class="hv-map-box"></div>
           </div>
         </div>
+        ${s.isCoordinated ? `
+          <div id="hv-coord-timing-wrap" class="hv-timing-wrap" style="display:none">
+            <div class="hv-timing-hdr">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <h4 style="margin:0;font-size:14px">Real-Time Pipeline Timing Diagram</h4>
+                <span id="hv-timing-live-badge" class="badge g-UNKN">IDLE</span>
+                <span class="muted" style="font-size:11px">Blocks light up on arrival &amp; dim as they scroll left across the 60s timeline</span>
+              </div>
+              <div class="hv-rate-strip">
+                <span id="hv-rate-60s" class="hv-rate-pill">60s Live: <b>0.0 obs/s</b></span>
+                <span id="hv-rate-5m" class="hv-rate-pill">5m Rolling: <b>0.0 obs/s</b></span>
+                <span id="hv-rate-run" class="hv-rate-pill">Run Avg: <b>0.0 obs/s</b></span>
+              </div>
+            </div>
+            <div class="hv-timing-box">
+              <svg id="hv-coord-timing-svg" viewBox="0 0 1040 290" style="width:100%;min-width:740px;height:auto;display:block;user-select:none"></svg>
+            </div>
+            <div class="hv-timing-foot">
+              <div id="hv-timing-inspector" class="muted" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">Waiting for Coordinated harvester events...</div>
+              <button class="close-btn" style="padding:3px 9px;font-size:11px" onclick="COORD_TIMING_STATE.pinnedInfo='';drawCoordTimingFrame()">Follow Latest</button>
+            </div>
+          </div>` : ''}
       </div>
     `).join('')}`;
 
@@ -3165,6 +3581,7 @@ function renderOneHarvester(srcKey, st) {
 
   const mapEl = document.getElementById(`hv-${srcKey}-map`);
   if (mapEl) mapEl.innerHTML = renderHarvestMap(srcKey, st);
+  if (srcKey === 'coordinated') updateCoordTimingState(st);
 }
 
 function renderAllHarvesters(allPayload) {

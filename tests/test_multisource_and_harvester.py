@@ -720,6 +720,19 @@ def test_coordinated_pruning_command_and_metrics(tmp_path: Path) -> None:
     assert m["rainfall_enriched"] == 520
     assert m["pruned_gb"] == 2.45
     assert len(m["series"]) == 2
+    assert "rates" in m and m["rates"]["obs_per_s_run"] is not None
+    assert any(ev["lane"] == "inat" and ev["obs"] == 200 for ev in m["recent_events"])
+    assert any(ev["lane"] == "rainfall" for ev in m["recent_events"])
+
+    # Verify hybrid gNATSGO COG/SDA log line splits into gnatsgo_cog and gnatsgo_sda lanes
+    mh = _parse_run_metrics(
+        [
+            "2026-12-20 11:50:00 [INFO] Starting overnight batch runner (mode=coordinated, source=coordinated, pid=99, hours=10.00, regions=CO, years=2024..2024, sources=inaturalist, baseline_species=1000)",
+            "2026-12-20 11:50:05 [INFO] [Consumer:gNATSGO] +200 enriched (20 cache, 140 cog, 40 sda_fallback, 0 no_cov, 0 errors)",
+        ]
+    )
+    lanes_h = {ev["lane"] for ev in mh["recent_events"]}
+    assert {"gnatsgo_cog", "gnatsgo_sda"}.issubset(lanes_h)
 
 
 def test_outlier_detection_review_and_http_api(tmp_path: Path) -> None:
