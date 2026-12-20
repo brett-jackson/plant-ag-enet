@@ -67,7 +67,7 @@ def _select_device(torch_mod: Any) -> Any:
 class _BackboneExtractor:
     """Frozen pretrained feature extractor (ConvNeXt-Small, optionally + DINOv2-Base)."""
 
-    def __init__(self, backbone: str = "convnext") -> None:
+    def __init__(self, backbone: str = "convnext", *, use_fp16: bool | None = None) -> None:
         if backbone not in SUPPORTED_BACKBONES:
             raise ValueError(f"Unsupported backbone '{backbone}'. Choose from {SUPPORTED_BACKBONES}")
         torch, _Image, _joblib, _LR, normalize = _require_cnn_deps()
@@ -77,6 +77,10 @@ class _BackboneExtractor:
         self._torch = torch
         self._normalize = normalize
         self.device = _select_device(torch)
+        self.use_fp16 = (
+            self.device.type in ("mps", "cuda") if use_fp16 is None else bool(use_fp16)
+        )
+        self._dtype = torch.float16 if self.use_fp16 else torch.float32
 
         # Always load ConvNeXt-Small (768-d)
         weights = models.ConvNeXt_Small_Weights.DEFAULT
@@ -84,6 +88,8 @@ class _BackboneExtractor:
         cnn = models.convnext_small(weights=weights)
         cnn.classifier = torch.nn.Sequential(cnn.classifier[0], cnn.classifier[1])
         self._cnn = cnn.eval().to(self.device)
+        if self.use_fp16:
+            self._cnn = self._cnn.half()
 
         # Optionally load DINOv2-Base (768-d) for sharper visibility & calibration
         self._dino_proc = None
@@ -93,6 +99,8 @@ class _BackboneExtractor:
 
             self._dino_proc = AutoImageProcessor.from_pretrained("facebook/dinov2-base")
             self._dino_model = AutoModel.from_pretrained("facebook/dinov2-base").eval().to(self.device)
+            if self.use_fp16:
+                self._dino_model = self._dino_model.half()
 
     def embed_pil_images(
         self,
@@ -112,23 +120,29 @@ class _BackboneExtractor:
         with torch.no_grad():
             for i in range(0, len(images), batch_size):
                 batch = torch.stack([self._cnn_tf(img) for img in images[i : i + batch_size]]).to(
-                    self.device
+                    self.device, dtype=self._dtype
                 )
-                cnn_chunks.append(self._cnn(batch).cpu().numpy())
+                cnn_chunks.append(self._cnn(batch).float().cpu().numpy())
         cnn_emb = self._normalize(np.vstack(cnn_chunks).astype(np.float32))
 
         if self._dino_model is None or self._dino_proc is None:
             return (cnn_emb, cnn_emb)
 
         dino_chunks: list[np.ndarray] = []
-        dino_bs = min(16, batch_size)
+        dino_bs = min(32 if self.use_fp16 else 16, batch_size)
         with torch.no_grad():
             for i in range(0, len(images), dino_bs):
-                inp = self._dino_proc(images=images[i : i + dino_bs], return_tensors="pt").to(
-                    self.device
-                )
+                inp = self._dino_proc(images=images[i : i + dino_bs], return_tensors="pt")
+                inp = {
+                    k: (
+                        v.to(self.device, dtype=self._dtype)
+                        if v.is_floating_point()
+                        else v.to(self.device)
+                    )
+                    for k, v in inp.items()
+                }
                 out = self._dino_model(**inp).last_hidden_state[:, 0]
-                dino_chunks.append(out.cpu().numpy())
+                dino_chunks.append(out.float().cpu().numpy())
         dino_emb = self._normalize(np.vstack(dino_chunks).astype(np.float32))
         concat_emb = np.hstack([cnn_emb, dino_emb])
         return (concat_emb, cnn_emb)
@@ -396,7 +410,12 @@ def train_cnn_classifier(
 class ConvNeXtSubstrateClassifier(BasePhotoSubstrateClassifier):
     """Pluggable two-head ConvNeXt (+ optional DINOv2) substrate classifier."""
 
-    def __init__(self, model_path: str | Path = DEFAULT_CNN_MODEL_PATH) -> None:
+    def __init__(
+        self,
+        model_path: str | Path = DEFAULT_CNN_MODEL_PATH,
+        *,
+        use_fp16: bool | None = None,
+    ) -> None:
         _torch, _Image, joblib, _LR, _norm = _require_cnn_deps()
         p = Path(model_path)
         if not p.exists():
@@ -410,7 +429,7 @@ class ConvNeXtSubstrateClassifier(BasePhotoSubstrateClassifier):
         self.vis_threshold: float = float(art.get("vis_threshold", 0.50))
         self._clf_vis = art["clf_vis"]
         self._clf_sub = art["clf_sub"]
-        self._extractor = _BackboneExtractor(backbone=self.backbone)
+        self._extractor = _BackboneExtractor(backbone=self.backbone, use_fp16=use_fp16)
         self.model_name = f"cnn:{self.backbone}"
 
     def predict_pil_batch(self, images: list[Any], *, batch_size: int = 32) -> list[SubstrateClassification]:
@@ -491,10 +510,10 @@ def classify_photos_cnn_batch(
     limit: int = 5000,
     first_photo_only: bool = True,
     reclassify: bool = False,
-    download_workers: int = 12,
+    download_workers: int = 24,
     gpu_batch_size: int = 32,
 ) -> tuple[int, int]:
-    """High-throughput batched photo classification (parallel HTTP fetch + GPU batching)."""
+    """High-throughput batched photo classification (double-buffered HTTP prefetch + MPS/GPU fp16)."""
     idx_filter = "AND p.photo_index = 0" if first_photo_only else ""
     reclass_filter = "" if reclassify else """
         AND NOT EXISTS (
@@ -520,14 +539,29 @@ def classify_photos_cnn_batch(
         ).fetchall()
 
     attempted = len(rows)
-    succeeded = 0
-    chunk_size = max(gpu_batch_size * 4, 128)
+    if not rows:
+        return (0, 0)
 
-    with ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
-        for start in range(0, len(rows), chunk_size):
-            chunk = rows[start : start + chunk_size]
-            urls = [r["photo_url"] for r in chunk]
-            fetched = list(pool.map(_fetch_pil_image, urls))
+    succeeded = 0
+    # 64-photo chunks give crisp double-buffering overlap even on 200-obs batches
+    chunk_size = max(gpu_batch_size * 2, 64)
+    chunks = [rows[start : start + chunk_size] for start in range(0, len(rows), chunk_size)]
+
+    def _download_chunk(chunk_rows: list[Any], pool: ThreadPoolExecutor) -> list[tuple[Any | None, str | None]]:
+        urls = [r["photo_url"] for r in chunk_rows]
+        return list(pool.map(_fetch_pil_image, urls))
+
+    with (
+        ThreadPoolExecutor(max_workers=max(1, download_workers)) as dl_pool,
+        ThreadPoolExecutor(max_workers=1) as prefetch_coord,
+    ):
+        next_future = prefetch_coord.submit(_download_chunk, chunks[0], dl_pool)
+
+        for idx, chunk in enumerate(chunks):
+            fetched = next_future.result()
+            # Immediately kick off chunk N+1 downloads while MPS GPU + SQLite process chunk N
+            if idx + 1 < len(chunks):
+                next_future = prefetch_coord.submit(_download_chunk, chunks[idx + 1], dl_pool)
 
             valid_pairs = [(r, im) for r, (im, _err) in zip(chunk, fetched) if im is not None]
             perm_failed = [(r, err) for r, (im, err) in zip(chunk, fetched) if im is None and err is not None]
