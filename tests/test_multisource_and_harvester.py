@@ -67,6 +67,32 @@ def test_aim_field_substrate_inference() -> None:
     assert conf >= 0.7
     assert "rock=42.0%" in evidence
 
+    # Arid sagebrush plot with herbaceous litter & 0% duff must NOT become forest DUFF
+    arid = infer_aim_field_substrate(
+        {
+            "AH_RockCover": 5.3,
+            "BareSoilCover": 20.7,
+            "AH_TotalLitterCover": 67.3,
+            "AH_DuffCover": 0.0,
+            "EcolSiteName": "Upland Loam (Wyoming Big Sagebrush)",
+        }
+    )
+    assert arid is not None
+    assert arid[0] == SubstrateCode.LOAM
+
+    # True measured forest duff stays DUFF
+    forest = infer_aim_field_substrate(
+        {
+            "AH_RockCover": 4.0,
+            "BareSoilCover": 2.0,
+            "AH_TotalLitterCover": 60.0,
+            "AH_DuffCover": 32.0,
+            "EcolSiteName": "Dry Ponderosa Pine Woodland",
+        }
+    )
+    assert forest is not None
+    assert forest[0] == SubstrateCode.DUFF
+
 
 def test_seinet_blm_aim_and_usa_npn_ingestors(tmp_path: Path) -> None:
     db = Database(tmp_path / "multi.db")

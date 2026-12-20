@@ -135,6 +135,7 @@ def compute_outliers(
             FROM observations o
             LEFT JOIN species sp ON sp.usda_symbol = o.species_symbol
             WHERE o.species_symbol IS NOT NULL AND o.species_symbol != ''
+              AND COALESCE(sp.taxon_rank, 'species') != 'genus'
             GROUP BY o.species_symbol
             HAVING n_locs >= ?
             """,

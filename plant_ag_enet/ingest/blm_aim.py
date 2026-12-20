@@ -49,6 +49,11 @@ _ECOSITE_SAND_RE = re.compile(r"\b(sand|sandy|dune|blowout)\b", re.IGNORECASE)
 _ECOSITE_CLAY_RE = re.compile(r"\b(clay|clayey|shale|adobe|gumbo|vertisol)\b", re.IGNORECASE)
 _ECOSITE_SILT_RE = re.compile(r"\b(silt|silty|loess)\b", re.IGNORECASE)
 _ECOSITE_WETL_RE = re.compile(r"\b(wetland|riparian|meadow|marsh|playa|floodplain|bottomland|swale|seep|spring)\b", re.IGNORECASE)
+_ECOSITE_FOREST_RE = re.compile(r"\b(pine|spruce|fir|forest|woodland|aspen|conifer|timber|hemlock|cedar)\b", re.IGNORECASE)
+_AIM_EVIDENCE_RE = re.compile(
+    r"rock=([0-9.]+)%, bare_soil=([0-9.]+)%, litter=([0-9.]+)%, "
+    r"duff=([0-9.]+)%, moss=([0-9.]+)%, biocrust=([0-9.]+)%, water=([0-9.]+)%(?:\s*\|\s*EcolSite=(.*))?"
+)
 
 
 def _epoch_ms_to_iso(val: Any) -> tuple[str | None, int | None]:
@@ -93,7 +98,7 @@ def infer_aim_field_substrate(
     if water >= 15.0 or (_ECOSITE_WETL_RE.search(ecosite) and water >= 2.0):
         candidates.append((water + 25.0, SubstrateCode.AQTQ if water >= 50.0 else SubstrateCode.WETB))
 
-    if rock >= 12.0:
+    if rock >= 12.0 or (rock >= 8.0 and _ECOSITE_ROCK_GRAV_RE.search(ecosite)):
         if _ECOSITE_ROCK_CRAG_RE.search(ecosite):
             r_code = SubstrateCode.CRAG
         elif _ECOSITE_ROCK_TALU_RE.search(ecosite):
@@ -101,30 +106,38 @@ def infer_aim_field_substrate(
         elif _ECOSITE_ROCK_GRAV_RE.search(ecosite):
             r_code = SubstrateCode.GRAV
         else:
-            r_code = SubstrateCode.GRAV if rock < 45.0 else SubstrateCode.TALU
-        candidates.append((rock * 1.15, r_code))
+            r_code = SubstrateCode.GRAV if rock < 40.0 else SubstrateCode.TALU
+        candidates.append((rock * 1.25, r_code))
 
-    if moss >= 15.0:
-        candidates.append((moss * 1.1, SubstrateCode.MOSS))
+    if moss >= 20.0:
+        candidates.append((moss * 1.15, SubstrateCode.MOSS))
 
-    org_cover = duff + litter * 0.65
-    if org_cover >= 25.0:
-        candidates.append((org_cover, SubstrateCode.DUFF))
+    # True DUFF requires measured AH_DuffCover or forested/woodland litter — not arid grass/sagebrush litter
+    is_forest_site = bool(_ECOSITE_FOREST_RE.search(ecosite))
+    if duff >= 15.0:
+        candidates.append((duff * 1.35 + litter * 0.25, SubstrateCode.DUFF))
+    elif is_forest_site and duff >= 5.0 and litter >= 45.0:
+        candidates.append((duff * 1.2 + litter * 0.45, SubstrateCode.DUFF))
+    elif is_forest_site and litter >= 70.0 and rock < 20.0 and bare < 15.0:
+        candidates.append((litter * 0.55, SubstrateCode.DUFF))
 
-    if bare >= 10.0 or not candidates:
-        if _ECOSITE_CALC_RE.search(ecosite):
-            s_code = SubstrateCode.CALC
-        elif _ECOSITE_SAND_RE.search(ecosite):
-            s_code = SubstrateCode.SAND
-        elif _ECOSITE_CLAY_RE.search(ecosite):
-            s_code = SubstrateCode.CLAY
-        elif _ECOSITE_SILT_RE.search(ecosite):
-            s_code = SubstrateCode.SILT
-        elif _ECOSITE_WETL_RE.search(ecosite):
-            s_code = SubstrateCode.WETB
-        else:
-            s_code = SubstrateCode.LOAM
-        candidates.append((bare if bare >= 10.0 else 5.0, s_code))
+    if _ECOSITE_CALC_RE.search(ecosite):
+        s_code = SubstrateCode.CALC
+    elif _ECOSITE_SAND_RE.search(ecosite):
+        s_code = SubstrateCode.SAND
+    elif _ECOSITE_CLAY_RE.search(ecosite):
+        s_code = SubstrateCode.CLAY
+    elif _ECOSITE_SILT_RE.search(ecosite):
+        s_code = SubstrateCode.SILT
+    elif _ECOSITE_WETL_RE.search(ecosite):
+        s_code = SubstrateCode.WETB
+    else:
+        s_code = SubstrateCode.LOAM
+
+    mineral_remainder = max(0.0, 100.0 - rock - water - duff - moss)
+    soil_score = max(bare, mineral_remainder * 0.55)
+    if bare >= 5.0 or soil_score >= 15.0 or not candidates:
+        candidates.append((max(soil_score, 5.0), s_code))
 
     if not candidates:
         return None
@@ -140,6 +153,57 @@ def infer_aim_field_substrate(
     top_score = candidates[0][0]
     conf = min(0.95, max(0.65, 0.65 + (top_score / 120.0)))
     return (primary, secondary, round(conf, 3), evidence)
+
+
+def reclassify_aim_field_substrates(db: Database) -> dict[str, int]:
+    """Re-apply `infer_aim_field_substrate` across all existing `field_measured` rows using stored LPI evidence."""
+    db.init_db()
+    now = utc_now_iso()
+    updated = 0
+    total = 0
+    with db.session() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, substrate_code, secondary_code, evidence_text
+            FROM observation_substrates
+            WHERE source = 'field_measured' AND evidence_text IS NOT NULL
+            """
+        ).fetchall()
+        updates: list[tuple[Any, ...]] = []
+        for r in rows:
+            total += 1
+            m = _AIM_EVIDENCE_RE.search(r["evidence_text"])
+            if not m:
+                continue
+            attrs = {
+                "AH_RockCover": float(m.group(1)),
+                "BareSoilCover": float(m.group(2)),
+                "AH_TotalLitterCover": float(m.group(3)),
+                "AH_DuffCover": float(m.group(4)),
+                "AH_MossCover": float(m.group(5)),
+                "AH_BiocrustCover": float(m.group(6)),
+                "AH_WaterCover": float(m.group(7)),
+                "EcolSiteName": (m.group(8) or "").strip(),
+            }
+            inf = infer_aim_field_substrate(attrs)
+            if not inf:
+                continue
+            pri, sec, conf, _ = inf
+            sec_val = sec.value if sec else None
+            if pri.value != r["substrate_code"] or sec_val != r["secondary_code"]:
+                updates.append((pri.value, pri.group.value, sec_val, conf, now, int(r["id"])))
+        if updates:
+            conn.executemany(
+                """
+                UPDATE observation_substrates
+                SET substrate_code = ?, substrate_group = ?, secondary_code = ?,
+                    confidence = ?, classified_at = ?
+                WHERE id = ?
+                """,
+                updates,
+            )
+            updated = len(updates)
+    return {"total": total, "updated": updated}
 
 
 class BlmAimIngestor:

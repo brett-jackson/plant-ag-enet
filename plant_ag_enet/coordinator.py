@@ -377,12 +377,20 @@ def run_coordinated_sweep(
             logger.warning("[Cycle %d] Progress metric error: %s", cycle_num, exc)
 
     def _harvest_one_source_slice(src: str, state: str | None, yr_d1: str, yr_d2: str) -> None:
+        slice_year = int(yr_d1[:4])
         scope = make_scope_key(
             src,
             state=state,
             phenology_only=phenology_only if src == "inaturalist" else False,
             seinet_collid=seinet_collid if src == "seinet" else None,
         )
+        # BLM AIM Terrestrial plots launched in 2011; skip pre-2011 cleanly without wasted API calls
+        if src == "blm_aim" and slice_year < 2011:
+            record_covered_range(
+                db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2, obs_count=0, status="exhausted"
+            )
+            return
+
         gaps = subtract_covered_ranges(db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2)
         if not gaps:
             logger.info("[Coord %s %s %s..%s] Already covered in DB — skipping.", src, state or "US", yr_d1, yr_d2)
@@ -404,6 +412,8 @@ def run_coordinated_sweep(
 
             npn_cur = date.fromisoformat(gap_d1) if src == "usa_npn" else None
             npn_end = date.fromisoformat(gap_d2) if src == "usa_npn" else None
+            # Adaptive USA-NPN window: full year pre-2009 (sparse historical data), 30d per-state 2009+, 7d nationwide
+            npn_step_days = 365 if slice_year < 2009 else (30 if state else 7)
             gap_obs = 0
 
             while not stop_event.is_set():
@@ -479,7 +489,7 @@ def run_coordinated_sweep(
                             exhausted = True
                         else:
                             w_start = npn_cur
-                            w_end = min(npn_end, w_start + timedelta(days=6))
+                            w_end = min(npn_end, w_start + timedelta(days=npn_step_days - 1))
                             r_n = npn.ingest_range(
                                 d1=w_start.isoformat(),
                                 d2=w_end.isoformat(),
@@ -487,6 +497,10 @@ def run_coordinated_sweep(
                                 max_observations=max(1, min(500, rem)),
                             )
                             ing_obs = r_n.observations_stored
+                            if ing_obs == 0 and state and slice_year >= 2009:
+                                npn_step_days = min(60, npn_step_days * 2)
+                            elif ing_obs >= 200 and state and slice_year >= 2009:
+                                npn_step_days = max(14, npn_step_days // 2)
                             record_covered_range(
                                 db,
                                 data_source=src,
