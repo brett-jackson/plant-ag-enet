@@ -30,6 +30,22 @@ def _to_float(val: Any) -> float | None:
         return None
 
 
+_MINERAL_HORIZON_ORDER_SQL = """
+CASE
+    WHEN COALESCE(c.taxorder, '') = 'Histosols' THEN 0
+    WHEN (ch.hzname IS NULL OR UPPER(LTRIM(ch.hzname)) NOT LIKE 'O%')
+         AND COALESCE(ch.om_r, 0) < 30
+         AND (ch.sandtotal_r IS NOT NULL OR ch.claytotal_r IS NOT NULL)
+         THEN 0
+    WHEN (ch.hzname IS NULL OR UPPER(LTRIM(ch.hzname)) NOT LIKE 'O%')
+         AND COALESCE(ch.om_r, 0) < 30
+         THEN 1
+    ELSE 2
+END ASC,
+ch.hzdept_r ASC
+""".strip()
+
+
 def build_sda_point_sql(lon: float, lat: float) -> str:
     """Build an NRCS SDA SQL query retrieving dominant component + surface horizon at (lon, lat)."""
     return f"""
@@ -77,7 +93,7 @@ INNER JOIN mapunit m ON m.mukey = k.mukey
 LEFT JOIN muaggatt mu ON mu.mukey = m.mukey
 LEFT JOIN component c ON c.mukey = m.mukey AND c.majcompflag = 'Yes'
 LEFT JOIN chorizon ch ON ch.cokey = c.cokey
-ORDER BY c.comppct_r DESC, ch.hzdept_r ASC
+ORDER BY c.comppct_r DESC, {_MINERAL_HORIZON_ORDER_SQL}
 """.strip()
 
 
@@ -127,7 +143,7 @@ WITH ranked AS (
         ch.claytotal_r,
         ch.om_r,
         ch.ph1to1h2o_r,
-        ROW_NUMBER() OVER (PARTITION BY m.mukey ORDER BY c.comppct_r DESC, ch.hzdept_r ASC) AS rn
+        ROW_NUMBER() OVER (PARTITION BY m.mukey ORDER BY c.comppct_r DESC, {_MINERAL_HORIZON_ORDER_SQL}) AS rn
     FROM mapunit m
     LEFT JOIN muaggatt mu ON mu.mukey = m.mukey
     LEFT JOIN component c ON c.mukey = m.mukey AND c.majcompflag = 'Yes'
@@ -275,6 +291,19 @@ class GnatsgoEnricher:
         if not table or len(table) < 2:
             return None
         return _parse_soil_row(table[0], table[1])
+
+    def fetch_mapunits_batch(self, mukeys: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch dominant component + mineral surface horizon attributes for a batch of mukeys."""
+        out: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(mukeys), 50):
+            chunk = mukeys[i : i + 50]
+            mu_table = self._post_sda(build_sda_mapunits_batch_sql(chunk))
+            if mu_table and len(mu_table) >= 2:
+                headers = mu_table[0]
+                for vals in mu_table[1:]:
+                    parsed = _parse_soil_row(headers, vals)
+                    out[parsed["mukey"]] = parsed
+        return out
 
     def query_points_batch(
         self,
@@ -545,3 +574,135 @@ class GnatsgoEnricher:
             no_coverage=no_coverage,
             errors=errors,
         )
+
+    def refresh_o_horizon_mapunits(
+        self,
+        *,
+        chunk_size: int = 80,
+        re_infer_substrates: bool = True,
+    ) -> dict[str, int]:
+        """Re-fetch cached non-Histosol O-horizon mapunits using mineral surface horizon selection."""
+        self.db.init_db()
+        with self.db.session() as conn:
+            target_mukeys = [
+                str(r["mukey"])
+                for r in conn.execute(
+                    """
+                    SELECT mukey
+                    FROM gnatsgo_mapunits
+                    WHERE COALESCE(taxorder, '') != 'Histosols'
+                      AND (
+                          organic_matter_pct >= 30.0
+                          OR LOWER(COALESCE(texture_desc, '')) LIKE '%decomposed plant material%'
+                      )
+                    ORDER BY mukey
+                    """
+                ).fetchall()
+            ]
+        if not target_mukeys:
+            return {"candidates": 0, "updated_mapunits": 0, "updated_substrates": 0, "errors": 0}
+
+        updated_soils: dict[str, dict[str, Any]] = {}
+        errors = 0
+        for start in range(0, len(target_mukeys), max(1, chunk_size)):
+            batch = target_mukeys[start : start + max(1, chunk_size)]
+            try:
+                fetched = self.fetch_mapunits_batch(batch)
+                updated_soils.update(fetched)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed refreshing O-horizon mukey chunk (%d..%d): %s", start, start + len(batch), exc)
+                errors += len(batch)
+
+        now = utc_now_iso()
+        updated_sub = 0
+        with self.db.session() as conn:
+            if updated_soils:
+                conn.executemany(
+                    """
+                    INSERT INTO gnatsgo_mapunits (
+                        mukey, musym, muname, compname, comppct_r,
+                        taxorder, taxsuborder, taxgrtgroup, taxclname, geomdesc,
+                        pmkind, pmorigin, drclassdcd, hydgrpdcd, flodfreqdcd,
+                        pondfreqprs, slope_pct, aws_0_25cm, aws_0_100cm,
+                        bedrock_depth_cm, water_table_depth_cm, texture_desc,
+                        sand_pct, silt_pct, clay_pct, organic_matter_pct,
+                        ph_h2o, rock_frag_vol_pct, fetched_at
+                    )
+                    VALUES (
+                        :mukey, :musym, :muname, :compname, :comppct_r,
+                        :taxorder, :taxsuborder, :taxgrtgroup, :taxclname, :geomdesc,
+                        :pmkind, :pmorigin, :drclassdcd, :hydgrpdcd, :flodfreqdcd,
+                        :pondfreqprs, :slope_pct, :aws_0_25cm, :aws_0_100cm,
+                        :bedrock_depth_cm, :water_table_depth_cm, :texture_desc,
+                        :sand_pct, :silt_pct, :clay_pct, :organic_matter_pct,
+                        :ph_h2o, :rock_frag_vol_pct, :fetched_at
+                    )
+                    ON CONFLICT(mukey) DO UPDATE SET
+                        muname = excluded.muname,
+                        compname = excluded.compname,
+                        taxorder = excluded.taxorder,
+                        texture_desc = excluded.texture_desc,
+                        sand_pct = excluded.sand_pct,
+                        silt_pct = excluded.silt_pct,
+                        clay_pct = excluded.clay_pct,
+                        organic_matter_pct = excluded.organic_matter_pct,
+                        ph_h2o = excluded.ph_h2o,
+                        rock_frag_vol_pct = excluded.rock_frag_vol_pct,
+                        fetched_at = excluded.fetched_at
+                    """,
+                    [{**s, "fetched_at": now} for s in updated_soils.values()],
+                )
+
+            if re_infer_substrates and updated_soils:
+                mu_keys = list(updated_soils.keys())
+                sub_rows: list[tuple[Any, ...]] = []
+                for i in range(0, len(mu_keys), 500):
+                    chunk = mu_keys[i : i + 500]
+                    qm = ",".join("?" for _ in chunk)
+                    obs_rows = conn.execute(
+                        f"SELECT inat_id, mukey FROM observation_gnatsgo WHERE status = 'ok' AND mukey IN ({qm})",
+                        chunk,
+                    ).fetchall()
+                    for r in obs_rows:
+                        soil = updated_soils.get(str(r["mukey"]))
+                        if soil is None:
+                            continue
+                        inf = infer_substrate_from_gnatsgo(soil)
+                        sub_rows.append(
+                            (
+                                int(r["inat_id"]),
+                                inf.primary_code.value,
+                                inf.primary_code.group.value,
+                                inf.secondary_code.value if inf.secondary_code else None,
+                                inf.confidence,
+                                inf.rationale,
+                                now,
+                            )
+                        )
+                if sub_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO observation_substrates (
+                            inat_id, source, substrate_code, substrate_group,
+                            secondary_code, confidence, model_name, evidence_text,
+                            photo_id, classified_at
+                        )
+                        VALUES (?, 'gnatsgo_inferred', ?, ?, ?, ?, 'gnatsgo-rules-v1', ?, 0, ?)
+                        ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
+                            substrate_code = excluded.substrate_code,
+                            substrate_group = excluded.substrate_group,
+                            secondary_code = excluded.secondary_code,
+                            confidence = excluded.confidence,
+                            evidence_text = excluded.evidence_text,
+                            classified_at = excluded.classified_at
+                        """,
+                        sub_rows,
+                    )
+                    updated_sub = len(sub_rows)
+
+        return {
+            "candidates": len(target_mukeys),
+            "updated_mapunits": len(updated_soils),
+            "updated_substrates": updated_sub,
+            "errors": errors,
+        }

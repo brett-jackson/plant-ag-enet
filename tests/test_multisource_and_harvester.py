@@ -786,3 +786,100 @@ def test_outlier_detection_review_and_http_api(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_gnatsgo_mineral_horizon_sql_and_o_horizon_refresh(tmp_path: Path) -> None:
+    """Verify gNATSGO SQL prefers mineral horizons on non-Histosols and refresh_o_horizon_mapunits fixes cached O-horizons."""
+    from plant_ag_enet.enrich.gnatsgo import (
+        GnatsgoEnricher,
+        build_sda_mapunits_batch_sql,
+        build_sda_point_sql,
+    )
+
+    pt_sql = build_sda_point_sql(-122.0, 44.5)
+    mu_sql = build_sda_mapunits_batch_sql(["61775"])
+    for sql in (pt_sql, mu_sql):
+        assert "COALESCE(c.taxorder, '') = 'Histosols'" in sql
+        assert "NOT LIKE 'O%'" in sql
+        assert "COALESCE(ch.om_r, 0) < 30" in sql
+
+    db = Database(tmp_path / "gnatsgo_o.db")
+    _seed_species(db)
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO gnatsgo_mapunits (
+                mukey, muname, taxorder, texture_desc, sand_pct, silt_pct, clay_pct,
+                organic_matter_pct, ph_h2o, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("61775", "Goble silt loam", "Inceptisols", "Slightly decomposed plant material", None, None, None, 75.0, 4.5, now),
+                ("279243", "Carlisle muck", "Histosols", "Muck", 70.0, 25.0, 5.0, 84.5, 6.2, now),
+            ],
+        )
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                latitude, longitude, obscured, data_source, ingested_at
+            ) VALUES (7001, 'https://example.org/7001', 'ACRU', 'Acer rubrum', '2025-06-01', 45.8, -122.9, 0, 'inaturalist', ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (7001, '61775', 0, 'ok', ?)",
+            (now,),
+        )
+
+    enr = GnatsgoEnricher(db, min_interval_s=0.0)
+    seen_chunks: list[list[str]] = []
+
+    def _fake_fetch(mukeys: list[str]) -> dict[str, dict[str, Any]]:
+        seen_chunks.append(mukeys)
+        return {
+            "61775": {
+                "mukey": "61775",
+                "musym": "10",
+                "muname": "Goble silt loam",
+                "compname": "Goble",
+                "comppct_r": 85.0,
+                "taxorder": "Inceptisols",
+                "taxsuborder": None,
+                "taxgrtgroup": None,
+                "taxclname": None,
+                "geomdesc": None,
+                "pmkind": None,
+                "pmorigin": None,
+                "drclassdcd": "Well drained",
+                "hydgrpdcd": "C",
+                "flodfreqdcd": "None",
+                "pondfreqprs": 0.0,
+                "slope_pct": 15.0,
+                "aws_0_25cm": 5.0,
+                "aws_0_100cm": 18.0,
+                "bedrock_depth_cm": None,
+                "water_table_depth_cm": None,
+                "texture_desc": "Silt loam",
+                "sand_pct": 13.6,
+                "silt_pct": 68.9,
+                "clay_pct": 17.5,
+                "organic_matter_pct": 5.5,
+                "ph_h2o": 5.6,
+                "rock_frag_vol_pct": 2.0,
+            }
+        }
+
+    enr.fetch_mapunits_batch = _fake_fetch  # type: ignore[method-assign]
+    res = enr.refresh_o_horizon_mapunits(chunk_size=50, re_infer_substrates=True)
+    assert seen_chunks == [["61775"]]  # Histosols '279243' untouched!
+    assert res["updated_mapunits"] == 1
+    assert res["updated_substrates"] == 1
+    with db.session() as conn:
+        mu = conn.execute("SELECT texture_desc, organic_matter_pct, sand_pct FROM gnatsgo_mapunits WHERE mukey = '61775'").fetchone()
+        assert mu["texture_desc"] == "Silt loam"
+        assert mu["organic_matter_pct"] == 5.5
+        assert mu["sand_pct"] == 13.6
+        sub = conn.execute("SELECT substrate_code FROM observation_substrates WHERE inat_id = 7001 AND source = 'gnatsgo_inferred'").fetchone()
+        assert sub["substrate_code"] == "SILT"
