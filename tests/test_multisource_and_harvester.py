@@ -1649,5 +1649,101 @@ def test_inat_persisted_24h_budget_and_retry_after(tmp_path: Path, monkeypatch: 
     assert ing2._adaptive_interval_s < bumped_interval
 
 
+def test_phenology_outlier_latitude_conditioning_and_co_weather(tmp_path: Path) -> None:
+    """Verify FLOWERING/FRUITING circular DOY anomalies respect latitude slope & attach co-occurring weather."""
+    from plant_ag_enet.stats.outliers import compute_outliers
+
+    db = Database(tmp_path / "pheno_out.db")
+    db.init_db()
+    now = utc_now_iso()
+
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO species (usda_symbol, scientific_name, taxon_rank, updated_at) VALUES ('CYAC3', 'Cypripedium acaule', 'species', ?)",
+            (now,),
+        )
+        # 14 normal flowering observations following a +4 days/degN latitude gradient (32N..45N -> DOY 108..160)
+        # Plus 6 normal February rainfall obs near (44N, -93W) at -6°C so a +10°C Feb bloom triggers a warm-spell tag!
+        for i in range(14):
+            oid = 5000 + i
+            lat = 32.0 + i * 1.0
+            lon = -93.0 + (i % 3) * 0.2
+            doy = 108 + i * 4
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    inat_id, url, species_symbol, scientific_name, observed_on, observed_doy,
+                    latitude, longitude, obscured, state_code, data_source, ingested_at
+                ) VALUES (?, ?, 'CYAC3', 'Cypripedium acaule', '2024-05-15', ?, ?, ?, 0, 'MN', 'inaturalist', ?)
+                """,
+                (oid, f"https://example.org/{oid}", doy, lat, lon, now),
+            )
+            conn.execute(
+                "INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (?, 'FLOWERING', 'flowers')",
+                (oid,),
+            )
+
+        # Normal February local climate baseline near (44N, -93W): -6°C, 25 mm 30d precip
+        for j in range(6):
+            oid = 6000 + j
+            conn.execute(
+                """
+                INSERT INTO observations (
+                    inat_id, url, species_symbol, scientific_name, observed_on, observed_doy,
+                    latitude, longitude, obscured, state_code, data_source, ingested_at
+                ) VALUES (?, ?, 'CYAC3', 'Cypripedium acaule', '2024-02-10', 41, ?, -93.0, 0, 'MN', 'inaturalist', ?)
+                """,
+                (oid, f"https://example.org/{oid}", 43.8 + j * 0.05, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO observation_rainfall (
+                    inat_id, grid_lat, grid_lon, precip_30d_mm, precip_90d_mm, precip_365d_mm, mean_temp_30d_c, enriched_at
+                ) VALUES (?, 44.0, -93.0, 25.0, 75.0, 750.0, -6.0, ?)
+                """,
+                (oid, now),
+            )
+
+        # Anomalous orchid flowering on Feb 14 (DOY 45) at 44°N during a +10°C warm spell & 120mm wet pulse!
+        anom_id = 7777
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on, observed_doy,
+                latitude, longitude, obscured, state_code, data_source, ingested_at
+            ) VALUES (?, 'https://example.org/7777', 'CYAC3', 'Cypripedium acaule', '2024-02-14', 45, 44.0, -93.0, 0, 'MN', 'inaturalist', ?)
+            """,
+            (anom_id, now),
+        )
+        conn.execute(
+            "INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (?, 'FLOWERING', 'flowers')",
+            (anom_id,),
+        )
+        conn.execute(
+            """
+            INSERT INTO observation_rainfall (
+                inat_id, grid_lat, grid_lon, precip_30d_mm, precip_90d_mm, precip_365d_mm, mean_temp_30d_c, enriched_at
+            ) VALUES (?, 44.0, -93.0, 120.0, 220.0, 900.0, 10.0, ?)
+            """,
+            (anom_id, now),
+        )
+
+    res = compute_outliers(db, min_species_obs=8)
+    assert res.phenology_outliers == 1
+    assert res.total_outliers == 1
+    with db.read_session() as conn:
+        row = conn.execute(
+            "SELECT primary_axis, phenology_score, reasons_json FROM observation_outliers WHERE inat_id = ?",
+            (anom_id,),
+        ).fetchone()
+    assert row is not None
+    assert row["primary_axis"] == "phenology"
+    assert row["phenology_score"] >= 3.8
+    reasons = json.loads(row["reasons_json"])
+    assert any(r["axis"] == "phenology" and "Flowering" in r["detail"] for r in reasons)
+    assert any(r["metric"] == "phenology_co_weather" and "warm spell" in r["detail"] and "wet 30d" in r["detail"] for r in reasons)
+
+
+
 
 

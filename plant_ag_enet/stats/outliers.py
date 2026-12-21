@@ -15,6 +15,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from plant_ag_enet.db.schema import Database, utc_now_iso
 from plant_ag_enet.taxonomy import SUBSTRATE_SPECS, SubstrateCode
 
@@ -63,6 +65,7 @@ class OutlierComputeSummary:
     weather_outliers: int
     multi_axis_outliers: int
     elapsed_seconds: float
+    phenology_outliers: int = 0
 
 
 def _robust_center_scale(
@@ -102,6 +105,287 @@ def _cell_key(lat: Any, lon: Any, oid: int) -> tuple[Any, ...]:
     return (round(float(lat), 2), round(float(lon), 2))
 
 
+def _circ_stats(doys: np.ndarray) -> tuple[float, float]:
+    """Return `(circular_mean_doy in [0, 365.25), mean_resultant_length R in [0, 1])`."""
+    ang = doys * (2.0 * math.pi / 365.25)
+    s = float(np.mean(np.sin(ang)))
+    c = float(np.mean(np.cos(ang)))
+    r_len = math.hypot(s, c)
+    mean_ang = math.atan2(s, c) % (2.0 * math.pi)
+    return (mean_ang * (365.25 / (2.0 * math.pi)), r_len)
+
+
+def _signed_circ_diff(vals: np.ndarray, ref: float | np.ndarray) -> np.ndarray:
+    """Signed circular difference wrapped cleanly into `[-182.625, +182.625]` days."""
+    return ((vals - ref + 182.625) % 365.25) - 182.625
+
+
+def _doy_to_month_day(doy: float) -> str:
+    """Convert DOY (1..365) to concise month-day string like 'May 14'."""
+    d_int = max(1, min(365, round(doy) or 1))
+    mdays = (
+        ("Jan", 31), ("Feb", 28), ("Mar", 31), ("Apr", 30),
+        ("May", 31), ("Jun", 30), ("Jul", 31), ("Aug", 31),
+        ("Sep", 30), ("Oct", 31), ("Nov", 30), ("Dec", 31),
+    )
+    rem = d_int
+    for m_name, m_len in mdays:
+        if rem <= m_len:
+            return f"{m_name} {rem}"
+        rem -= m_len
+    return "Dec 31"
+
+
+def _compute_phenology_axis(
+    conn: Any,
+    eligible_species: dict[str, tuple[str, int]],
+    species_profiles: dict[str, dict[str, Any]],
+    *,
+    min_species_cells: int = 20,
+    min_r_len: float = 0.55,
+    phenology_z_threshold: float = 3.8,
+    min_resid_days: float = 50.0,
+) -> tuple[dict[int, str], dict[int, float], dict[int, list[dict[str, Any]]]]:
+    """Detect latitude-conditioned FLOWERING & FRUITING timing anomalies + co-occurring weather signals."""
+    prev_rf = conn.row_factory
+    conn.row_factory = None
+    try:
+        rows = conn.execute(
+            """
+            SELECT o.inat_id, o.species_symbol, o.observed_on,
+                   o.observed_doy, o.latitude, o.longitude, p.phenology_stage
+            FROM observation_phenology p
+            INNER JOIN observations o ON o.inat_id = p.inat_id
+            WHERE p.phenology_stage IN ('FLOWERING', 'FRUITING')
+              AND o.species_symbol IS NOT NULL
+              AND o.observed_doy IS NOT NULL
+              AND o.latitude IS NOT NULL AND o.longitude IS NOT NULL
+            """
+        ).fetchall()
+    finally:
+        conn.row_factory = prev_rf
+
+    by_sp_stage: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+    for r in rows:
+        sym = r[1]
+        if sym in eligible_species:
+            by_sp_stage[(sym, r[6])].append(r)
+
+    pheno_species: dict[int, str] = {}
+    pheno_scores: dict[int, float] = {}
+    pheno_reasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    hit_meta: dict[int, tuple[str, str, float, float, str]] = {}
+
+    for (sym, stage), items in by_sp_stage.items():
+        cell_buckets: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+        for r in items:
+            ck = (round(float(r[4]) * 20), round(float(r[5]) * 20))
+            cell_buckets[ck].append((float(r[3]), float(r[4])))
+        if len(cell_buckets) < min_species_cells:
+            continue
+
+        base_doys = np.array(
+            [_circ_stats(np.array([x[0] for x in v], dtype=np.float64))[0] for v in cell_buckets.values()],
+            dtype=np.float64,
+        )
+        base_lats = np.array(
+            [float(np.median([x[1] for x in v])) for v in cell_buckets.values()],
+            dtype=np.float64,
+        )
+        mean_doy, r_len = _circ_stats(base_doys)
+        if r_len < min_r_len:
+            continue
+
+        base_deltas = _signed_circ_diff(base_doys, mean_doy)
+        lat_med = float(np.median(base_lats))
+        lat_span = float(np.percentile(base_lats, 90) - np.percentile(base_lats, 10))
+
+        slope = 0.0
+        intercept = float(np.median(base_deltas))
+        if lat_span >= 2.0:
+            dx = base_lats - lat_med
+            denom = float(np.dot(dx, dx))
+            if denom > 1e-6:
+                raw_slope = float(np.dot(dx, base_deltas - np.mean(base_deltas)) / denom)
+                slope = max(-7.0, min(7.0, raw_slope))
+                intercept = float(np.median(base_deltas - slope * dx))
+
+        base_exp = intercept + slope * (base_lats - lat_med)
+        base_resids = _signed_circ_diff(base_deltas, base_exp)
+        mad_r = float(np.median(np.abs(base_resids - float(np.median(base_resids)))))
+        resid_scale = max(1.4826 * mad_r, 18.0)
+
+        stage_lbl = "flowering" if stage == "FLOWERING" else "fruiting"
+        peak_str = _doy_to_month_day((mean_doy + intercept) % 365.25)
+        slope_str = f", {slope:+.1f}d/°N" if abs(slope) >= 0.5 else ""
+        prev_prof = species_profiles[sym].get("typical_phenology")
+        entry_prof = f"{stage_lbl} ~{peak_str} (lat {lat_med:.0f}°N{slope_str})"
+        species_profiles[sym]["typical_phenology"] = f"{prev_prof}; {entry_prof}" if prev_prof else entry_prof
+
+        all_doys = np.array([float(r[3]) for r in items], dtype=np.float64)
+        all_lats = np.array([float(r[4]) for r in items], dtype=np.float64)
+        all_deltas = _signed_circ_diff(all_doys, mean_doy)
+        all_exp = intercept + slope * (all_lats - lat_med)
+        all_resids = _signed_circ_diff(all_deltas, all_exp)
+        all_z = np.abs(all_resids) / resid_scale
+
+        hit_idxs = np.flatnonzero((all_z >= phenology_z_threshold) & (np.abs(all_resids) >= min_resid_days))
+        for idx in hit_idxs:
+            r = items[int(idx)]
+            oid = int(r[0])
+            res_d = float(all_resids[idx])
+            z_d = float(all_z[idx])
+            exp_doy = (mean_doy + float(all_exp[idx])) % 365.25
+            obs_doy = int(r[3])
+            score = round(min(12.0, z_d), 2)
+            direction = "late" if res_d > 0 else "early"
+
+            pheno_species[oid] = sym
+            if score > pheno_scores.get(oid, 0.0):
+                pheno_scores[oid] = score
+                hit_meta[oid] = (sym, stage, float(r[4]), float(r[5]), str(r[2] or ""))
+
+            pheno_reasons[oid].append(
+                {
+                    "axis": "phenology",
+                    "metric": f"{stage_lbl}_doy",
+                    "obs": _doy_to_month_day(obs_doy),
+                    "expected": _doy_to_month_day(exp_doy),
+                    "score": score,
+                    "detail": (
+                        f"{stage.title()} on {_doy_to_month_day(obs_doy)} (DOY {obs_doy}) vs "
+                        f"expected ~{_doy_to_month_day(exp_doy)} at {float(r[4]):.1f}°N "
+                        f"({abs(res_d):.0f}d {direction}, {z_d:.1f}σ)"
+                    ),
+                }
+            )
+
+    if not hit_meta:
+        return (pheno_species, pheno_scores, pheno_reasons)
+
+    # Check for co-occurring local-month precip / temperature anomalies ONLY on detected phenology hits
+    conn.row_factory = None
+    try:
+        hit_ids = list(hit_meta.keys())
+        anom_wx: dict[int, tuple[float | None, float | None, float | None]] = {}
+        for i in range(0, len(hit_ids), 500):
+            ch = hit_ids[i : i + 500]
+            qm = ",".join("?" for _ in ch)
+            for oid, t30, p30, p90 in conn.execute(
+                f"SELECT inat_id, mean_temp_30d_c, precip_30d_mm, precip_90d_mm "
+                f"FROM observation_rainfall WHERE inat_id IN ({qm})",
+                ch,
+            ).fetchall():
+                anom_wx[int(oid)] = (t30, p30, p90)
+
+        sp_stage_temp: dict[tuple[str, str], float] = {
+            (sym, st): float(t)
+            for sym, st, t in conn.execute(
+                "SELECT species_symbol, phenology_stage, mean_temp_30d_mean_c "
+                "FROM species_rainfall_phenology_stats "
+                "WHERE phenology_stage IN ('FLOWERING', 'FRUITING') AND mean_temp_30d_mean_c IS NOT NULL"
+            ).fetchall()
+        }
+
+        n_rain_tot = int(conn.execute("SELECT COUNT(*) FROM observation_rainfall").fetchone()[0])
+        stride_clause = "AND (r.inat_id % 15) = 0" if n_rain_tot > 250_000 else ""
+        local_wx: dict[tuple[int, int, int], list[tuple[float | None, float | None, float | None]]] = defaultdict(list)
+        for lat, lon, obs_on, t30, p30, p90 in conn.execute(
+            f"""
+            SELECT o.latitude, o.longitude, o.observed_on,
+                   r.mean_temp_30d_c, r.precip_30d_mm, r.precip_90d_mm
+            FROM observation_rainfall r
+            INNER JOIN observations o ON o.inat_id = r.inat_id
+            WHERE o.latitude IS NOT NULL AND o.longitude IS NOT NULL AND o.observed_on IS NOT NULL
+              {stride_clause}
+            """
+        ).fetchall():
+            if len(obs_on) >= 7:
+                try:
+                    mo = int(obs_on[5:7])
+                    key = (round(float(lat) / 2.0) * 2, round(float(lon) / 4.0) * 4, mo)
+                    local_wx[key].append((t30, p30, p90))
+                except ValueError:
+                    pass
+    finally:
+        conn.row_factory = prev_rf
+
+    min_cell_n = 12 if n_rain_tot > 5000 else 5
+    local_wx_stats: dict[tuple[int, int, int], dict[str, tuple[float, float]]] = {}
+    for key, vals in local_wx.items():
+        if len(vals) < min_cell_n:
+            continue
+        st_d: dict[str, tuple[float, float]] = {}
+        t_arr = np.array([v[0] for v in vals if v[0] is not None], dtype=np.float64)
+        p30_arr = np.array([v[1] for v in vals if v[1] is not None], dtype=np.float64)
+        p90_arr = np.array([v[2] for v in vals if v[2] is not None], dtype=np.float64)
+        if t_arr.size >= min_cell_n:
+            m = float(np.median(t_arr))
+            st_d["t30"] = (m, max(1.4826 * float(np.median(np.abs(t_arr - m))), 2.0))
+        if p30_arr.size >= min_cell_n:
+            m = float(np.median(p30_arr))
+            st_d["p30"] = (m, max(1.4826 * float(np.median(np.abs(p30_arr - m))), 15.0))
+        if p90_arr.size >= min_cell_n:
+            m = float(np.median(p90_arr))
+            st_d["p90"] = (m, max(1.4826 * float(np.median(np.abs(p90_arr - m))), 30.0))
+        if st_d:
+            local_wx_stats[key] = st_d
+
+    for oid, (sym, stage, lat, lon, obs_on) in hit_meta.items():
+        wx = anom_wx.get(oid)
+        if not wx:
+            continue
+        t30, p30, p90 = wx
+        mo = int(obs_on[5:7]) if len(obs_on) >= 7 else 0
+        lkey = (round(lat / 2.0) * 2, round(lon / 4.0) * 4, mo)
+        lstats = local_wx_stats.get(lkey, {})
+        co_parts: list[str] = []
+        max_co_z = 0.0
+
+        if t30 is not None and "t30" in lstats:
+            lt_m, lt_s = lstats["t30"]
+            zt = (float(t30) - lt_m) / lt_s
+            if zt >= 2.0:
+                co_parts.append(f"warm spell +{zt:.1f}σ ({t30:.1f}°C vs local {lt_m:.1f}°C)")
+                max_co_z = max(max_co_z, zt)
+            elif zt <= -2.0:
+                co_parts.append(f"cold snap {zt:.1f}σ ({t30:.1f}°C vs local {lt_m:.1f}°C)")
+                max_co_z = max(max_co_z, abs(zt))
+        if p30 is not None and "p30" in lstats:
+            lp_m, lp_s = lstats["p30"]
+            zp = (float(p30) - lp_m) / lp_s
+            if zp >= 2.5:
+                co_parts.append(f"wet 30d pulse +{zp:.1f}σ ({p30:.0f}mm vs local {lp_m:.0f}mm)")
+                max_co_z = max(max_co_z, zp)
+        if p90 is not None and "p90" in lstats:
+            lp9_m, lp9_s = lstats["p90"]
+            zp9 = (float(p90) - lp9_m) / lp9_s
+            if zp9 >= 2.5:
+                co_parts.append(f"wet 90d +{zp9:.1f}σ ({p90:.0f}mm vs local {lp9_m:.0f}mm)")
+                max_co_z = max(max_co_z, zp9)
+            elif zp9 <= -2.2 and lp9_m >= 60.0:
+                co_parts.append(f"90d drought {zp9:.1f}σ ({p90:.0f}mm vs local {lp9_m:.0f}mm)")
+                max_co_z = max(max_co_z, abs(zp9))
+
+        sp_t = sp_stage_temp.get((sym, stage))
+        if t30 is not None and float(t30) <= 2.0 and sp_t is not None and sp_t >= 12.0:
+            co_parts.append(f"freezing-context ({t30:.1f}°C vs sp. {stage.lower()} avg {sp_t:.1f}°C)")
+
+        if co_parts:
+            pheno_reasons[oid].append(
+                {
+                    "axis": "weather",
+                    "metric": "phenology_co_weather",
+                    "obs": "; ".join(co_parts),
+                    "expected": "local month climatology",
+                    "score": round(max_co_z, 2),
+                    "detail": f"Co-occurring weather: {'; '.join(co_parts)}",
+                }
+            )
+
+    return (pheno_species, pheno_scores, pheno_reasons)
+
+
 def compute_outliers(
     db: Database,
     *,
@@ -109,6 +393,7 @@ def compute_outliers(
     substrate_score_threshold: float = 3.2,
     soil_z_threshold: float = 3.8,
     weather_z_threshold: float = 3.8,
+    phenology_z_threshold: float = 3.8,
 ) -> OutlierComputeSummary:
     """Recompute the `observation_outliers` table across substrate, soil, and weather axes.
 
@@ -155,6 +440,7 @@ def compute_outliers(
         sub_scores: dict[int, float] = {}
         soil_scores: dict[int, float] = {}
         weather_scores: dict[int, float] = {}
+        pheno_scores: dict[int, float] = {}
         reasons_by_obs: dict[int, list[dict[str, Any]]] = defaultdict(list)
         species_profiles: dict[str, dict[str, Any]] = {
             sym: {"n_obs": n_obs} for sym, (_, n_obs) in eligible_species.items()
@@ -390,14 +676,31 @@ def compute_outliers(
                 species_profiles[sym]["typical_weather"] = ", ".join(prof_parts)
 
         # ------------------------------------------------------------------
+        # 4b. Axis 3: TEMPORAL PHENOLOGY outliers (FLOWERING & FRUITING only)
+        #     Latitude-conditioned circular DOY + co-occurring precip/temp check.
+        # ------------------------------------------------------------------
+        ph_sp, ph_sc, ph_rs = _compute_phenology_axis(
+            conn,
+            eligible_species,
+            species_profiles,
+            min_species_cells=max(min_species_obs, 8),
+            phenology_z_threshold=phenology_z_threshold,
+        )
+        obs_species.update(ph_sp)
+        pheno_scores.update(ph_sc)
+        for oid, rlist in ph_rs.items():
+            reasons_by_obs[oid].extend(rlist)
+
+        # ------------------------------------------------------------------
         # 5. Materialize `observation_outliers`
         # ------------------------------------------------------------------
         to_insert: list[tuple[Any, ...]] = []
-        counts = {"substrate": 0, "soil": 0, "weather": 0, "multi": 0}
+        counts = {"substrate": 0, "soil": 0, "weather": 0, "phenology": 0, "multi": 0}
         for oid, sym in obs_species.items():
             s_sub = sub_scores.get(oid, 0.0)
             s_soil = soil_scores.get(oid, 0.0)
             s_wx = weather_scores.get(oid, 0.0)
+            s_ph = pheno_scores.get(oid, 0.0)
             active_axes = []
             if s_sub >= substrate_score_threshold:
                 active_axes.append(("substrate", s_sub))
@@ -405,6 +708,8 @@ def compute_outliers(
                 active_axes.append(("soil", s_soil))
             if s_wx >= weather_z_threshold:
                 active_axes.append(("weather", s_wx))
+            if s_ph >= phenology_z_threshold:
+                active_axes.append(("phenology", s_ph))
             if not active_axes:
                 continue
 
@@ -426,6 +731,7 @@ def compute_outliers(
                     round(s_sub, 2),
                     round(s_soil, 2),
                     round(s_wx, 2),
+                    round(s_ph, 2),
                     json.dumps(reasons, ensure_ascii=False),
                     json.dumps(species_profiles.get(sym, {}), ensure_ascii=False),
                     now,
@@ -439,8 +745,8 @@ def compute_outliers(
             INSERT INTO observation_outliers (
                 inat_id, species_symbol, scientific_name, n_species_obs,
                 primary_axis, overall_score, substrate_score, soil_score, weather_score,
-                reasons_json, species_profile_json, computed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                phenology_score, reasons_json, species_profile_json, computed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             to_insert,
         )
@@ -454,6 +760,7 @@ def compute_outliers(
         weather_outliers=counts["weather"],
         multi_axis_outliers=counts["multi"],
         elapsed_seconds=elapsed,
+        phenology_outliers=counts["phenology"],
     )
 
 

@@ -129,9 +129,9 @@ Short-window weather z-scores (30d/365d rainfall and 30d temperature) were remov
    - Enrich exact-coordinate observations with elevation (plus local **Topographic Wetness Index / TWI**, slope, and aspect) from **USGS 3DEP** (10 m nationwide COG / 1 m LiDAR where available) and high-resolution state DEMs (e.g., **MNTOPO / Minnesota 1 m LiDAR**).
    - Score altitude anomalies per species — ideally **latitude-adjusted (bioclimatic elevation)** using a regional lapse rate (~100–130 m elevation drop per +1° latitude) so alpine/montane species found at lower elevation in the north aren't false-flagged while genuine elevation mis-IDs or mis-geocodes stand out sharply.
 
-2. **Spatial / Geographic Cluster Anomalies (`lat`, `lon`)**
-   - Because many plant species have genuinely disjunct or multi-region ranges (e.g., coastal + montane, or eastern + relict midwestern populations), simple centroid-distance z-scores fail badly.
-   - Use density- or point-process-based spatial outlier detection per species — e.g., **Local Outlier Factor (LOF)** on great-circle / projected coordinates (spatially deduplicated to ~1–5 km cells so urban observer density doesn't distort local reachability) or **Neyman-Scott cluster point-process models** (fitting parent population clusters + offspring dispersal kernel) to flag isolated range disjuncts, mis-geocoded herbarium records, and cultivated escapes cleanly.
+2. **Spatial / Geographic Cluster Anomalies (`lat`, `lon`) *(Deprioritized — Sampling-Bias Caveat)***
+   - Because opportunistic observation networks (iNaturalist, herbarium records) heavily reflect human population density, roads, parks, and observer effort, density-based spatial outlier detectors (LOF / Neyman-Scott cluster point processes) risk flagging **"where humans usually aren't"** rather than true ecological unsuitability — especially for sparse or under-sampled rural/wilderness taxa.
+   - Keep deprioritized unless paired with an explicit **observer-effort background density layer** (e.g., total plant observations per grid cell as a sampling-effort offset / inhomogeneous Poisson baseline).
 
 3. **Temporal Phenology Outliers (Latitude-Conditioned Circular DOY)**
    - Leverage the `3.45M+` `observation_phenology` annotations (`FLOWERING`, `FRUITING`, `FLOWER_BUDDING`, `NO_FLOWERS_OR_FRUITS`) to detect biologically anomalous reproductive timing — e.g., temperate-latitude oaks bearing acorns or native orchids flowering in February.

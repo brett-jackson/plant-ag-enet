@@ -1140,8 +1140,32 @@ class MultiSourceHarvesterManager:
         self._aux_lock = threading.Lock()
         self._aux_cache: dict[str, Any] | None = None
         self._aux_cache_ts: float = 0.0
-        self._aux_cache_ttl_s: float = 60.0
+        self._aux_cache_ttl_s: float = 120.0
         self._aux_refreshing: bool = False
+        self._aux_cache_file = Path(db_path).resolve().parent / "explorer_harvester_aux_cache.json"
+        self._try_load_disk_aux_cache(Path(db_path).resolve())
+
+    def _try_load_disk_aux_cache(self, db_path: Path) -> None:
+        try:
+            if db_path.exists() and db_path.stat().st_size >= 10_000_000 and self._aux_cache_file.exists():
+                data = json.loads(self._aux_cache_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "coverage" in data:
+                    self._aux_cache = data
+                    # Mark stale immediately so the first poll returns in <1ms and triggers a background refresh
+                    self._aux_cache_ts = 0.0
+        except Exception:
+            logging.getLogger(__name__).debug("Could not load disk aux cache", exc_info=True)
+
+    def _save_disk_aux_cache(self, db: Database | None, payload: dict[str, Any]) -> None:
+        if db is None:
+            return
+        try:
+            if db.path.exists() and db.path.stat().st_size >= 10_000_000:
+                tmp = self._aux_cache_file.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                tmp.replace(self._aux_cache_file)
+        except Exception:
+            logging.getLogger(__name__).debug("Could not save disk aux cache", exc_info=True)
 
     def _compute_aux(self, db: Database | None) -> dict[str, Any]:
         # Guard against SQLite WAL starvation when a harvester writes continuously:
@@ -1184,6 +1208,7 @@ class MultiSourceHarvesterManager:
                         with self._aux_lock:
                             self._aux_cache = fresh
                             self._aux_cache_ts = time.monotonic()
+                        self._save_disk_aux_cache(db, fresh)
                     except Exception:
                         logging.getLogger(__name__).debug("Harvester aux cache refresh failed", exc_info=True)
                     finally:
@@ -1199,6 +1224,7 @@ class MultiSourceHarvesterManager:
         with self._aux_lock:
             self._aux_cache = fresh
             self._aux_cache_ts = time.monotonic()
+        self._save_disk_aux_cache(db, fresh)
         return fresh
 
     def get(self, source: str | None = None) -> HarvesterController:
@@ -1238,8 +1264,32 @@ class ExplorerQueries:
         self._overview_lock = threading.Lock()
         self._overview_cache: dict[str, Any] | None = None
         self._overview_cache_ts: float = 0.0
-        self._overview_cache_ttl_s: float = 60.0
+        self._overview_cache_ttl_s: float = 180.0
         self._overview_refreshing: bool = False
+        self._overview_cache_file = self.db.path.resolve().parent / "explorer_overview_cache.json"
+        self._ph_lock = threading.Lock()
+        self._ph_cache: dict[tuple[int, int], tuple[float, dict[str, Any]]] = {}
+        self._try_load_disk_overview_cache()
+
+    def _try_load_disk_overview_cache(self) -> None:
+        try:
+            if self.db.path.exists() and self.db.path.stat().st_size >= 10_000_000 and self._overview_cache_file.exists():
+                data = json.loads(self._overview_cache_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "observations" in data:
+                    self._overview_cache = data
+                    # Serve immediately (<1ms) on boot and trigger a non-blocking refresh in background
+                    self._overview_cache_ts = 0.0
+        except Exception:
+            logging.getLogger(__name__).debug("Could not load disk overview cache", exc_info=True)
+
+    def _save_disk_overview_cache(self, payload: dict[str, Any]) -> None:
+        try:
+            if self.db.path.exists() and self.db.path.stat().st_size >= 10_000_000:
+                tmp = self._overview_cache_file.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                tmp.replace(self._overview_cache_file)
+        except Exception:
+            logging.getLogger(__name__).debug("Could not save disk overview cache", exc_info=True)
 
     def _connect_ro(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db.path, timeout=45.0)
@@ -1399,6 +1449,7 @@ class ExplorerQueries:
                         with self._overview_lock:
                             self._overview_cache = fresh
                             self._overview_cache_ts = time.monotonic()
+                        self._save_disk_overview_cache(fresh)
                     except Exception:
                         logging.getLogger(__name__).debug("Overview cache refresh failed", exc_info=True)
                     finally:
@@ -1414,10 +1465,17 @@ class ExplorerQueries:
         with self._overview_lock:
             self._overview_cache = fresh
             self._overview_cache_ts = time.monotonic()
+        self._save_disk_overview_cache(fresh)
         return fresh
 
     def get_ph_comparison(self, *, min_obs: int = 5, limit: int = 15) -> dict[str, Any]:
         """Compare USDA PLANTS [pH_min, pH_max] against observed gNATSGO median pH across species."""
+        cache_key = (int(min_obs), int(limit))
+        now = time.monotonic()
+        with self._ph_lock:
+            hit = self._ph_cache.get(cache_key)
+            if hit is not None and (now - hit[0]) < 180.0:
+                return hit[1]
         conn = self._connect_ro()
         try:
             rows = conn.execute(
@@ -1506,7 +1564,7 @@ class ExplorerQueries:
             below_list.sort(key=lambda x: (x["delta_ph"], -x["n_gnatsgo_ph"]))
             above_list.sort(key=lambda x: (-x["delta_ph"], -x["n_gnatsgo_ph"]))
             cap = max(1, min(100, limit))
-            return {
+            res_ph = {
                 "min_obs": min_g,
                 "site_deduplicated": True,
                 "n_species": total,
@@ -1522,6 +1580,9 @@ class ExplorerQueries:
                 "top_below": below_list[:cap],
                 "top_above": above_list[:cap],
             }
+            with self._ph_lock:
+                self._ph_cache[cache_key] = (time.monotonic(), res_ph)
+            return res_ph
         finally:
             conn.close()
 
@@ -2367,7 +2428,7 @@ class ExplorerQueries:
                 )
                 like = f"%{q}%"
                 params.extend([like, like, like, like, like, like])
-            if axis in ("substrate", "soil", "weather", "multi"):
+            if axis in ("substrate", "soil", "weather", "phenology", "phenology_wx", "multi"):
                 if axis == "multi":
                     clauses.append("ou.primary_axis = 'multi'")
                 elif axis == "substrate":
@@ -2376,6 +2437,10 @@ class ExplorerQueries:
                     clauses.append("ou.soil_score > 0")
                 elif axis == "weather":
                     clauses.append("ou.weather_score > 0")
+                elif axis == "phenology":
+                    clauses.append("ou.phenology_score > 0")
+                elif axis == "phenology_wx":
+                    clauses.append("ou.phenology_score > 0 AND ou.reasons_json LIKE '%phenology_co_weather%'")
             if source:
                 clauses.append("o.data_source = ?")
                 params.append(source)
@@ -2418,7 +2483,7 @@ class ExplorerQueries:
                 f"""
                 SELECT
                     ou.inat_id, ou.species_symbol, ou.scientific_name, ou.n_species_obs,
-                    ou.primary_axis, ou.overall_score, ou.substrate_score, ou.soil_score, ou.weather_score,
+                    ou.primary_axis, ou.overall_score, ou.substrate_score, ou.soil_score, ou.weather_score, ou.phenology_score,
                     ou.reasons_json, ou.species_profile_json, ou.computed_at,
                     o.url, o.common_name, o.observed_on, o.state_code, o.place_guess,
                     o.latitude, o.longitude, o.obscured, o.description,
@@ -2471,6 +2536,7 @@ class ExplorerQueries:
                     "substrate": int(axis_counts.get("substrate", 0)),
                     "soil": int(axis_counts.get("soil", 0)),
                     "weather": int(axis_counts.get("weather", 0)),
+                    "phenology": int(axis_counts.get("phenology", 0)),
                     "reviewed": total_reviewed,
                     "verdict_counts": verdict_counts,
                     "computed_at": last_comp,
@@ -2590,6 +2656,7 @@ INDEX_HTML = """<!doctype html>
   .ax-multi { background: rgba(244,63,94,0.2); color: #fda4af; border-color: rgba(244,63,94,0.4); }
   .ax-substrate { background: rgba(168,85,247,0.2); color: #d8b4fe; border-color: rgba(168,85,247,0.4); }
   .ax-soil { background: rgba(217,119,6,0.2); color: #fcd34d; border-color: rgba(217,119,6,0.4); }
+  .ax-phenology { background: rgba(45,212,191,0.2); color: #5eead4; border-color: rgba(45,212,191,0.45); }
   .ax-weather { background: rgba(56,189,248,0.2); color: #7dd3fc; border-color: rgba(56,189,248,0.4); }
   .rv-box { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
   .rv-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -4536,7 +4603,8 @@ async function loadOutliers() {
           <option value="multi">Multi-Axis (Highest Signal)</option>
           <option value="substrate">Substrate Mismatch</option>
           <option value="soil">Soil / gNATSGO Outlier</option>
-          <option value="weather">Weather / Rain Outlier</option>
+          <option value="phenology">Phenology (Flower / Fruit)</option>
+          <option value="phenology_wx">Phenology + Co-occurring Weather</option>
         </select>
         <select id="out-review">
           <option value="unreviewed" selected>Unreviewed</option>
@@ -4582,7 +4650,7 @@ async function loadOutliers() {
     <div class="kpi"><div class="lbl">Multi-Axis Anomalies</div><div class="val" style="color:#fda4af">${fmt(s.multi,0)}</div><div class="sub">2+ axes deviate sharply</div></div>
     <div class="kpi"><div class="lbl">Substrate Outliers</div><div class="val" style="color:#d8b4fe">${fmt(s.substrate,0)}</div><div class="sub">Rare group / source conflict</div></div>
     <div class="kpi"><div class="lbl">Soil / gNATSGO</div><div class="val" style="color:#fcd34d">${fmt(s.soil,0)}</div><div class="sub">Robust |z| ≥ 3.8σ</div></div>
-    <div class="kpi"><div class="lbl">Weather / Rainfall</div><div class="val" style="color:#7dd3fc">${fmt(s.weather,0)}</div><div class="sub">Precip / temp |z| ≥ 3.8σ</div></div>
+    <div class="kpi"><div class="lbl">Phenology (Flw/Frt)</div><div class="val" style="color:#5eead4">${fmt(s.phenology||0,0)}</div><div class="sub">Lat-adjusted DOY |z| ≥ 3.8σ</div></div>
     <div class="kpi"><div class="lbl">Reviewed</div><div class="val" style="color:#6ee7b7">${fmt(s.reviewed,0)}</div><div class="sub">${Object.entries(s.verdict_counts||{}).map(([k,v])=>`${VERDICT_LABELS[k]||k}: ${v}`).join(' · ') || 'None yet'}</div></div>`;
 
   const subOpts = '<option value="">Keep substrate</option>' + ALL_SUB_CODES.map(c => `<option value="${c}">${c}</option>`).join('');
@@ -4592,7 +4660,7 @@ async function loadOutliers() {
       ${data.items.map(o => {
         const axCls = 'ax-' + (o.primary_axis || 'multi');
         const prof = o.species_profile || {};
-        const profParts = [prof.dominant_substrate, prof.typical_soil, prof.typical_weather].filter(Boolean);
+        const profParts = [prof.dominant_substrate, prof.typical_soil, prof.typical_phenology, prof.typical_weather].filter(Boolean);
         const revBadge = o.review_verdict
           ? `<span class="badge ${VERDICT_BADGE_CLS[o.review_verdict] || 'g-UNKN'}">${esc(VERDICT_LABELS[o.review_verdict] || o.review_verdict)}</span> <span class="pill">by ${esc(o.review_reviewer || 'human')}</span>`
           : '';

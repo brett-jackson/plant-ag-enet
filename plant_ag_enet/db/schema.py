@@ -355,11 +355,12 @@ CREATE TABLE IF NOT EXISTS observation_outliers (
     species_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
     scientific_name TEXT NOT NULL,
     n_species_obs INTEGER NOT NULL DEFAULT 0,
-    primary_axis TEXT NOT NULL CHECK (primary_axis IN ('substrate', 'soil', 'weather', 'multi')),
+    primary_axis TEXT NOT NULL CHECK (primary_axis IN ('substrate', 'soil', 'weather', 'phenology', 'multi')),
     overall_score REAL NOT NULL DEFAULT 0.0,
     substrate_score REAL NOT NULL DEFAULT 0.0,
     soil_score REAL NOT NULL DEFAULT 0.0,
     weather_score REAL NOT NULL DEFAULT 0.0,
+    phenology_score REAL NOT NULL DEFAULT 0.0,
     reasons_json TEXT NOT NULL,
     species_profile_json TEXT NOT NULL,
     computed_at TEXT NOT NULL
@@ -610,6 +611,52 @@ class Database:
                     conn_pre.execute("DROP VIEW IF EXISTS v_observation_overview")
                     conn_pre.execute("DROP TABLE observation_substrates")
                     conn_pre.execute("ALTER TABLE observation_substrates_v2 RENAME TO observation_substrates")
+                    conn_pre.commit()
+                    conn_pre.execute("PRAGMA foreign_keys = ON;")
+
+            if "observation_outliers" in tables:
+                out_ddl = conn_pre.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='observation_outliers'"
+                ).fetchone()["sql"]
+                if "phenology_score" not in (out_ddl or ""):
+                    conn_pre.commit()
+                    conn_pre.execute("PRAGMA foreign_keys = OFF;")
+                    conn_pre.execute("BEGIN")
+                    conn_pre.execute(
+                        """
+                        CREATE TABLE observation_outliers_v2 (
+                            inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
+                            species_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
+                            scientific_name TEXT NOT NULL,
+                            n_species_obs INTEGER NOT NULL DEFAULT 0,
+                            primary_axis TEXT NOT NULL CHECK (primary_axis IN ('substrate', 'soil', 'weather', 'phenology', 'multi')),
+                            overall_score REAL NOT NULL DEFAULT 0.0,
+                            substrate_score REAL NOT NULL DEFAULT 0.0,
+                            soil_score REAL NOT NULL DEFAULT 0.0,
+                            weather_score REAL NOT NULL DEFAULT 0.0,
+                            phenology_score REAL NOT NULL DEFAULT 0.0,
+                            reasons_json TEXT NOT NULL,
+                            species_profile_json TEXT NOT NULL,
+                            computed_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn_pre.execute(
+                        """
+                        INSERT INTO observation_outliers_v2 (
+                            inat_id, species_symbol, scientific_name, n_species_obs,
+                            primary_axis, overall_score, substrate_score, soil_score, weather_score,
+                            phenology_score, reasons_json, species_profile_json, computed_at
+                        )
+                        SELECT
+                            inat_id, species_symbol, scientific_name, n_species_obs,
+                            primary_axis, overall_score, substrate_score, soil_score, weather_score,
+                            0.0, reasons_json, species_profile_json, computed_at
+                        FROM observation_outliers
+                        """
+                    )
+                    conn_pre.execute("DROP TABLE observation_outliers")
+                    conn_pre.execute("ALTER TABLE observation_outliers_v2 RENAME TO observation_outliers")
                     conn_pre.commit()
                     conn_pre.execute("PRAGMA foreign_keys = ON;")
 
