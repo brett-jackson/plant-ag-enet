@@ -211,6 +211,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gn.add_argument("--include-obscured", action="store_true", help="Also query observations with obscured coordinates")
     p_gn.add_argument("--no-infer-substrate", action="store_true", help="Skip inferring SubstrateCode from gNATSGO")
 
+    # enrich-dem
+    p_dem = sub.add_parser(
+        "enrich-dem",
+        help="Standalone USGS 3DEP DEM enrichment (10m/30m elevation, Horn's slope, compass aspect via Planetary Computer COGs)",
+    )
+    p_dem.add_argument("--limit", type=int, default=None, help="Max pending observations to enrich (default: all)")
+    p_dem.add_argument("--workers", type=int, default=20, help="Parallel HTTP range-request workers (default: 20)")
+    p_dem.add_argument("--commit-batch", type=int, default=10000, help="Rows per SQLite commit batch (default: 10000)")
+    p_dem.add_argument("--include-obscured", action="store_true", help="Also enrich obscured-coordinate observations")
+    p_dem.add_argument("--cache-dir", type=Path, default=Path("data/dem_3dep_cache"), help="Directory for lightweight STAC tile index cache")
+    p_dem.add_argument("--log-file", type=Path, default=None, help="Optional log file path")
+
     # enrich-rainfall
     p_rf = sub.add_parser(
         "enrich-rainfall",
@@ -751,6 +763,25 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"gNATSGO enrichment: processed {res.processed}, enriched {res.enriched}, "
             f"cache_hits {res.cache_hits}, no_coverage {res.no_coverage}, errors {res.errors}."
+        )
+        return 0
+
+    if args.command == "enrich-dem":
+        from plant_ag_enet.enrich.dem_3dep import Dem3depEnricher
+
+        db.init_db()
+        enricher = Dem3depEnricher(db, cache_dir=args.cache_dir)
+        res = enricher.enrich_all(
+            limit=args.limit,
+            include_obscured=args.include_obscured,
+            workers=args.workers,
+            commit_batch_size=args.commit_batch,
+            log_file=args.log_file,
+        )
+        print(
+            f"3DEP DEM enrichment ({res.stop_reason}, {res.elapsed_seconds}s): "
+            f"processed={res.processed}, 10m={res.enriched_10m}, 30m={res.enriched_30m}, "
+            f"no_coverage={res.no_coverage}, errors={res.errors}, subtiles={res.subtiles_fetched}."
         )
         return 0
 

@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-radar = ["numpy>=2.0", "pyproj>=3.6", "netCDF4>=1.7"]
+radar = ["numpy>=2.0", "pyproj>=3.6", "netCDF4>=1.7", "imagecodecs>=2024.1"]
 cnn = ["torch>=2.2", "torchvision>=0.17", "scikit-learn>=1.4", "pillow>=10"]
 mlx = ["mlx-vlm>=0.8"]
 export = ["pyarrow>=15"]

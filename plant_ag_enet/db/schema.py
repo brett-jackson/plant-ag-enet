@@ -220,6 +220,15 @@ CREATE TABLE IF NOT EXISTS observation_gnatsgo (
 
 CREATE INDEX IF NOT EXISTS idx_obs_gnatsgo_mukey ON observation_gnatsgo (mukey);
 
+CREATE TABLE IF NOT EXISTS observation_topography (
+    inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
+    elev_m REAL,
+    slope_deg REAL,
+    aspect_deg REAL,
+    dem_source TEXT NOT NULL DEFAULT '3dep_10m',
+    enriched_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS weather_daily_cache (
     lat_grid REAL NOT NULL,
     lon_grid REAL NOT NULL,

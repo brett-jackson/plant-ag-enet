@@ -1914,6 +1914,125 @@ def test_coordinated_survives_internet_outage_and_graceful_pause(tmp_path: Path,
     assert not pause_file.exists()
 
 
+def test_dem_3dep_horn_math_predictor3_and_enrich_all(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify Horn's slope/aspect math, TIFF Predictor-3 float32 decoding, and standalone Dem3depEnricher."""
+    import math
+
+    import numpy as np
+
+    from plant_ag_enet.enrich import dem_3dep
+    from plant_ag_enet.enrich.dem_3dep import (
+        Dem3depEnricher,
+        DemCogIfd,
+        DemTileMeta,
+        compute_horn_slope_aspect,
+        decode_dem_subtile_float32,
+    )
+
+    # 1. Horn's slope & aspect math: planar surface sloping downhill toward Southeast (135°)
+    # Row increases South, Col increases East -> Northwest high, Southeast low
+    lat = 45.0
+    dx_deg = 1.0 / 10800.0
+    dy_deg = -1.0 / 10800.0
+    dx_m = abs(dx_deg) * 111320.0 * math.cos(math.radians(lat))
+    dy_m = abs(dy_deg) * 111132.0
+    # Target gradient: dz/dE = -0.1 (downhill East), dz/dN = +0.1 (downhill South) -> slope=atan(sqrt(0.02))~8.05°, aspect=135°
+    win = np.zeros((3, 3), dtype=np.float32)
+    for r in range(3):
+        for c in range(3):
+            x_e = (c - 1) * dx_m
+            y_n = (1 - r) * dy_m
+            win[r, c] = 500.0 - 0.1 * x_e + 0.1 * y_n
+    elev, slope, aspect = compute_horn_slope_aspect(win, lat_deg=lat, dx_deg=dx_deg, dy_deg=dy_deg)
+    assert elev == 500.0
+    assert slope is not None and abs(slope - 8.05) < 0.05
+    assert aspect is not None and abs(aspect - 135.0) < 0.5
+
+    # Flat surface -> aspect is None
+    flat_elev, flat_slope, flat_aspect = compute_horn_slope_aspect(
+        np.full((3, 3), 250.0, dtype=np.float32), lat_deg=lat, dx_deg=dx_deg, dy_deg=dy_deg
+    )
+    assert flat_elev == 250.0 and flat_slope == 0.0 and flat_aspect is None
+
+    # 2. TIFF Predictor-3 (float32 horizontal differencing) round-trip
+    orig = np.arange(16, dtype="<f4").reshape((4, 4)) + 123.5
+    raw_u8 = orig.view(np.uint8).reshape((4, 4, 4))
+    # Predictor 3 stores MSB..LSB byte planes per row, then horizontally differences across each row
+    msb_planes = np.transpose(raw_u8[:, :, ::-1], (0, 2, 1)).reshape((4, 16))
+    diffed = np.empty_like(msb_planes)
+    diffed[:, 0] = msb_planes[:, 0]
+    diffed[:, 1:] = (msb_planes[:, 1:].astype(np.int16) - msb_planes[:, :-1].astype(np.int16)) & 0xFF
+    ifd = DemCogIfd(
+        width=4, height=4, tile_w=4, tile_h=4, bits_per_sample=32,
+        compression=1, predictor=3, sample_format=3, endian="<",
+        offsets=(0,), counts=(64,),
+    )
+    decoded = decode_dem_subtile_float32(diffed.tobytes(), ifd)
+    assert np.allclose(decoded, orig)
+
+    # 3. End-to-end Dem3depEnricher.enrich_all() on mock sampler (skips obscured obs!)
+    db = Database(tmp_path / "dem_test.db")
+    _seed_species(db)
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.executemany(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                latitude, longitude, obscured, data_source, ingested_at
+            ) VALUES (?, ?, 'ACRU', 'Acer rubrum', '2025-06-01', ?, ?, ?, 'inaturalist', ?)
+            """,
+            [
+                (9001, "https://example.org/9001", 44.5, -93.5, 0, now),
+                (9002, "https://example.org/9002", 44.51, -93.49, 0, now),
+                (9003, "https://example.org/9003", 44.52, -93.48, 1, now),  # obscured -> skipped
+            ],
+        )
+
+    class _FakeDemSampler:
+        def __init__(self) -> None:
+            self.subtiles_fetched = 1
+            self.tile = DemTileMeta(
+                tile_id="n45w094-13", gsd=10.0,
+                bbox=(-94.0, 44.0, -93.0, 45.0),
+                transform=(dx_deg, 0.0, -94.0, 0.0, dy_deg, 45.0),
+                shape=(10800, 10800), href="https://example.org/tile.tif",
+            )
+            self.ifd = DemCogIfd(
+                width=10800, height=10800, tile_w=256, tile_h=256,
+                bits_per_sample=32, compression=1, predictor=1, sample_format=3,
+                endian="<", offsets=(0,), counts=(0,),
+            )
+
+        def find_tile_for_point(self, lat: float, lon: float) -> DemTileMeta | None:
+            return self.tile
+
+        def get_ifd(self, tile: DemTileMeta) -> DemCogIfd:
+            return self.ifd
+
+        def get_subtile(self, tile: DemTileMeta, ifd: DemCogIfd, tx: int, ty: int) -> np.ndarray:
+            return np.full((256, 256), 312.5, dtype=np.float32)
+
+        def sample_point_on_tile(self, tile: DemTileMeta, ifd: DemCogIfd, lat: float, lon: float) -> tuple[float, float, float | None]:
+            return (312.5, 4.2, 180.0)
+
+    monkeypatch.setattr(dem_3dep, "check_internet_reachable", lambda timeout_s=3.0: True)
+    enr = Dem3depEnricher(db, sampler=_FakeDemSampler())  # type: ignore[arg-type]
+    summary = enr.enrich_all(workers=2, commit_batch_size=10)
+    assert summary.processed == 2
+    assert summary.enriched_10m == 2
+    assert summary.errors == 0
+
+    with db.read_session() as conn:
+        rows = conn.execute(
+            "SELECT inat_id, elev_m, slope_deg, aspect_deg, dem_source FROM observation_topography ORDER BY inat_id"
+        ).fetchall()
+    assert [int(r["inat_id"]) for r in rows] == [9001, 9002]
+    assert rows[0]["elev_m"] == 312.5 and rows[0]["slope_deg"] == 4.2 and rows[0]["aspect_deg"] == 180.0
+    assert rows[0]["dem_source"] == "3dep_10m"
+
+
+
 
 
 
