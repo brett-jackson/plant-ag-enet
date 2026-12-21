@@ -122,7 +122,7 @@ class _BackboneExtractor:
         use_parallel_prep = len(images) >= 8
 
         # Pre-kick DINOv2 CPU preprocessing in parallel so it overlaps with ConvNeXt MPS execution
-        dino_bs = min(32 if self.use_fp16 else 16, batch_size)
+        dino_bs = min(64 if self.use_fp16 else 16, batch_size)
         dino_futures: list[Any] = []
         if self._dino_model is not None and self._dino_proc is not None and use_parallel_prep:
             for i in range(0, len(images), dino_bs):
@@ -544,7 +544,7 @@ def classify_photos_cnn_batch(
     first_photo_only: bool = True,
     reclassify: bool = False,
     download_workers: int = 24,
-    gpu_batch_size: int = 32,
+    gpu_batch_size: int = 64,
 ) -> tuple[int, int]:
     """High-throughput batched photo classification (double-buffered HTTP prefetch + MPS/GPU fp16)."""
     idx_filter = "AND p.photo_index = 0" if first_photo_only else ""
