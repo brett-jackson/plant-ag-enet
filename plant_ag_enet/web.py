@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import math
 import os
 import re
@@ -693,6 +694,9 @@ class HarvesterController:
         self._started_iso: str | None = None
         self._stopping: bool = False
         self._config: dict[str, Any] = dict(SOURCE_DEFAULT_CONFIGS[self.source])
+        self._log_stat_key: tuple[int, int] | None = None
+        self._log_cached_lines: list[str] = []
+        self._log_cached_metrics: dict[str, Any] | None = None
 
     def _read_pid_file(self) -> int | None:
         if not self.pid_file.exists():
@@ -950,8 +954,23 @@ class HarvesterController:
         if not running:
             self._stopping = False
             self._started_mono = None
-        all_recent = _tail_lines(self.log_file, max_lines=0)
-        metrics = _parse_run_metrics(all_recent)
+        all_recent: list[str]
+        metrics: dict[str, Any]
+        try:
+            st = self.log_file.stat()
+            stat_key: tuple[int, int] | None = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            stat_key = None
+        if stat_key is not None and stat_key == self._log_stat_key and self._log_cached_metrics is not None:
+            all_recent = self._log_cached_lines
+            metrics = dict(self._log_cached_metrics)
+        else:
+            all_recent = _tail_lines(self.log_file, max_lines=0)
+            parsed_metrics = _parse_run_metrics(all_recent)
+            self._log_stat_key = stat_key
+            self._log_cached_lines = all_recent
+            self._log_cached_metrics = parsed_metrics
+            metrics = dict(parsed_metrics)
         lines = all_recent[-max(1, tail_lines) :] if all_recent else []
         elapsed: float | None = None
         started_at: str | None = self._started_iso if running else metrics.get("started_at_log")
@@ -1118,6 +1137,55 @@ class MultiSourceHarvesterManager:
         }
         if overrides:
             self.controllers.update(overrides)
+        self._aux_lock = threading.Lock()
+        self._aux_cache: dict[str, Any] | None = None
+        self._aux_cache_ts: float = 0.0
+        self._aux_cache_ttl_s: float = 60.0
+        self._aux_refreshing: bool = False
+
+    def _compute_aux(self, db: Database | None) -> dict[str, Any]:
+        coverage = get_db_date_coverage_summary(db) if db is not None else {"by_source": {}, "exhausted_ranges": []}
+        cache_dir = (db.path.parent / "weather_rasters") if db is not None else Path("data/weather_rasters")
+        cache_gb = round(weather_cache_size_bytes(cache_dir) / (1024**3), 2)
+        auto_order = plan_auto_states(db) if db is not None else []
+        return {
+            "coverage": coverage,
+            "weather_cache_gb": cache_gb,
+            "auto_state_order": auto_order,
+        }
+
+    def _get_aux_cached(self, db: Database | None) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._aux_lock:
+            cached = self._aux_cache
+            age = now - self._aux_cache_ts
+            if cached is not None and age < self._aux_cache_ttl_s:
+                return cached
+            if cached is not None and not self._aux_refreshing:
+                self._aux_refreshing = True
+
+                def _bg_refresh() -> None:
+                    try:
+                        fresh = self._compute_aux(db)
+                        with self._aux_lock:
+                            self._aux_cache = fresh
+                            self._aux_cache_ts = time.monotonic()
+                    except Exception:
+                        logging.getLogger(__name__).debug("Harvester aux cache refresh failed", exc_info=True)
+                    finally:
+                        with self._aux_lock:
+                            self._aux_refreshing = False
+
+                threading.Thread(target=_bg_refresh, name="hv-aux-refresh", daemon=True).start()
+                return cached
+            if cached is not None:
+                return cached
+
+        fresh = self._compute_aux(db)
+        with self._aux_lock:
+            self._aux_cache = fresh
+            self._aux_cache_ts = time.monotonic()
+        return fresh
 
     def get(self, source: str | None = None) -> HarvesterController:
         key = (source or "inaturalist").strip().lower()
@@ -1127,15 +1195,12 @@ class MultiSourceHarvesterManager:
 
     def get_all_status(self, *, tail_lines: int = 120, db: Database | None = None) -> dict[str, Any]:
         statuses = {src: ctrl.get_status(tail_lines=tail_lines) for src, ctrl in self.controllers.items()}
-        coverage = get_db_date_coverage_summary(db) if db is not None else {"by_source": {}, "exhausted_ranges": []}
-        cache_dir = (db.path.parent / "weather_rasters") if db is not None else Path("data/weather_rasters")
-        cache_gb = round(weather_cache_size_bytes(cache_dir) / (1024**3), 2)
-        auto_order = plan_auto_states(db) if db is not None else []
+        aux = self._get_aux_cached(db)
         return {
             "sources": statuses,
-            "coverage": coverage,
-            "weather_cache_gb": cache_gb,
-            "auto_state_order": auto_order,
+            "coverage": aux["coverage"],
+            "weather_cache_gb": aux["weather_cache_gb"],
+            "auto_state_order": aux["auto_state_order"],
             "any_running": any(s["running"] for s in statuses.values()),
             "any_stopping": any(s["stopping"] for s in statuses.values()),
         }
@@ -1156,13 +1221,20 @@ class ExplorerQueries:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._overview_lock = threading.Lock()
+        self._overview_cache: dict[str, Any] | None = None
+        self._overview_cache_ts: float = 0.0
+        self._overview_cache_ttl_s: float = 30.0
+        self._overview_refreshing: bool = False
 
     def _connect_ro(self) -> sqlite3.Connection:
-        conn = self.db.connect()
+        conn = sqlite3.connect(self.db.path, timeout=45.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 45000;")
         conn.execute("PRAGMA query_only = ON;")
         return conn
 
-    def get_overview(self) -> dict[str, Any]:
+    def _compute_overview(self) -> dict[str, Any]:
         conn = self._connect_ro()
         try:
             summary = self.db.get_status_summary()
@@ -1189,22 +1261,40 @@ class ExplorerQueries:
                     """
                 ).fetchall()
             ]
-            families_obs = conn.execute(
-                """
-                SELECT COUNT(DISTINCT s.family)
-                FROM observations o
-                INNER JOIN species s ON s.usda_symbol = o.species_symbol
-                WHERE s.family IS NOT NULL AND s.family != ''
-                """
-            ).fetchone()[0]
-            genera_obs = conn.execute(
-                """
-                SELECT COUNT(DISTINCT s.genus)
-                FROM observations o
-                INNER JOIN species s ON s.usda_symbol = o.species_symbol
-                WHERE s.genus IS NOT NULL AND s.genus != ''
-                """
-            ).fetchone()[0]
+            if summary.get("species_substrate_stats", 0) > 0:
+                families_obs = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT s.family)
+                    FROM species_substrate_stats st
+                    INNER JOIN species s ON s.usda_symbol = st.species_symbol
+                    WHERE s.family IS NOT NULL AND s.family != ''
+                    """
+                ).fetchone()[0]
+                genera_obs = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT s.genus)
+                    FROM species_substrate_stats st
+                    INNER JOIN species s ON s.usda_symbol = st.species_symbol
+                    WHERE s.genus IS NOT NULL AND s.genus != ''
+                    """
+                ).fetchone()[0]
+            else:
+                families_obs = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT s.family)
+                    FROM observations o
+                    INNER JOIN species s ON s.usda_symbol = o.species_symbol
+                    WHERE s.family IS NOT NULL AND s.family != ''
+                    """
+                ).fetchone()[0]
+                genera_obs = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT s.genus)
+                    FROM observations o
+                    INNER JOIN species s ON s.usda_symbol = o.species_symbol
+                    WHERE s.genus IS NOT NULL AND s.genus != ''
+                    """
+                ).fetchone()[0]
             nwpl_by_status = [
                 dict(r)
                 for r in conn.execute(
@@ -1236,6 +1326,39 @@ class ExplorerQueries:
             return summary
         finally:
             conn.close()
+
+    def get_overview(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._overview_lock:
+            cached = self._overview_cache
+            age = now - self._overview_cache_ts
+            if cached is not None and age < self._overview_cache_ttl_s:
+                return cached
+            if cached is not None and not self._overview_refreshing:
+                self._overview_refreshing = True
+
+                def _bg_refresh() -> None:
+                    try:
+                        fresh = self._compute_overview()
+                        with self._overview_lock:
+                            self._overview_cache = fresh
+                            self._overview_cache_ts = time.monotonic()
+                    except Exception:
+                        logging.getLogger(__name__).debug("Overview cache refresh failed", exc_info=True)
+                    finally:
+                        with self._overview_lock:
+                            self._overview_refreshing = False
+
+                threading.Thread(target=_bg_refresh, name="overview-refresh", daemon=True).start()
+                return cached
+            if cached is not None:
+                return cached
+
+        fresh = self._compute_overview()
+        with self._overview_lock:
+            self._overview_cache = fresh
+            self._overview_cache_ts = time.monotonic()
+        return fresh
 
     def get_ph_comparison(self, *, min_obs: int = 5, limit: int = 15) -> dict[str, Any]:
         """Compare USDA PLANTS [pH_min, pH_max] against observed gNATSGO median pH across species."""
@@ -1721,6 +1844,123 @@ class ExplorerQueries:
                 clauses.append(f"sp.{col} LIKE ?")
                 params.append(f"%{q}%")
             where_sql = " AND ".join(clauses)
+
+            has_stats = int(conn.execute("SELECT COUNT(*) FROM species_substrate_stats").fetchone()[0]) > 0
+            if has_stats:
+                sp_rows = conn.execute(
+                    f"""
+                    SELECT
+                        sp.{col} AS taxon_name,
+                        st.n_observations,
+                        st.n_with_gnatsgo,
+                        st.dominant_substrate_code,
+                        st.dominant_substrate_group,
+                        st.gnatsgo_summary_json,
+                        r.n_observations AS n_rainfall,
+                        r.precip_30d_mean_mm,
+                        r.precip_365d_mean_mm
+                    FROM species_substrate_stats st
+                    INNER JOIN species sp ON sp.usda_symbol = st.species_symbol
+                    LEFT JOIN species_rainfall_phenology_stats r
+                      ON r.species_symbol = st.species_symbol AND r.phenology_stage = 'ALL'
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchall()
+
+                agg: dict[str, dict[str, Any]] = {}
+                for r in sp_rows:
+                    tname = str(r["taxon_name"])
+                    rec = agg.get(tname)
+                    if rec is None:
+                        rec = {
+                            "taxon_name": tname,
+                            "rank": col,
+                            "n_species_observed": 0,
+                            "n_observations": 0,
+                            "n_gnatsgo": 0,
+                            "n_rainfall": 0,
+                            "ph_sum": 0.0,
+                            "ph_w": 0,
+                            "sand_sum": 0.0,
+                            "sand_w": 0,
+                            "p30_sum": 0.0,
+                            "p30_w": 0,
+                            "p365_sum": 0.0,
+                            "p365_w": 0,
+                            "sub_weights": Counter(),
+                            "sub_groups": {},
+                        }
+                        agg[tname] = rec
+                    n_obs = int(r["n_observations"] or 0)
+                    n_gn = int(r["n_with_gnatsgo"] or 0)
+                    n_rn = int(r["n_rainfall"] or 0)
+                    rec["n_species_observed"] += 1
+                    rec["n_observations"] += n_obs
+                    rec["n_gnatsgo"] += n_gn
+                    rec["n_rainfall"] += n_rn
+
+                    code = r["dominant_substrate_code"]
+                    grp = r["dominant_substrate_group"]
+                    if code and code != "UNKN":
+                        rec["sub_weights"][code] += max(1, n_obs)
+                        if grp:
+                            rec["sub_groups"][code] = grp
+
+                    gsum_raw = r["gnatsgo_summary_json"]
+                    if gsum_raw:
+                        cont = json.loads(gsum_raw).get("continuous") or {}
+                        ph_d = cont.get("ph_h2o") or {}
+                        if ph_d.get("mean") is not None and (ph_d.get("n") or 0) > 0:
+                            w = int(ph_d["n"])
+                            rec["ph_sum"] += float(ph_d["mean"]) * w
+                            rec["ph_w"] += w
+                        sa_d = cont.get("sand_pct") or {}
+                        if sa_d.get("mean") is not None and (sa_d.get("n") or 0) > 0:
+                            w = int(sa_d["n"])
+                            rec["sand_sum"] += float(sa_d["mean"]) * w
+                            rec["sand_w"] += w
+
+                    if n_rn > 0:
+                        if r["precip_30d_mean_mm"] is not None:
+                            rec["p30_sum"] += float(r["precip_30d_mean_mm"]) * n_rn
+                            rec["p30_w"] += n_rn
+                        if r["precip_365d_mean_mm"] is not None:
+                            rec["p365_sum"] += float(r["precip_365d_mean_mm"]) * n_rn
+                            rec["p365_w"] += n_rn
+
+                min_o = max(1, min_obs)
+                filtered = [v for v in agg.values() if v["n_observations"] >= min_o]
+                filtered.sort(key=lambda v: (-v["n_observations"], v["taxon_name"]))
+                total = len(filtered)
+                page_raw = filtered[offset : offset + max(1, min(200, limit))]
+
+                page: list[dict[str, Any]] = []
+                for rec in page_raw:
+                    tname = rec["taxon_name"]
+                    dom_code = rec["sub_weights"].most_common(1)[0][0] if rec["sub_weights"] else None
+                    total_us = conn.execute(
+                        f"SELECT COUNT(*) FROM species WHERE {col} = ? COLLATE NOCASE",
+                        (tname,),
+                    ).fetchone()[0]
+                    page.append(
+                        {
+                            "taxon_name": tname,
+                            "rank": col,
+                            "n_species_observed": rec["n_species_observed"],
+                            "total_us_species": total_us,
+                            "n_observations": rec["n_observations"],
+                            "n_gnatsgo": rec["n_gnatsgo"],
+                            "n_rainfall": rec["n_rainfall"],
+                            "avg_ph": round(rec["ph_sum"] / rec["ph_w"], 2) if rec["ph_w"] > 0 else None,
+                            "avg_sand_pct": round(rec["sand_sum"] / rec["sand_w"], 1) if rec["sand_w"] > 0 else None,
+                            "avg_precip_30d_mm": round(rec["p30_sum"] / rec["p30_w"], 1) if rec["p30_w"] > 0 else None,
+                            "avg_precip_365d_mm": round(rec["p365_sum"] / rec["p365_w"], 1) if rec["p365_w"] > 0 else None,
+                            "dominant_substrate_code": dom_code,
+                            "dominant_substrate_group": rec["sub_groups"].get(dom_code) if dom_code else None,
+                        }
+                    )
+                return {"rank": col, "total": total, "items": page}
 
             rows = conn.execute(
                 f"""

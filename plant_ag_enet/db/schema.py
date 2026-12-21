@@ -675,7 +675,7 @@ class Database:
             conn.execute("DELETE FROM ingest_cursors WHERE cursor_key = ?", (cursor_key,))
 
     def get_status_summary(self) -> dict[str, Any]:
-        with self.session() as conn:
+        with self.read_session() as conn:
             counts: dict[str, Any] = {}
             for table in [
                 "species",

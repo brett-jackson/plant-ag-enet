@@ -21,6 +21,7 @@ import os
 import queue
 import re
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -162,18 +163,22 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
 
 def plan_auto_states(db: Database) -> list[str]:
     """Return all 51 US states (+DC) ordered from fewest to most observations in the DB."""
-    db.init_db()
-    with db.read_session() as conn:
-        counts = dict(
-            conn.execute(
-                """
-                SELECT state_code, COUNT(*)
-                FROM observations
-                WHERE state_code IS NOT NULL AND state_code != ''
-                GROUP BY state_code
-                """
-            ).fetchall()
-        )
+    if not db.path.exists():
+        return sorted(US_STATE_INAT_PLACE_IDS.keys())
+    try:
+        with db.read_session() as conn:
+            counts = dict(
+                conn.execute(
+                    """
+                    SELECT state_code, COUNT(*)
+                    FROM observations
+                    WHERE state_code IS NOT NULL AND state_code != ''
+                    GROUP BY state_code
+                    """
+                ).fetchall()
+            )
+    except sqlite3.OperationalError:
+        counts = {}
     return sorted(
         US_STATE_INAT_PLACE_IDS.keys(),
         key=lambda st: (int(counts.get(st, 0)), st),

@@ -246,7 +246,7 @@ def subtract_covered_ranges(
 
 def get_db_date_coverage_summary(db: Database) -> dict[str, Any]:
     """Summarize existing observation date ranges and exhausted intervals per data source."""
-    with db.session() as conn:
+    with db.read_session() as conn:
         obs_ranges = [
             dict(r)
             for r in conn.execute(
