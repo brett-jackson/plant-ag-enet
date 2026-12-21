@@ -822,6 +822,38 @@ def test_outlier_detection_review_and_http_api(tmp_path: Path) -> None:
             (outlier_id, now),
         )
 
+        # Insert an observation with extreme rainfall only (normal temp, soil, substrate) ->
+        # must NOT be flagged as an outlier now that rainfall σ is excluded.
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                latitude, longitude, obscured, state_code, data_source, ingested_at
+            ) VALUES (-8888, 'https://example.org/storm', 'ERFA2', 'Eriogonum fasciculatum', '2024-05-01', 33.9, -116.5, 0, 'CA', 'inaturalist', ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            """
+            INSERT INTO observation_substrates (
+                inat_id, source, substrate_code, substrate_group, confidence, photo_id, classified_at
+            ) VALUES (-8888, 'photo_vision', 'SAND', 'SOIL', 0.88, 0, ?)
+            """,
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO observation_gnatsgo (inat_id, mukey, is_obscured_coord, status, enriched_at) VALUES (-8888, 'MU_TYP', 0, 'ok', ?)",
+            (now,),
+        )
+        conn.execute(
+            """
+            INSERT INTO observation_rainfall (
+                inat_id, grid_lat, grid_lon, precip_30d_mm, precip_365d_mm, mean_temp_30d_c, water_balance_30d_mm, enriched_at
+            ) VALUES (-8888, 33.9, -116.5, 420.0, 3200.0, 24.0, 360.0, ?)
+            """,
+            (now,),
+        )
+
     res = compute_outliers(db, min_species_obs=8)
     assert res.total_outliers == 1
     assert res.multi_axis_outliers == 1

@@ -46,11 +46,12 @@ _SOIL_METRICS: tuple[tuple[str, str, str, float, bool], ...] = (
     ("slope_pct", "Slope", "%", 6.0, False),
 )
 
+# Rainfall/moisture σ metrics (`precip_365d_mm`, `precip_30d_mm`, `water_balance_30d_mm`)
+# were intentionally removed from outlier detection: transient storms and unmodeled
+# microtopography/hydrology dominate rainfall variance without indicating site unsuitability
+# unless paired with phenology-conditioned baselines or recorded moisture bounds.
 _WEATHER_METRICS: tuple[tuple[str, str, str, float, bool], ...] = (
-    ("precip_365d_mm", "365d precip", "mm", 90.0, False),
-    ("precip_30d_mm", "30d precip", "mm", 28.0, False),
     ("mean_temp_30d_c", "30d temp", "°C", 3.5, False),
-    ("water_balance_30d_mm", "30d water balance", "mm", 40.0, False),
 )
 
 
@@ -120,7 +121,7 @@ def compute_outliers(
     db.init_db()
     now = utc_now_iso()
 
-    with db.session() as conn:
+    with db.read_session() as conn:
         # 1. Identify eligible species (>= min_species_obs distinct ~1 km locations)
         eligible_rows = conn.execute(
             """
@@ -147,7 +148,8 @@ def compute_outliers(
             for r in eligible_rows
         }
         if not eligible_species:
-            conn.execute("DELETE FROM observation_outliers")
+            with db.session() as wconn:
+                wconn.execute("DELETE FROM observation_outliers")
             return OutlierComputeSummary(0, 0, 0, 0, 0, 0, round(time.monotonic() - t0, 2))
 
         obs_species: dict[int, str] = {}
@@ -366,12 +368,14 @@ def compute_outliers(
                     reasons_by_obs[oid].extend(obs_reasons[:2])
 
         # ------------------------------------------------------------------
-        # 4. Axis 3: WEATHER / RAINFALL outliers (1-km deduplicated baselines)
+        # 4. Axis 3: WEATHER / TEMPERATURE outliers (1-km deduplicated baselines)
+        #    Note: rainfall σ is excluded from outlier scoring; 365d precip median
+        #    is retained only as contextual species profile metadata.
         # ------------------------------------------------------------------
         rain_rows = conn.execute(
             """
             SELECT o.inat_id, o.species_symbol, o.latitude, o.longitude,
-                   r.precip_365d_mm, r.precip_30d_mm, r.mean_temp_30d_c, r.water_balance_30d_mm
+                   r.precip_365d_mm, r.mean_temp_30d_c
             FROM observation_rainfall r
             INNER JOIN observations o ON o.inat_id = r.inat_id
             WHERE o.species_symbol IS NOT NULL
@@ -395,14 +399,18 @@ def compute_outliers(
                 continue
             metric_stats = {}
             prof_parts = []
+            p365_vals = [float(r["precip_365d_mm"]) for r in base_rows if r["precip_365d_mm"] is not None]
+            if len(p365_vals) >= min_species_obs:
+                p365_med, _, _ = _robust_center_scale(p365_vals, min_scale=90.0, use_log1p=False)
+                prof_parts.append(f"365d precip {p365_med:.0f}mm")
             for col, label, unit, min_sc, use_log in _WEATHER_METRICS:
                 vals = [float(r[col]) for r in base_rows if r[col] is not None]
                 if len(vals) < min_species_obs:
                     continue
                 raw_med, t_med, sc = _robust_center_scale(vals, min_scale=min_sc, use_log1p=use_log)
                 metric_stats[col] = (raw_med, t_med, sc, label, unit, use_log)
-                if col in ("precip_365d_mm", "mean_temp_30d_c"):
-                    prof_parts.append(f"{label} {raw_med:.0f}{unit}" if col == "precip_365d_mm" else f"{label} {raw_med:.1f}{unit}")
+                if col == "mean_temp_30d_c":
+                    prof_parts.append(f"{label} {raw_med:.1f}{unit}")
             if prof_parts:
                 species_profiles[sym]["typical_weather"] = ", ".join(prof_parts)
 
@@ -481,8 +489,9 @@ def compute_outliers(
                 )
             )
 
-        conn.execute("DELETE FROM observation_outliers")
-        conn.executemany(
+    with db.session() as wconn:
+        wconn.execute("DELETE FROM observation_outliers")
+        wconn.executemany(
             """
             INSERT INTO observation_outliers (
                 inat_id, species_symbol, scientific_name, n_species_obs,
