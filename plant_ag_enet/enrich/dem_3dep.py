@@ -311,6 +311,27 @@ def compute_horn_slope_aspect(
     return (round(center, 2), round(slope_deg, 2), round(aspect_deg, 1))
 
 
+def _safe_dem_transform(
+    bbox: tuple[float, float, float, float],
+    shape: tuple[int, int],
+    raw_tf: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    """Derive exact pixel scale from `(bbox, shape)` when STAC `proj:transform` is truncated.
+
+    Planetary Computer's `3dep-seamless` STAC JSON rounds `9.2592593e-05` to `1e-05` on ~10%
+    of tiles, shifting pixel indices out of bounds. Computing `(maxlon-minlon)/width` and
+    `-(maxlat-minlat)/height` from the exact North-up tile `bbox` and `shape` is immune.
+    """
+    minlon, minlat, maxlon, maxlat = bbox
+    h, w = shape
+    if h > 0 and w > 0 and maxlon > minlon and maxlat > minlat:
+        dx = (maxlon - minlon) / float(w)
+        dy = -(maxlat - minlat) / float(h)
+        if abs(raw_tf[0] - dx) > 0.02 * dx or abs(raw_tf[4] - dy) > 0.02 * abs(dy):
+            return (dx, 0.0, minlon, 0.0, dy, maxlat)
+    return raw_tf
+
+
 class Dem3depSampler:
     """Thread-safe USGS 3DEP Seamless COG sampler with on-demand STAC tile index & LRU subtile cache."""
 
@@ -359,12 +380,15 @@ class Dem3depSampler:
                 return
             data = json.loads(p.read_text(encoding="utf-8"))
             for item in data.get("tiles", []):
+                bb = tuple(float(x) for x in item["bbox"][:4])
+                shp = (int(item["shape"][0]), int(item["shape"][1]))
+                raw_tf = tuple(float(x) for x in item["transform"][:6])
                 meta = DemTileMeta(
                     tile_id=str(item["id"]),
                     gsd=float(item["gsd"]),
-                    bbox=tuple(float(x) for x in item["bbox"][:4]),  # type: ignore[arg-type]
-                    transform=tuple(float(x) for x in item["transform"][:6]),  # type: ignore[arg-type]
-                    shape=(int(item["shape"][0]), int(item["shape"][1])),
+                    bbox=bb,  # type: ignore[arg-type]
+                    transform=_safe_dem_transform(bb, shp, raw_tf),  # type: ignore[arg-type]
+                    shape=shp,
                     href=str(item["href"]),
                 )
                 self._tiles_by_id[meta.tile_id] = meta
@@ -425,13 +449,16 @@ class Dem3depSampler:
                 if not bb or not asset or not tf or not shp:
                     continue
                 gsd = float(props.get("gsd") or (10.0 if str(f["id"]).endswith("-13") else 30.0))
+                bb_t = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+                shp_t = (int(shp[0]), int(shp[1]))
+                raw_tf_t = (float(tf[0]), float(tf[1]), float(tf[2]), float(tf[3]), float(tf[4]), float(tf[5]))
                 found.append(
                     DemTileMeta(
                         tile_id=str(f["id"]),
                         gsd=gsd,
-                        bbox=(float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])),
-                        transform=(float(tf[0]), float(tf[1]), float(tf[2]), float(tf[3]), float(tf[4]), float(tf[5])),
-                        shape=(int(shp[0]), int(shp[1])),
+                        bbox=bb_t,
+                        transform=_safe_dem_transform(bb_t, shp_t, raw_tf_t),
+                        shape=shp_t,
                         href=str(asset["href"]),
                     )
                 )
