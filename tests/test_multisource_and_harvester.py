@@ -2032,6 +2032,126 @@ def test_dem_3dep_horn_math_predictor3_and_enrich_all(tmp_path: Path, monkeypatc
     assert rows[0]["dem_source"] == "3dep_10m"
 
 
+def test_phenology_precision_rules_and_usa_npn_mapping(tmp_path: Path) -> None:
+    """Verify USA-NPN strict bud/open-flower/ripe-fruit mapping, NO_LIVE_LEAVES & freezing fruiting suppression,
+    stage-swap & Jan-1 date flags, and per-(site, species) repeat capping."""
+    from plant_ag_enet.ingest.usa_npn import parse_usa_npn_phenophase
+    from plant_ag_enet.stats.outliers import compute_outliers
+    from plant_ag_enet.taxonomy import PhenologyStage
+
+    # 1. Strict USA-NPN phenophase mapping
+    assert parse_usa_npn_phenophase("Flowers or flower buds") == [(PhenologyStage.BUDDING, "flower_buds")]
+    assert parse_usa_npn_phenophase("Open flowers") == [(PhenologyStage.FLOWERING, "open_flowers")]
+    assert parse_usa_npn_phenophase("Ripe fruits") == [(PhenologyStage.FRUITING, "ripe_fruits")]
+    assert parse_usa_npn_phenophase("Fruits") == [(PhenologyStage.FRUITING, "unripe_or_general_fruits")]
+
+    # 2. Outlier precision rules
+    db = Database(tmp_path / "pheno_precision.db")
+    db.init_db()
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO species (usda_symbol, scientific_name, common_name, family, updated_at) "
+            "VALUES ('COFL2', 'Cornus florida', 'Flowering dogwood', 'Cornaceae', ?)",
+            (now,),
+        )
+        # 12 baseline flowering cells around May 1 (DOY 121) & 12 baseline fruiting cells around Sep 15 (DOY 258)
+        for i in range(12):
+            lat = 36.0 + i * 0.1
+            lon = -84.0 + i * 0.1
+            f_oid = 1000 + i
+            fr_oid = 2000 + i
+            conn.execute(
+                "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+                "latitude, longitude, obscured, state_code, data_source, ingested_at) "
+                "VALUES (?, ?, 'COFL2', 'Cornus florida', '2024-05-01', 121, ?, ?, 0, 'TN', 'inaturalist', ?)",
+                (f_oid, f"https://example.org/{f_oid}", lat, lon, now),
+            )
+            conn.execute(
+                "INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (?, 'FLOWERING', 'flowers')",
+                (f_oid,),
+            )
+            conn.execute(
+                "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+                "latitude, longitude, obscured, state_code, data_source, ingested_at) "
+                "VALUES (?, ?, 'COFL2', 'Cornus florida', '2024-09-15', 258, ?, ?, 0, 'TN', 'inaturalist', ?)",
+                (fr_oid, f"https://example.org/{fr_oid}", lat + 0.02, lon + 0.02, now),
+            )
+            conn.execute(
+                "INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (?, 'FRUITING', 'fruits')",
+                (fr_oid,),
+            )
+
+        # Case A: Dead winter stalk (FRUITING + NO_LIVE_LEAVES) -> MUST be suppressed
+        conn.execute(
+            "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+            "latitude, longitude, obscured, state_code, data_source, ingested_at) "
+            "VALUES (8001, 'https://example.org/8001', 'COFL2', 'Cornus florida', '2024-02-15', 46, 36.5, -83.5, 0, 'TN', 'inaturalist', ?)",
+            (now,),
+        )
+        conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (8001, 'FRUITING', 'fruits')")
+        conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (8001, 'NO_LIVE_LEAVES', 'foliar')")
+
+        # Case B: Freezing winter FRUITING (-3°C) -> MUST be suppressed
+        conn.execute(
+            "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+            "latitude, longitude, obscured, state_code, data_source, ingested_at) "
+            "VALUES (8002, 'https://example.org/8002', 'COFL2', 'Cornus florida', '2024-02-10', 41, 36.6, -83.6, 0, 'TN', 'inaturalist', ?)",
+            (now,),
+        )
+        conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (8002, 'FRUITING', 'fruits')")
+        conn.execute(
+            "INSERT INTO observation_rainfall (inat_id, grid_lat, grid_lon, mean_temp_30d_c, enriched_at) VALUES (8002, 36.6, -83.6, -3.0, ?)",
+            (now,),
+        )
+
+        # Case C: Legacy USA-NPN dormant bud (BUDDING + FLOWERING, category='reproductive') -> MUST be suppressed
+        conn.execute(
+            "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+            "latitude, longitude, obscured, state_code, data_source, place_guess, ingested_at) "
+            "VALUES (8003, 'https://example.org/8003', 'COFL2', 'Cornus florida', '2024-01-20', 20, 36.5, -83.5, 0, 'TN', 'usa_npn', 'USA-NPN Site #99', ?)",
+            (now,),
+        )
+        conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (8003, 'FLOWERING', 'reproductive')")
+        conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (8003, 'BUDDING', 'reproductive')")
+
+        # Case D: Likely stage swap (FLOWERING on Sep 14, 1d from typical fruiting peak Sep 15!) -> flagged with likely_stage_swap
+        conn.execute(
+            "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+            "latitude, longitude, obscured, state_code, data_source, ingested_at) "
+            "VALUES (8004, 'https://example.org/8004', 'COFL2', 'Cornus florida', '2024-09-14', 257, 36.5, -83.5, 0, 'TN', 'inaturalist', ?)",
+            (now,),
+        )
+        conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (8004, 'FLOWERING', 'flowers')")
+
+        # Case E: Jan 1 default date artifact + 4 repeats at exact same site -> flagged with jan1_default_date AND capped at 2
+        for k in range(4):
+            oid = 8010 + k
+            conn.execute(
+                "INSERT INTO observations (inat_id, url, species_symbol, scientific_name, observed_on, observed_doy, "
+                "latitude, longitude, obscured, state_code, data_source, ingested_at) "
+                "VALUES (?, ?, 'COFL2', 'Cornus florida', '2020-01-01', 1, 36.2, -83.2, 0, 'TN', 'inaturalist', ?)",
+                (oid, f"https://example.org/{oid}", now),
+            )
+            conn.execute("INSERT INTO observation_phenology (inat_id, phenology_stage, phenology_category) VALUES (?, 'FLOWERING', 'flowers')", (oid,))
+
+    compute_outliers(db, min_species_obs=8)
+    with db.read_session() as conn:
+        out_rows = {
+            int(r["inat_id"]): json.loads(r["reasons_json"])
+            for r in conn.execute("SELECT inat_id, reasons_json FROM observation_outliers").fetchall()
+        }
+
+    assert 8001 not in out_rows  # NO_LIVE_LEAVES fruiting suppressed
+    assert 8002 not in out_rows  # freezing fruiting suppressed
+    assert 8003 not in out_rows  # legacy USA-NPN bud+flower suppressed
+    assert 8004 in out_rows and any(r["metric"] == "likely_stage_swap" for r in out_rows[8004])
+    jan1_kept = [oid for oid in (8010, 8011, 8012, 8013) if oid in out_rows]
+    assert len(jan1_kept) == 2  # per-(site, species, stage) cap = 2
+    assert any(r["metric"] == "jan1_default_date" for r in out_rows[jan1_kept[0]])
+
+
+
 
 
 

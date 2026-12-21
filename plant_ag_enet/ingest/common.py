@@ -39,7 +39,11 @@ _PHENO_RULES: tuple[tuple[re.Pattern[str], PhenologyStage, str], ...] = (
         "reproductive",
     ),
     (
-        re.compile(r"\b(open\s+flowers?|flowering|flowers?|in\s+bloom|anthesis|fl\.?|fls\.?|pollen\s+release)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(open\s+flowers?|flowering|in\s+bloom|anthesis|fl\.?|fls\.?|pollen\s+release)\b"
+            r"|\bflowers?\b(?!\s+or\s+flower\s+buds?\b)(?!\s+buds?\b)",
+            re.IGNORECASE,
+        ),
         PhenologyStage.FLOWERING,
         "reproductive",
     ),

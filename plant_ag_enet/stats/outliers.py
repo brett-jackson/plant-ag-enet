@@ -145,15 +145,35 @@ def _compute_phenology_axis(
     min_r_len: float = 0.55,
     phenology_z_threshold: float = 3.8,
     min_resid_days: float = 50.0,
+    fruiting_z_threshold: float = 4.4,
+    fruiting_min_resid_days: float = 60.0,
+    stage_swap_window_days: float = 15.0,
+    max_per_site_species: int = 2,
 ) -> tuple[dict[int, str], dict[int, float], dict[int, list[dict[str, Any]]]]:
-    """Detect latitude-conditioned FLOWERING & FRUITING timing anomalies + co-occurring weather signals."""
+    """Detect latitude-conditioned FLOWERING & FRUITING anomalies + co-occurring weather signals.
+
+    Precision hardening (calibrated by Helium visual + metadata audits):
+      1. Prioritizes FLOWERING over FRUITING (77% vs 20% genuine off-season rate) via a
+         stricter threshold & 0.78× ranking weight on FRUITING, and suppresses FRUITING when
+         `NO_LIVE_LEAVES` or freezing temperatures co-occur (dead winter stalks / seedheads).
+      2. Respects USA-NPN strict phenophase categories: excludes ambiguous legacy USA-NPN
+         `FLOWERING+BUDDING` ("Flowers or flower buds") unless `phenology_category='open_flowers'`,
+         and requires `phenology_category='ripe_fruits'` for USA-NPN `FRUITING`.
+      3. Flags `YYYY-01-01` placeholder dates (`jan1_default_date`) and cross-checks stage swaps
+         (`likely_stage_swap` when a flagged FLOWERING date lands within ±15d of the species'
+         expected FRUITING peak at that latitude, or vice versa).
+      4. Caps output to at most `max_per_site_species` (default 2) hits per `(species, stage, site)`
+         so single winter monitoring stations cannot flood the outlier queue.
+    """
     prev_rf = conn.row_factory
     conn.row_factory = None
     try:
         rows = conn.execute(
             """
             SELECT o.inat_id, o.species_symbol, o.observed_on,
-                   o.observed_doy, o.latitude, o.longitude, p.phenology_stage
+                   o.observed_doy, o.latitude, o.longitude, p.phenology_stage,
+                   COALESCE(p.phenology_category, ''), COALESCE(o.data_source, ''),
+                   COALESCE(o.place_guess, '')
             FROM observation_phenology p
             INNER JOIN observations o ON o.inat_id = p.inat_id
             WHERE p.phenology_stage IN ('FLOWERING', 'FRUITING')
@@ -162,20 +182,46 @@ def _compute_phenology_axis(
               AND o.latitude IS NOT NULL AND o.longitude IS NOT NULL
             """
         ).fetchall()
+        no_live_leaves_ids: set[int] = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT inat_id FROM observation_phenology WHERE phenology_stage = 'NO_LIVE_LEAVES'"
+            ).fetchall()
+        }
+        npn_budding_ids: set[int] = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT op.inat_id
+                FROM observation_phenology op
+                INNER JOIN observations o ON o.inat_id = op.inat_id
+                WHERE op.phenology_stage = 'BUDDING' AND o.data_source = 'usa_npn'
+                """
+            ).fetchall()
+        }
     finally:
         conn.row_factory = prev_rf
 
     by_sp_stage: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
     for r in rows:
         sym = r[1]
-        if sym in eligible_species:
-            by_sp_stage[(sym, r[6])].append(r)
+        if sym not in eligible_species:
+            continue
+        oid = int(r[0])
+        stage = str(r[6])
+        cat = str(r[7])
+        src = str(r[8])
+        # Strict USA-NPN phenophase gating: ignore dormant flower buds & unripe/persistent winter fruits
+        if src == "usa_npn":
+            if stage == "FLOWERING" and cat != "open_flowers" and oid in npn_budding_ids:
+                continue
+            if stage == "FRUITING" and cat != "ripe_fruits":
+                continue
+        by_sp_stage[(sym, stage)].append(r)
 
-    pheno_species: dict[int, str] = {}
-    pheno_scores: dict[int, float] = {}
-    pheno_reasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    hit_meta: dict[int, tuple[str, str, float, float, str]] = {}
-
+    # Pass 1: Fit latitude-conditioned circular baselines for every eligible (species, stage)
+    # so Pass 2 can cross-check FLOWERING <-> FRUITING annotator stage swaps!
+    stage_models: dict[tuple[str, str], tuple[float, float, float, float, float]] = {}
     for (sym, stage), items in by_sp_stage.items():
         cell_buckets: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
         for r in items:
@@ -215,12 +261,29 @@ def _compute_phenology_axis(
         mad_r = float(np.median(np.abs(base_resids - float(np.median(base_resids)))))
         resid_scale = max(1.4826 * mad_r, 18.0)
 
+        stage_models[(sym, stage)] = (mean_doy, intercept, slope, lat_med, resid_scale)
+
         stage_lbl = "flowering" if stage == "FLOWERING" else "fruiting"
         peak_str = _doy_to_month_day((mean_doy + intercept) % 365.25)
         slope_str = f", {slope:+.1f}d/°N" if abs(slope) >= 0.5 else ""
         prev_prof = species_profiles[sym].get("typical_phenology")
         entry_prof = f"{stage_lbl} ~{peak_str} (lat {lat_med:.0f}°N{slope_str})"
         species_profiles[sym]["typical_phenology"] = f"{prev_prof}; {entry_prof}" if prev_prof else entry_prof
+
+    # Pass 2: Score anomalies with stage prioritization, NO_LIVE_LEAVES suppression,
+    # stage-swap cross-checking, Jan 1 artifact flagging, and per-(site, species) capping.
+    raw_hits: list[dict[str, Any]] = []
+    for (sym, stage), model in stage_models.items():
+        items = by_sp_stage[(sym, stage)]
+        mean_doy, intercept, slope, lat_med, resid_scale = model
+        stage_lbl = "flowering" if stage == "FLOWERING" else "fruiting"
+        other_stage = "FRUITING" if stage == "FLOWERING" else "FLOWERING"
+        other_lbl = "fruiting" if other_stage == "FRUITING" else "flowering"
+        other_model = stage_models.get((sym, other_stage))
+
+        z_thr = phenology_z_threshold if stage == "FLOWERING" else max(phenology_z_threshold, fruiting_z_threshold)
+        d_thr = min_resid_days if stage == "FLOWERING" else max(min_resid_days, fruiting_min_resid_days)
+        stage_wt = 1.0 if stage == "FLOWERING" else 0.78
 
         all_doys = np.array([float(r[3]) for r in items], dtype=np.float64)
         all_lats = np.array([float(r[4]) for r in items], dtype=np.float64)
@@ -229,47 +292,111 @@ def _compute_phenology_axis(
         all_resids = _signed_circ_diff(all_deltas, all_exp)
         all_z = np.abs(all_resids) / resid_scale
 
-        hit_idxs = np.flatnonzero((all_z >= phenology_z_threshold) & (np.abs(all_resids) >= min_resid_days))
+        hit_idxs = np.flatnonzero((all_z >= z_thr) & (np.abs(all_resids) >= d_thr))
         for idx in hit_idxs:
             r = items[int(idx)]
             oid = int(r[0])
+            # Suppress dead winter stalks / standing seedheads when NO_LIVE_LEAVES co-occurs with FRUITING
+            if stage == "FRUITING" and oid in no_live_leaves_ids:
+                continue
+
             res_d = float(all_resids[idx])
             z_d = float(all_z[idx])
+            lat_f = float(r[4])
+            lon_f = float(r[5])
+            obs_on = str(r[2] or "")
+            place_g = str(r[9] or "")
             exp_doy = (mean_doy + float(all_exp[idx])) % 365.25
             obs_doy = int(r[3])
-            score = round(min(12.0, z_d), 2)
             direction = "late" if res_d > 0 else "early"
 
-            pheno_species[oid] = sym
-            if score > pheno_scores.get(oid, 0.0):
-                pheno_scores[oid] = score
-                hit_meta[oid] = (sym, stage, float(r[4]), float(r[5]), str(r[2] or ""))
+            base_score = min(12.0, z_d) * stage_wt
+            extra_reasons: list[dict[str, Any]] = []
 
-            pheno_reasons[oid].append(
+            # Cross-check against the opposite stage's expected peak at this latitude (annotator swap detector)
+            is_swap = False
+            if other_model is not None:
+                o_mean, o_int, o_slp, o_lmed, _o_sc = other_model
+                o_exp_doy = (o_mean + o_int + o_slp * (lat_f - o_lmed)) % 365.25
+                diff_other = abs(float(_signed_circ_diff(np.array([float(obs_doy)]), o_exp_doy)[0]))
+                if diff_other <= stage_swap_window_days:
+                    is_swap = True
+                    extra_reasons.append(
+                        {
+                            "axis": "phenology",
+                            "metric": "likely_stage_swap",
+                            "obs": f"{stage_lbl} on {_doy_to_month_day(obs_doy)}",
+                            "expected": f"typical {other_lbl} ~{_doy_to_month_day(o_exp_doy)}",
+                            "score": 1.0,
+                            "detail": (
+                                f"Likely stage swap: date lands within {diff_other:.0f}d of typical "
+                                f"{other_lbl} peak (~{_doy_to_month_day(o_exp_doy)} at {lat_f:.1f}°N)"
+                            ),
+                        }
+                    )
+
+            # Flag YYYY-01-01 placeholder/default dates (unless Jan 1 is near the species' expected season)
+            is_jan1 = False
+            if obs_on.endswith("-01-01") and abs(float(_signed_circ_diff(np.array([1.0]), exp_doy)[0])) > 25.0:
+                is_jan1 = True
+                extra_reasons.append(
+                    {
+                        "axis": "phenology",
+                        "metric": "jan1_default_date",
+                        "obs": obs_on,
+                        "expected": f"~{_doy_to_month_day(exp_doy)}",
+                        "score": 1.0,
+                        "detail": f"Possible Jan 1 default/placeholder date ({obs_on})",
+                    }
+                )
+
+            # Mildly demote probable data-quality artifacts below genuine anomalies while keeping them visible
+            if is_swap or is_jan1:
+                base_score = max(phenology_z_threshold, base_score * 0.72)
+
+            score = round(base_score, 2)
+            site_key = (
+                place_g
+                if place_g.startswith("USA-NPN Site #")
+                else f"{round(lat_f * 100)},{round(lon_f * 100)}"
+            )
+            primary_reason = {
+                "axis": "phenology",
+                "metric": f"{stage_lbl}_doy",
+                "obs": _doy_to_month_day(obs_doy),
+                "expected": _doy_to_month_day(exp_doy),
+                "score": score,
+                "detail": (
+                    f"{stage.title()} on {_doy_to_month_day(obs_doy)} (DOY {obs_doy}) vs "
+                    f"expected ~{_doy_to_month_day(exp_doy)} at {lat_f:.1f}°N "
+                    f"({abs(res_d):.0f}d {direction}, {z_d:.1f}σ)"
+                ),
+            }
+            raw_hits.append(
                 {
-                    "axis": "phenology",
-                    "metric": f"{stage_lbl}_doy",
-                    "obs": _doy_to_month_day(obs_doy),
-                    "expected": _doy_to_month_day(exp_doy),
+                    "oid": oid,
+                    "sym": sym,
+                    "stage": stage,
+                    "lat": lat_f,
+                    "lon": lon_f,
+                    "obs_on": obs_on,
                     "score": score,
-                    "detail": (
-                        f"{stage.title()} on {_doy_to_month_day(obs_doy)} (DOY {obs_doy}) vs "
-                        f"expected ~{_doy_to_month_day(exp_doy)} at {float(r[4]):.1f}°N "
-                        f"({abs(res_d):.0f}d {direction}, {z_d:.1f}σ)"
-                    ),
+                    "site_key": site_key,
+                    "reasons": [primary_reason, *extra_reasons],
                 }
             )
 
-    if not hit_meta:
-        return (pheno_species, pheno_scores, pheno_reasons)
+    if not raw_hits:
+        return ({}, {}, defaultdict(list))
 
-    # Check for co-occurring local-month precip / temperature anomalies ONLY on detected phenology hits
+    # Fetch weather ONLY for candidate hits so we can suppress freezing winter FRUITING
+    # and attach co-occurring warm-spell / wet-pulse / drought context.
     conn.row_factory = None
     try:
-        hit_ids = list(hit_meta.keys())
+        cand_ids = sorted({int(h["oid"]) for h in raw_hits})
         anom_wx: dict[int, tuple[float | None, float | None, float | None]] = {}
-        for i in range(0, len(hit_ids), 500):
-            ch = hit_ids[i : i + 500]
+        for i in range(0, len(cand_ids), 500):
+            ch = cand_ids[i : i + 500]
             qm = ",".join("?" for _ in ch)
             for oid, t30, p30, p90 in conn.execute(
                 f"SELECT inat_id, mean_temp_30d_c, precip_30d_mm, precip_90d_mm "
@@ -330,6 +457,42 @@ def _compute_phenology_axis(
             st_d["p90"] = (m, max(1.4826 * float(np.median(np.abs(p90_arr - m))), 30.0))
         if st_d:
             local_wx_stats[key] = st_d
+
+    # Suppress freezing-temperature FRUITING hits (persistent dry winter seedheads / pods),
+    # then cap to at most `max_per_site_species` highest-scoring hits per (species, stage, site_key).
+    filtered_hits: list[dict[str, Any]] = []
+    for h in raw_hits:
+        oid = int(h["oid"])
+        sym = str(h["sym"])
+        stage = str(h["stage"])
+        wx = anom_wx.get(oid)
+        if stage == "FRUITING" and wx is not None and wx[0] is not None:
+            t30_f = float(wx[0])
+            sp_t = sp_stage_temp.get((sym, stage))
+            if t30_f <= 0.0 or (t30_f <= 2.0 and sp_t is not None and sp_t >= 10.0):
+                continue
+        filtered_hits.append(h)
+
+    filtered_hits.sort(key=lambda x: (-float(x["score"]), int(x["oid"])))
+    site_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    pheno_species: dict[int, str] = {}
+    pheno_scores: dict[int, float] = {}
+    pheno_reasons: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    hit_meta: dict[int, tuple[str, str, float, float, str]] = {}
+
+    for h in filtered_hits:
+        cap_key = (str(h["sym"]), str(h["stage"]), str(h["site_key"]))
+        if max_per_site_species > 0 and site_counts[cap_key] >= max_per_site_species:
+            continue
+        site_counts[cap_key] += 1
+        oid = int(h["oid"])
+        sym = str(h["sym"])
+        score = float(h["score"])
+        pheno_species[oid] = sym
+        if score > pheno_scores.get(oid, 0.0):
+            pheno_scores[oid] = score
+            hit_meta[oid] = (sym, str(h["stage"]), float(h["lat"]), float(h["lon"]), str(h["obs_on"]))
+        pheno_reasons[oid].extend(h["reasons"])
 
     for oid, (sym, stage, lat, lon, obs_on) in hit_meta.items():
         wx = anom_wx.get(oid)

@@ -10,6 +10,7 @@ coordinates, exact date, USDA species match, and standardized phenology stages.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections import defaultdict
 from typing import Any
@@ -25,11 +26,66 @@ from plant_ag_enet.ingest.common import (
     parse_iso_date,
     parse_phenology_text,
 )
+from plant_ag_enet.taxonomy import PhenologyStage
 
 logger = logging.getLogger(__name__)
 
 USA_NPN_OBS_URL = "https://services.usanpn.org/npn_portal/observations/getObservations.json"
 USA_NPN_PORTAL_URL = "https://www.usanpn.org/data/observational"
+
+_NPN_OPEN_FLOWER_RE = re.compile(
+    r"\b(open\s+flowers?|pollen\s+release|open\s+pollen\s+cones?|full\s+flowering)\b",
+    re.IGNORECASE,
+)
+_NPN_FLOWER_BUD_RE = re.compile(
+    r"\b(flowers?\s+or\s+flower\s+buds?|flower\s+buds?|flower\s+heads?|pollen\s+cones?|unopened\s+flowers?)\b",
+    re.IGNORECASE,
+)
+_NPN_RIPE_FRUIT_RE = re.compile(
+    r"\b(ripe\s+fruits?|recent\s+fruit\s+or\s+seed\s+drop|ripe\s+seed\s+cones?)\b",
+    re.IGNORECASE,
+)
+_NPN_GENERAL_FRUIT_RE = re.compile(
+    r"\b(fruits?|seed\s+cones?|unripe\s+seed\s+cones?)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_usa_npn_phenophase(description: str | None) -> list[tuple[PhenologyStage, str]]:
+    """Map USA-NPN phenophase descriptions with strict distinction for open flowers & ripe fruits.
+
+    - Only `"Open flowers"` / `"Pollen release"` maps to `FLOWERING` (`category='open_flowers'`).
+    - `"Flowers or flower buds"` maps strictly to `BUDDING` (`category='flower_buds'`), never `FLOWERING`.
+    - `"Ripe fruits"` / `"Recent fruit or seed drop"` maps to `FRUITING` (`category='ripe_fruits'`).
+    - Generic `"Fruits"` (which includes green developing fruits & persistent winter seedheads)
+      maps to `FRUITING` with `category='unripe_or_general_fruits'` so active ripe-fruit anomaly
+      detectors can distinguish them cleanly.
+    """
+    if not description or not description.strip():
+        return []
+    text = description.strip()
+    found: list[tuple[PhenologyStage, str]] = []
+    seen: set[PhenologyStage] = set()
+
+    if _NPN_OPEN_FLOWER_RE.search(text):
+        found.append((PhenologyStage.FLOWERING, "open_flowers"))
+        seen.add(PhenologyStage.FLOWERING)
+    elif _NPN_FLOWER_BUD_RE.search(text):
+        found.append((PhenologyStage.BUDDING, "flower_buds"))
+        seen.add(PhenologyStage.BUDDING)
+
+    if _NPN_RIPE_FRUIT_RE.search(text):
+        found.append((PhenologyStage.FRUITING, "ripe_fruits"))
+        seen.add(PhenologyStage.FRUITING)
+    elif _NPN_GENERAL_FRUIT_RE.search(text):
+        found.append((PhenologyStage.FRUITING, "unripe_or_general_fruits"))
+        seen.add(PhenologyStage.FRUITING)
+
+    for stage, cat in parse_phenology_text(text):
+        if stage not in seen and stage not in (PhenologyStage.FLOWERING, PhenologyStage.BUDDING, PhenologyStage.FRUITING):
+            found.append((stage, cat))
+            seen.add(stage)
+    return found
 
 
 class UsaNpnIngestor:
@@ -118,8 +174,16 @@ class UsaNpnIngestor:
                 if len(grouped) >= max_observations:
                     continue
                 grouped[key] = {**row, "_obs_date": obs_date, "_doy": doy}
-            for stage, cat in parse_phenology_text(row.get("phenophase_description")):
-                phenos_by_key[key].add((stage.value, cat))
+            for stage, cat in parse_usa_npn_phenophase(row.get("phenophase_description")):
+                # Prefer specific categories ('open_flowers', 'ripe_fruits') if both general & specific occur on same day
+                existing_for_stage = [c for s, c in phenos_by_key[key] if s == stage.value]
+                if existing_for_stage:
+                    if cat in ("open_flowers", "ripe_fruits"):
+                        for old_c in existing_for_stage:
+                            phenos_by_key[key].discard((stage.value, old_c))
+                        phenos_by_key[key].add((stage.value, cat))
+                else:
+                    phenos_by_key[key].add((stage.value, cat))
 
         with self.db.session() as conn:
             matcher = SpeciesMatcher(conn)
@@ -200,7 +264,12 @@ class UsaNpnIngestor:
                             inat_id, phenology_stage, phenology_category, vote_score
                         )
                         VALUES (?, ?, ?, 1)
-                        ON CONFLICT(inat_id, phenology_stage) DO NOTHING
+                        ON CONFLICT(inat_id, phenology_stage) DO UPDATE SET
+                            phenology_category = CASE
+                                WHEN excluded.phenology_category IN ('open_flowers', 'ripe_fruits', 'flower_buds', 'unripe_or_general_fruits')
+                                THEN excluded.phenology_category
+                                ELSE observation_phenology.phenology_category
+                            END
                         """,
                         (obs_pk, stage_val, cat),
                     )

@@ -2527,7 +2527,7 @@ class ExplorerQueries:
                 )
                 like = f"%{q}%"
                 params.extend([like, like, like, like, like, like])
-            if axis in ("substrate", "soil", "weather", "phenology", "phenology_wx", "multi"):
+            if axis in ("substrate", "soil", "weather", "phenology", "phenology_flw", "phenology_frt", "phenology_wx", "multi"):
                 if axis == "multi":
                     clauses.append("ou.primary_axis = 'multi'")
                 elif axis == "substrate":
@@ -2538,6 +2538,10 @@ class ExplorerQueries:
                     clauses.append("ou.weather_score > 0")
                 elif axis == "phenology":
                     clauses.append("ou.phenology_score > 0")
+                elif axis == "phenology_flw":
+                    clauses.append("ou.phenology_score > 0 AND ou.reasons_json LIKE '%flowering_doy%'")
+                elif axis == "phenology_frt":
+                    clauses.append("ou.phenology_score > 0 AND ou.reasons_json LIKE '%fruiting_doy%'")
                 elif axis == "phenology_wx":
                     clauses.append("ou.phenology_score > 0 AND ou.reasons_json LIKE '%phenology_co_weather%'")
             if source:
@@ -4745,7 +4749,9 @@ async function loadOutliers() {
           <option value="multi">Multi-Axis (Highest Signal)</option>
           <option value="substrate">Substrate Mismatch</option>
           <option value="soil">Soil / gNATSGO Outlier</option>
-          <option value="phenology">Phenology (Flower / Fruit)</option>
+          <option value="phenology">Phenology (All Flower / Fruit)</option>
+          <option value="phenology_flw">Phenology: Flowering Only (Highest Precision)</option>
+          <option value="phenology_frt">Phenology: Fruiting Only</option>
           <option value="phenology_wx">Phenology + Co-occurring Weather</option>
         </select>
         <select id="out-review">
