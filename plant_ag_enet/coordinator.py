@@ -606,7 +606,7 @@ def run_coordinated_sweep(
     # and the rolling 9,000 req/24h iNat budget across all states & years).
     source_ingestors: dict[str, Any] = {}
     if "inaturalist" in selected_sources:
-        source_ingestors["inaturalist"] = INatIngestor(db, max_requests_per_day=9000)
+        source_ingestors["inaturalist"] = INatIngestor(db, max_requests_per_day=9000, stop_event=stop_event)
     if "seinet" in selected_sources:
         source_ingestors["seinet"] = SEINetIngestor(db)
     if "blm_aim" in selected_sources:
@@ -798,6 +798,8 @@ def run_coordinated_sweep(
                                 "[Cycle %d] USA-NPN (%s %s..%s): +%d obs (+%d phenology, exhausted=%s)",
                                 c_num, state or "US", w_start.isoformat(), w_end.isoformat(), r_n.observations_stored, r_n.phenology_stored, exhausted,
                             )
+                except InterruptedError:
+                    break
                 except Exception as exc:  # noqa: BLE001
                     consecutive_errors += 1
                     max_err = 2 if src == "usa_npn" else 3

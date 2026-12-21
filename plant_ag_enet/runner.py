@@ -330,7 +330,7 @@ def run_overnight_batches(
     start_ts = time.monotonic()
     deadline = start_ts + max(0.0, hours * 3600.0)
 
-    inat_ingestor = INatIngestor(db) if src == "inaturalist" else None
+    inat_ingestor = INatIngestor(db, stop_event=stop_event) if src == "inaturalist" else None
     seinet_ingestor = SEINetIngestor(db) if src == "seinet" else None
     aim_ingestor = BlmAimIngestor(db) if src == "blm_aim" else None
     npn_ingestor = UsaNpnIngestor(db) if src == "usa_npn" else None
@@ -704,6 +704,8 @@ def run_overnight_batches(
                                 ing_n.phenology_stored,
                                 ing_exhausted,
                             )
+                except InterruptedError:
+                    break
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Cycle %d] %s ingest error: %s", cycle_num, src, exc)
                     if not check_internet_reachable():

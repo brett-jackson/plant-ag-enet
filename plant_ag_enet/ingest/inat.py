@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -125,12 +126,14 @@ class INatIngestor:
         max_requests_per_day: int = 9000,
         timeout: int = 30,
         max_retries: int = 3,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.db = db
         self.min_interval_s = min_interval_s
         self.max_requests_per_day = max(0, int(max_requests_per_day))
         self.timeout = timeout
         self.max_retries = max_retries
+        self.stop_event = stop_event
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": USER_AGENT})
         self._last_req_ts = 0.0
@@ -165,19 +168,32 @@ class INatIngestor:
             self._req_writes_since_prune = 0
         self.db.record_api_request("inaturalist", now_wall, prune_before=prune_before)
 
+    def _sleep_interruptible(self, seconds: float) -> None:
+        if seconds <= 0.0:
+            return
+        if self.stop_event is not None:
+            if self.stop_event.wait(timeout=seconds):
+                raise InterruptedError("iNat ingestor stopped while waiting")
+        else:
+            time.sleep(seconds)
+
     def _pace_request(self) -> None:
         """Enforce adaptive per-request pacing and persisted rolling 24h daily cap (`max_requests_per_day`)."""
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise InterruptedError("iNat ingestor stopped")
         self._ensure_req_log_loaded()
         now_mono = time.monotonic()
         target_interval = max(self.min_interval_s, self._adaptive_interval_s)
         elapsed = now_mono - self._last_req_ts
         if self._last_req_ts > 0.0 and elapsed < target_interval:
-            time.sleep(target_interval - elapsed)
+            self._sleep_interruptible(target_interval - elapsed)
             now_mono = time.monotonic()
 
         now_wall = time.time()
         if self.max_requests_per_day > 0:
             while True:
+                if self.stop_event is not None and self.stop_event.is_set():
+                    raise InterruptedError("iNat ingestor stopped while waiting on 24h budget")
                 cutoff_24h = now_wall - 86400.0
                 while self._req_timestamps and self._req_timestamps[0] < cutoff_24h:
                     self._req_timestamps.popleft()
@@ -190,7 +206,7 @@ class INatIngestor:
                     self.max_requests_per_day,
                     min(wait_s, 60.0),
                 )
-                time.sleep(min(wait_s, 60.0))
+                self._sleep_interruptible(min(wait_s, 60.0))
                 now_wall = time.time()
         self._last_req_ts = time.monotonic()
 
@@ -223,13 +239,13 @@ class INatIngestor:
                         attempt + 1,
                         max_attempts,
                     )
-                    time.sleep(wait_s)
+                    self._sleep_interruptible(wait_s)
                     continue
                 if resp.status_code in (500, 502, 503, 504):
                     if attempt >= self.max_retries - 1:
                         break
                     backoff = (2 ** attempt) * 2.0
-                    time.sleep(backoff)
+                    self._sleep_interruptible(backoff)
                     continue
                 resp.raise_for_status()
                 # Smoothly decay adaptive spacing back toward min_interval_s after consecutive clean 200s
@@ -245,7 +261,7 @@ class INatIngestor:
             except requests.RequestException:
                 if attempt >= self.max_retries - 1:
                     raise
-                time.sleep((2 ** attempt) * 1.5)
+                self._sleep_interruptible((2 ** attempt) * 1.5)
         raise RuntimeError(f"Exhausted retries requesting {url}")
 
     def resolve_taxon_id_by_name(self, scientific_name: str) -> int | None:
