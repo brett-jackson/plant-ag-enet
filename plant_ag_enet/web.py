@@ -1238,7 +1238,7 @@ class ExplorerQueries:
         self._overview_lock = threading.Lock()
         self._overview_cache: dict[str, Any] | None = None
         self._overview_cache_ts: float = 0.0
-        self._overview_cache_ttl_s: float = 30.0
+        self._overview_cache_ttl_s: float = 60.0
         self._overview_refreshing: bool = False
 
     def _connect_ro(self) -> sqlite3.Connection:
@@ -1326,11 +1326,50 @@ class ExplorerQueries:
                     """
                 ).fetchall()
             ]
+            yearly_stats = [
+                {
+                    "year": r["yr_bucket"],
+                    "inaturalist": int(r["inat_n"] or 0),
+                    "seinet": int(r["seinet_n"] or 0),
+                    "blm_aim": int(r["blm_n"] or 0),
+                    "usa_npn": int(r["npn_n"] or 0),
+                    "total": int(r["tot_n"] or 0),
+                    "species": int(r["spp_n"] or 0),
+                }
+                for r in conn.execute(
+                    """
+                    SELECT
+                        CASE
+                            WHEN observed_on IS NULL OR length(observed_on) < 4 THEN 'Unknown'
+                            WHEN CAST(substr(observed_on, 1, 4) AS INT) < 2000 THEN '<2000'
+                            WHEN CAST(substr(observed_on, 1, 4) AS INT) BETWEEN 2000 AND 2009 THEN '2000–2009'
+                            WHEN CAST(substr(observed_on, 1, 4) AS INT) BETWEEN 2010 AND 2014 THEN '2010–2014'
+                            ELSE substr(observed_on, 1, 4)
+                        END AS yr_bucket,
+                        SUM(CASE WHEN data_source = 'inaturalist' THEN 1 ELSE 0 END) AS inat_n,
+                        SUM(CASE WHEN data_source = 'seinet' THEN 1 ELSE 0 END) AS seinet_n,
+                        SUM(CASE WHEN data_source = 'blm_aim' THEN 1 ELSE 0 END) AS blm_n,
+                        SUM(CASE WHEN data_source = 'usa_npn' THEN 1 ELSE 0 END) AS npn_n,
+                        COUNT(*) AS tot_n,
+                        COUNT(DISTINCT species_symbol) AS spp_n
+                    FROM observations
+                    GROUP BY yr_bucket
+                    ORDER BY CASE yr_bucket
+                        WHEN '<2000' THEN '0000'
+                        WHEN '2000–2009' THEN '2000'
+                        WHEN '2010–2014' THEN '2010'
+                        WHEN 'Unknown' THEN '9999'
+                        ELSE yr_bucket
+                    END
+                    """
+                ).fetchall()
+            ]
             summary["rainfall_by_source"] = rain_sources
             summary["substrate_groups"] = sub_groups
             summary["families_observed"] = families_obs
             summary["genera_observed"] = genera_obs
             summary["nwpl_by_status"] = nwpl_by_status
+            summary["yearly_stats"] = yearly_stats
             summary["taxonomy"] = [
                 {
                     "code": s.code.value,
@@ -2765,6 +2804,41 @@ async function loadOverview() {
         </div>
       </div>
     </div>` : '';
+  const maxYr = Math.max(1, ...(o.yearly_stats || []).map(x => x.total || 0));
+  const yearlySection = (o.yearly_stats && o.yearly_stats.length > 0) ? `
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <h3 style="margin:0">Yearly Observation &amp; Species Breakdown</h3>
+        <span class="muted" style="font-size:12px">Grouped by observation year · cached 60s</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Year</th>
+            <th style="text-align:right">iNat</th>
+            <th style="text-align:right">SEINet</th>
+            <th style="text-align:right">BLM AIM</th>
+            <th style="text-align:right">USA-NPN</th>
+            <th style="text-align:right">Total Obs</th>
+            <th style="width:140px">Volume</th>
+            <th style="text-align:right">Species</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${o.yearly_stats.map(r => `
+            <tr>
+              <td><b>${esc(r.year)}</b></td>
+              <td style="text-align:right">${fmt(r.inaturalist,0)}</td>
+              <td style="text-align:right">${fmt(r.seinet,0)}</td>
+              <td style="text-align:right">${fmt(r.blm_aim,0)}</td>
+              <td style="text-align:right">${fmt(r.usa_npn,0)}</td>
+              <td style="text-align:right"><b>${fmt(r.total,0)}</b></td>
+              <td><div class="bar-track" style="height:8px"><div class="bar-fill" style="width:${(100*(r.total||0)/maxYr).toFixed(1)}%"></div></div></td>
+              <td style="text-align:right">${fmt(r.species,0)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>` : '';
   document.getElementById('tab-overview').innerHTML = `
     <div class="kpis">
       <div class="kpi"><div class="lbl">US Plant Species</div><div class="val">${fmt(o.species,0)}</div><div class="sub">${fmt(o.species_synonyms,0)} synonyms</div></div>
@@ -2799,6 +2873,7 @@ async function loadOverview() {
         <div>${(o.nwpl_by_status||[]).map(r => `${nwplBadge(r.status)} <span class="muted" style="font-size:11px;margin-right:8px">${fmt(r.cnt,0)}</span>`).join('')}</div>
       </div>
     </div>
+    ${yearlySection}
     ${phSection}`;
 }
 
