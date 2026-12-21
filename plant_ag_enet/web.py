@@ -1144,6 +1144,20 @@ class MultiSourceHarvesterManager:
         self._aux_refreshing: bool = False
 
     def _compute_aux(self, db: Database | None) -> dict[str, Any]:
+        # Guard against SQLite WAL starvation when a harvester writes continuously:
+        # if the WAL exceeds 256 MB, run a quick TRUNCATE checkpoint in the background.
+        if db is not None:
+            wal_path = db.path.with_name(db.path.name + "-wal")
+            try:
+                if wal_path.exists() and wal_path.stat().st_size > 256 * 1024 * 1024:
+                    ck_conn = sqlite3.connect(db.path, timeout=10.0)
+                    try:
+                        ck_conn.execute("PRAGMA busy_timeout = 10000;")
+                        ck_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    finally:
+                        ck_conn.close()
+            except Exception:
+                logging.getLogger(__name__).debug("Background WAL checkpoint skipped", exc_info=True)
         coverage = get_db_date_coverage_summary(db) if db is not None else {"by_source": {}, "exhausted_ranges": []}
         cache_dir = (db.path.parent / "weather_rasters") if db is not None else Path("data/weather_rasters")
         cache_gb = round(weather_cache_size_bytes(cache_dir) / (1024**3), 2)

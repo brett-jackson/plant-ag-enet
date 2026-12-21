@@ -772,6 +772,9 @@ def run_coordinated_sweep(
                                 s_res.species_substrate_rows,
                                 s_res.species_rainfall_phenology_rows,
                             )
+                            # Prevent WAL starvation under continuous multi-thread writes/reads
+                            with db.session() as ck_conn:
+                                ck_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                         except Exception as exc:  # noqa: BLE001
                             logger.warning("[Consumer:Stats] Year %d error: %s", target_yr, exc)
                         finally:
