@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import signal
+import sqlite3
 import struct
 import threading
 import time
@@ -725,22 +726,29 @@ class Dem3depEnricher:
             def _flush_writes() -> None:
                 if not pending_writes:
                     return
-                with self.db.session() as wconn:
-                    wconn.executemany(
-                        """
-                        INSERT INTO observation_topography (
-                            inat_id, elev_m, slope_deg, aspect_deg, dem_source, enriched_at
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(inat_id) DO UPDATE SET
-                            elev_m = excluded.elev_m,
-                            slope_deg = excluded.slope_deg,
-                            aspect_deg = excluded.aspect_deg,
-                            dem_source = excluded.dem_source,
-                            enriched_at = excluded.enriched_at
-                        """,
-                        pending_writes,
-                    )
-                pending_writes.clear()
+                for attempt in range(6):
+                    try:
+                        with self.db.session() as wconn:
+                            wconn.executemany(
+                                """
+                                INSERT INTO observation_topography (
+                                    inat_id, elev_m, slope_deg, aspect_deg, dem_source, enriched_at
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(inat_id) DO UPDATE SET
+                                    elev_m = excluded.elev_m,
+                                    slope_deg = excluded.slope_deg,
+                                    aspect_deg = excluded.aspect_deg,
+                                    dem_source = excluded.dem_source,
+                                    enriched_at = excluded.enriched_at
+                                """,
+                                pending_writes,
+                            )
+                        pending_writes.clear()
+                        return
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or attempt == 5:
+                            raise
+                        time.sleep(2.0 * (attempt + 1))
 
             with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="dem3dep") as pool:
                 for cell_idx, ((lat_floor, lon_floor), pts) in enumerate(ordered_cells, start=1):
@@ -757,6 +765,15 @@ class Dem3depEnricher:
                         if stop_event.is_set():
                             break
                         log.info("[Network] Internet restored; resuming DEM backfill.")
+
+                    if not (-90.0 <= lat_floor <= 89.0 and -180.0 <= lon_floor <= 179.0):
+                        now_iso = utc_now_iso()
+                        for oid, _lat, _lon in pts:
+                            pending_writes.append((oid, None, None, None, "no_coverage", now_iso))
+                            no_cov += 1
+                            processed += 1
+                        _flush_writes()
+                        continue
 
                     # Partition points in this 1° cell by resolved DemTileMeta (usually 1 tile!)
                     pts_by_tile: dict[str | None, tuple[DemTileMeta | None, list[tuple[int, float, float]]]] = {}
