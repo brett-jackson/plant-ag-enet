@@ -1600,6 +1600,7 @@ def test_inat_persisted_24h_budget_and_retry_after(tmp_path: Path, monkeypatch: 
 
     ing1 = INatIngestor(db, min_interval_s=0.0, max_requests_per_day=9000)
     ing1._pace_request()
+    ing1._record_request_ts(time.time())
     assert len(ing1._req_timestamps) == 3  # 2 active loaded + 1 newly recorded
 
     # Restart -> brand new INatIngestor must reload all 3 persisted timestamps!
@@ -1742,6 +1743,176 @@ def test_phenology_outlier_latitude_conditioning_and_co_weather(tmp_path: Path) 
     reasons = json.loads(row["reasons_json"])
     assert any(r["axis"] == "phenology" and "Flowering" in r["detail"] for r in reasons)
     assert any(r["metric"] == "phenology_co_weather" and "warm spell" in r["detail"] and "wet 30d" in r["detail"] for r in reasons)
+
+
+def test_harvester_pause_and_resume_endpoints(tmp_path: Path) -> None:
+    """Verify graceful Pause/Resume API endpoints manage the .pause sentinel cleanly."""
+    import os
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from plant_ag_enet.web import (
+        ExplorerQueries,
+        HarvesterController,
+        MultiSourceHarvesterManager,
+        make_handler,
+    )
+
+    db = Database(tmp_path / "pause_test.db")
+    db.init_db()
+    ctrl = HarvesterController(db.path, source="coordinated")
+    # Simulate a live attached harvester PID using our own process PID
+    ctrl.pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    mgr = MultiSourceHarvesterManager(db.path, overrides={"coordinated": ctrl})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ExplorerQueries(db), harvester=mgr))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        # Pause via HTTP POST
+        req_p = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/harvester/pause",
+            data=json.dumps({"source": "coordinated"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_p) as resp:
+            assert resp.status == 200
+            st_p = json.loads(resp.read().decode("utf-8"))
+            assert st_p["running"] is True
+            assert st_p["paused"] is True
+        assert ctrl.pause_file.exists()
+
+        # Verify /api/harvester/all surfaces any_paused=True
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/harvester/all") as resp:
+            all_st = json.loads(resp.read().decode("utf-8"))
+            assert all_st["any_paused"] is True
+            assert all_st["sources"]["coordinated"]["paused"] is True
+
+        # Resume via HTTP POST
+        req_r = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/harvester/resume",
+            data=json.dumps({"source": "coordinated"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_r) as resp:
+            assert resp.status == 200
+            st_r = json.loads(resp.read().decode("utf-8"))
+            assert st_r["running"] is True
+            assert st_r["paused"] is False
+        assert not ctrl.pause_file.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_inat_connection_error_does_not_burn_daily_budget(tmp_path: Path, monkeypatch: Any) -> None:
+    """Local DNS/connection failures must not consume rolling 24h iNat API budget slots."""
+    import pytest
+    import requests
+
+    from plant_ag_enet.ingest.inat import INatIngestor
+
+    db = Database(tmp_path / "inat_offline.db")
+    db.init_db()
+    ing = INatIngestor(db, min_interval_s=0.0, max_requests_per_day=9000, max_retries=2)
+    monkeypatch.setattr("plant_ag_enet.ingest.inat.time.sleep", lambda _s: None)
+
+    def _fail_get(*_args: Any, **_kwargs: Any) -> Any:
+        raise requests.ConnectionError("Network is unreachable")
+
+    monkeypatch.setattr(ing._session, "get", _fail_get)
+    with pytest.raises(requests.ConnectionError):
+        ing._get_json("observations", {"per_page": 1})
+
+    assert db.load_recent_api_requests("inaturalist", window_seconds=86400.0) == []
+
+
+def test_coordinated_survives_internet_outage_and_graceful_pause(tmp_path: Path, monkeypatch: Any) -> None:
+    """Coordinated harvester must wait in-place during a network outage and resume the exact interrupted slice."""
+    import time
+
+    import requests
+
+    from plant_ag_enet import coordinator as coord_mod
+    from plant_ag_enet.ingest.inat import IngestBatchResult
+
+    db = Database(tmp_path / "coord_outage.db")
+    db.init_db()
+    pid_file = tmp_path / "harvester_coordinated.pid"
+    pause_file = pid_file.with_suffix(".pause")
+
+    calls = {"n": 0, "net_probes": 0}
+    real_wait = threading.Event.wait
+
+    # Speed up outage/retry waits so the test completes in <1s
+    def _fast_wait(self: threading.Event, timeout: float | None = None) -> bool:
+        return real_wait(self, min(timeout, 0.02) if timeout is not None else 0.02)
+
+    monkeypatch.setattr(threading.Event, "wait", _fast_wait)
+
+    def _fake_net_check(timeout_s: float = 3.0) -> bool:
+        calls["net_probes"] += 1
+        # Stay offline for the first 2 probes, then come back online
+        return calls["net_probes"] >= 3
+
+    monkeypatch.setattr(coord_mod, "check_internet_reachable", _fake_net_check)
+
+    class _FlakyINat:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def ingest_batches(self, **_kw: Any) -> IngestBatchResult:
+            calls["n"] += 1
+            # Fail 3 times (triggers outage recovery instead of skipping slice!)
+            if calls["n"] <= 3:
+                raise requests.ConnectionError("Simulated 1-hour internet loss")
+            if calls["n"] == 4:
+                # Trigger a brief graceful pause between batch 4 and 5
+                pause_file.write_text("paused\n", encoding="utf-8")
+
+                def _unpause() -> None:
+                    time.sleep(0.06)
+                    if pause_file.exists():
+                        pause_file.unlink()
+
+                threading.Thread(target=_unpause, daemon=True).start()
+                return IngestBatchResult("k", 1, 10, 10, 0, 0, 100, exhausted=False)
+            return IngestBatchResult("k", 1, 5, 5, 0, 0, 105, exhausted=True)
+
+    monkeypatch.setattr(coord_mod, "INatIngestor", _FlakyINat)
+    monkeypatch.setattr(coord_mod, "classify_notes_batch", lambda *_a, **_kw: (0, 0))
+    monkeypatch.setattr(coord_mod, "compute_all_stats", lambda *_a, **_kw: type("S", (), {"species_substrate_rows": 0, "species_rainfall_phenology_rows": 0})())
+
+    class _NoopGnatsgo:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def enrich_batch(self, **_kw: Any) -> Any:
+            return type("G", (), {"processed": 0, "enriched": 0, "cache_hits": 0, "cog_hits": 0, "cog_fallbacks": 0, "no_coverage": 0, "errors": 0})()
+
+    monkeypatch.setattr(coord_mod, "GnatsgoEnricher", _NoopGnatsgo)
+
+    res = coord_mod.run_coordinated_sweep(
+        db,
+        states=["MN"],
+        auto_states=False,
+        start_year=2024,
+        end_year=2024,
+        sources=["inaturalist"],
+        hours=1.0,
+        photo_provider="skip",
+        prune_rasters=False,
+        pid_file=pid_file,
+    )
+    assert res.stop_reason == "completed"
+    assert calls["net_probes"] >= 3
+    assert calls["n"] == 5
+    assert res.total_obs_ingested == 15
+    assert not pause_file.exists()
+
 
 
 

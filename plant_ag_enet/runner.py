@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -57,6 +58,28 @@ from plant_ag_enet.substrate.notes import classify_notes_batch
 from plant_ag_enet.substrate.vision import classify_photos_batch, get_photo_classifier
 
 SUPPORTED_HARVEST_SOURCES: tuple[str, ...] = ("inaturalist", "seinet", "blm_aim", "usa_npn")
+
+_CONNECTIVITY_PROBES: tuple[tuple[str, int], ...] = (
+    ("1.1.1.1", 443),
+    ("8.8.8.8", 443),
+    ("api.inaturalist.org", 443),
+)
+
+
+def check_internet_reachable(timeout_s: float = 3.0) -> bool:
+    """Fast, zero-API-budget TCP reachability check to distinguish local outages from single-API errors."""
+    for host, port in _CONNECTIVITY_PROBES:
+        try:
+            with socket.create_connection((host, port), timeout=timeout_s):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def pause_file_for_pid_file(pid_file: Path | None) -> Path | None:
+    """Return the cooperative `.pause` sentinel path corresponding to a harvester `pid_file`."""
+    return pid_file.with_suffix(".pause") if pid_file is not None else None
 
 
 @contextmanager
@@ -242,8 +265,52 @@ def run_overnight_batches(
     stop_event = threading.Event()
     producer_done = threading.Event()
     work_available = threading.Event()
+    network_down_event = threading.Event()
     counters_lock = threading.Lock()
     stop_reason = "completed"
+    pause_file = pause_file_for_pid_file(pid_file)
+    if pause_file is not None and pause_file.exists():
+        try:
+            pause_file.unlink()
+        except OSError:
+            pass
+
+    def _is_paused() -> bool:
+        return pause_file is not None and pause_file.exists()
+
+    def _wait_if_paused(who: str) -> None:
+        if not _is_paused() or stop_event.is_set():
+            return
+        if who == "producer":
+            logger.info("Graceful pause active — holding position at current cursor until resumed...")
+        while _is_paused() and not stop_event.is_set():
+            stop_event.wait(timeout=1.0)
+        if not stop_event.is_set() and who == "producer":
+            logger.info("Resumed from graceful pause.")
+            work_available.set()
+
+    def _wait_for_internet_recovery() -> None:
+        network_down_event.set()
+        backoff_s = 15.0
+        logger.warning(
+            "[Network] Internet connectivity lost; pausing in-place and probing every %.0f–120s until restored...",
+            backoff_s,
+        )
+        while not stop_event.is_set():
+            if hours > 0 and time.monotonic() >= deadline:
+                break
+            _wait_if_paused("network")
+            if stop_event.is_set():
+                break
+            stop_event.wait(timeout=backoff_s)
+            if stop_event.is_set():
+                break
+            if check_internet_reachable():
+                network_down_event.clear()
+                logger.info("[Network] Internet connectivity restored; resuming interrupted batch.")
+                work_available.set()
+                return
+            backoff_s = min(120.0, backoff_s * 2.0)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         nonlocal stop_reason
@@ -322,7 +389,11 @@ def run_overnight_batches(
     # ---------------- Consumer 1: ML Worker (Notes ML + Photo CNN) ----------------
     def _ml_consumer() -> None:
         ml_batch = max(200, enrich_limit)
+        photo_fail_streak = 0
         while not stop_event.is_set():
+            if _is_paused() or network_down_event.is_set():
+                stop_event.wait(timeout=1.5)
+                continue
             was_producer_done = producer_done.is_set()
             did_work = False
             try:
@@ -338,21 +409,29 @@ def run_overnight_batches(
             if stop_event.is_set():
                 break
 
-            if photo_clf is not None:
+            if photo_clf is not None and not (_is_paused() or network_down_event.is_set()):
                 try:
                     p_att, p_ok = classify_photos_batch(db, photo_clf, limit=ml_batch)
                     if p_att > 0:
-                        did_work = True
-                        with counters_lock:
-                            totals["photos"] += p_ok
+                        if p_ok > 0:
+                            photo_fail_streak = 0
+                            did_work = True
+                            with counters_lock:
+                                totals["photos"] += p_ok
+                        else:
+                            photo_fail_streak += 1
                         logger.info(
                             "[Consumer:ML] Photo substrate (%s): %d/%d classified",
                             photo_clf.model_name,
                             p_ok,
                             p_att,
                         )
+                        if p_ok == 0:
+                            stop_event.wait(timeout=min(60.0, 10.0 * photo_fail_streak))
                 except Exception as exc:  # noqa: BLE001
+                    photo_fail_streak += 1
                     logger.warning("[Consumer:ML] Photo error: %s", exc)
+                    stop_event.wait(timeout=min(60.0, 10.0 * photo_fail_streak))
 
             if was_producer_done or (not did_work and producer_done.is_set()):
                 break
@@ -363,13 +442,21 @@ def run_overnight_batches(
     def _gnatsgo_consumer() -> None:
         enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
         soil_batch = max(200, enrich_limit)
+        err_streak = 0
         while not stop_event.is_set():
+            if _is_paused() or network_down_event.is_set():
+                stop_event.wait(timeout=1.5)
+                continue
             was_producer_done = producer_done.is_set()
             did_work = False
             try:
                 g_res = enricher.enrich_batch(limit=soil_batch, spatial_batch_size=25)
                 if g_res.processed > 0:
-                    did_work = True
+                    if g_res.enriched > 0 or g_res.no_coverage > 0 or g_res.errors == 0:
+                        err_streak = 0
+                        did_work = True
+                    else:
+                        err_streak += 1
                     with counters_lock:
                         totals["gnatsgo"] += g_res.enriched
                     logger.info(
@@ -381,8 +468,12 @@ def run_overnight_batches(
                         g_res.no_coverage,
                         g_res.errors,
                     )
+                    if g_res.errors > 0 and g_res.enriched == 0 and g_res.no_coverage == 0:
+                        stop_event.wait(timeout=min(60.0, 10.0 * err_streak))
             except Exception as exc:  # noqa: BLE001
+                err_streak += 1
                 logger.warning("[Consumer:gNATSGO] Error: %s", exc)
+                stop_event.wait(timeout=min(60.0, 10.0 * err_streak))
 
             if was_producer_done or (not did_work and producer_done.is_set()):
                 break
@@ -483,6 +574,9 @@ def run_overnight_batches(
             gap_obs_total = 0
 
             while not stop_event.is_set():
+                _wait_if_paused("producer")
+                if stop_event.is_set():
+                    break
                 if max_cycles is not None and totals["cycles"] >= max_cycles:
                     stop_reason = "max_cycles"
                     stop_event.set()
@@ -612,6 +706,11 @@ def run_overnight_batches(
                             )
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[Cycle %d] %s ingest error: %s", cycle_num, src, exc)
+                    if not check_internet_reachable():
+                        with counters_lock:
+                            totals["cycles"] = max(0, totals["cycles"] - 1)
+                        _wait_for_internet_recovery()
+                        continue
 
                 with counters_lock:
                     totals["obs"] += ing_obs
@@ -697,6 +796,11 @@ def run_overnight_batches(
         if pid_file is not None and pid_file.exists():
             try:
                 pid_file.unlink()
+            except OSError:
+                pass
+        if pause_file is not None and pause_file.exists():
+            try:
+                pause_file.unlink()
             except OSError:
                 pass
 

@@ -47,6 +47,8 @@ from plant_ag_enet.runner import (
     SUPPORTED_HARVEST_SOURCES,
     _count_db_species_and_obs,
     _try_file_lock,
+    check_internet_reachable,
+    pause_file_for_pid_file,
 )
 from plant_ag_enet.stats.compute import compute_all_stats
 from plant_ag_enet.substrate.notes import classify_notes_batch
@@ -247,8 +249,18 @@ def run_coordinated_sweep(
     stop_event = threading.Event()
     sweep_done = threading.Event()
     work_available = threading.Event()
+    network_down_event = threading.Event()
+    network_probe_lock = threading.Lock()
+    pause_log_lock = threading.Lock()
+    pause_logged = False
     counters_lock = threading.Lock()
     stop_reason = "completed"
+    pause_file = pause_file_for_pid_file(pid_file)
+    if pause_file is not None and pause_file.exists():
+        try:
+            pause_file.unlink()
+        except OSError:
+            pass
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         nonlocal stop_reason
@@ -351,14 +363,116 @@ def run_coordinated_sweep(
                 _flush_activity()
 
     # Per-source circuit breaker so a single upstream API outage (e.g. USA-NPN timeout)
-    # never stalls the other 3 sources for hours; automatically half-open retries every 15m.
+    # sleeps in its own worker thread (never stalling other sources and never skipping slices),
+    # while total internet loss pauses all workers in-place until connectivity is restored.
     source_cooldown_until: dict[str, float] = {}
     cooldown_lock = threading.Lock()
+
+    def _is_paused() -> bool:
+        return pause_file is not None and pause_file.exists()
+
+    def _wait_if_paused(lane: str | None = None, label_prefix: str = "Paused") -> bool:
+        """Cooperatively pause when `.pause` sentinel exists. Returns True if it waited."""
+        nonlocal pause_logged
+        if not _is_paused() or stop_event.is_set():
+            return False
+        with pause_log_lock:
+            if not pause_logged:
+                pause_logged = True
+                logger.info("Graceful pause active — holding position at current slices & cursors until resumed...")
+        if lane is not None:
+            _set_lane_activity(lane, label_prefix, "Gracefully paused by user — press Resume to continue", kind="sleep")
+        try:
+            while _is_paused() and not stop_event.is_set():
+                stop_event.wait(timeout=1.0)
+        finally:
+            if lane is not None:
+                _set_lane_activity(lane, None)
+        with pause_log_lock:
+            if pause_logged and not _is_paused() and not stop_event.is_set():
+                pause_logged = False
+                logger.info("Resumed from graceful pause.")
+                work_available.set()
+        return True
+
+    def _wait_for_internet_recovery(lane: str, src_lbl: str) -> None:
+        """Pause in-place across all workers during a local internet outage until connectivity returns."""
+        first_to_detect = False
+        with network_probe_lock:
+            if not network_down_event.is_set():
+                network_down_event.set()
+                first_to_detect = True
+        if first_to_detect:
+            logger.warning(
+                "[Network] Internet connectivity lost (%s); pausing all workers in-place until restored...",
+                src_lbl,
+            )
+        _set_lane_activity(
+            lane,
+            "Offline · waiting",
+            f"Internet unreachable — {src_lbl} waiting to resume exact slice...",
+            kind="sleep",
+        )
+        backoff_s = 15.0
+        try:
+            while network_down_event.is_set() and not stop_event.is_set():
+                if hours > 0 and time.monotonic() >= deadline:
+                    break
+                if _is_paused():
+                    _wait_if_paused(lane, "Paused (offline)")
+                    if stop_event.is_set():
+                        break
+                stop_event.wait(timeout=backoff_s if first_to_detect else min(10.0, backoff_s))
+                if stop_event.is_set():
+                    break
+                if not network_down_event.is_set():
+                    break
+                # Only one thread probes at a time to avoid redundant sockets
+                if network_probe_lock.acquire(blocking=False):
+                    try:
+                        if network_down_event.is_set() and check_internet_reachable():
+                            network_down_event.clear()
+                            logger.info(
+                                "[Network] Internet connectivity restored; resuming interrupted slices."
+                            )
+                            work_available.set()
+                            break
+                    finally:
+                        network_probe_lock.release()
+                backoff_s = min(120.0, backoff_s * 2.0)
+        finally:
+            _set_lane_activity(lane, None)
+
+    def _sleep_respecting_pause(seconds: float, lane: str | None = None, label: str = "Sleep", detail: str = "") -> None:
+        end_m = time.monotonic() + max(0.0, seconds)
+        if lane is not None:
+            _set_lane_activity(lane, label, detail or label, kind="sleep")
+        try:
+            while not stop_event.is_set():
+                if _is_paused():
+                    _wait_if_paused(lane)
+                    if stop_event.is_set():
+                        break
+                    if lane is not None:
+                        _set_lane_activity(lane, label, detail or label, kind="sleep")
+                rem_s = end_m - time.monotonic()
+                if rem_s <= 0.0:
+                    break
+                if hours > 0 and time.monotonic() >= deadline:
+                    break
+                stop_event.wait(timeout=min(2.0, rem_s))
+        finally:
+            if lane is not None:
+                _set_lane_activity(lane, None)
 
     # Background Consumer 1: ML Worker (Notes ML + Photo CNN)
     def _ml_consumer() -> None:
         ml_batch = max(256, batch_size)
+        photo_fail_streak = 0
         while not stop_event.is_set():
+            if _is_paused():
+                _wait_if_paused()
+                continue
             was_done = sweep_done.is_set()
             did = False
             try:
@@ -375,7 +489,7 @@ def run_coordinated_sweep(
                 _set_lane_activity("ml_notes", None)
             if stop_event.is_set():
                 break
-            if photo_clf is not None:
+            if photo_clf is not None and not (_is_paused() or network_down_event.is_set()):
                 try:
                     _set_lane_activity(
                         "ml_gpu",
@@ -384,17 +498,25 @@ def run_coordinated_sweep(
                     )
                     p_att, p_ok = classify_photos_batch(db, photo_clf, limit=ml_batch)
                     if p_att > 0:
-                        did = True
-                        with counters_lock:
-                            totals["photos"] += p_ok
+                        if p_ok > 0:
+                            photo_fail_streak = 0
+                            did = True
+                            with counters_lock:
+                                totals["photos"] += p_ok
+                        else:
+                            photo_fail_streak += 1
                         logger.info(
                             "[Consumer:ML] Photo substrate (%s): %d/%d classified",
                             photo_clf.model_name,
                             p_ok,
                             p_att,
                         )
+                        if p_ok == 0:
+                            stop_event.wait(timeout=min(60.0, 10.0 * photo_fail_streak))
                 except Exception as exc:  # noqa: BLE001
+                    photo_fail_streak += 1
                     logger.warning("[Consumer:ML] Photo error: %s", exc)
+                    stop_event.wait(timeout=min(60.0, 10.0 * photo_fail_streak))
                 finally:
                     _set_lane_activity("ml_gpu", None)
             if was_done or (not did and sweep_done.is_set()):
@@ -406,7 +528,11 @@ def run_coordinated_sweep(
     def _gnatsgo_consumer() -> None:
         enricher = GnatsgoEnricher(db, min_interval_s=gnatsgo_interval_s)
         soil_batch = max(250, batch_size)
+        err_streak = 0
         while not stop_event.is_set():
+            if _is_paused() or network_down_event.is_set():
+                stop_event.wait(timeout=1.5)
+                continue
             was_done = sweep_done.is_set()
             did = False
             try:
@@ -417,7 +543,11 @@ def run_coordinated_sweep(
                 )
                 g_res = enricher.enrich_batch(limit=soil_batch, spatial_batch_size=25)
                 if g_res.processed > 0:
-                    did = True
+                    if g_res.enriched > 0 or g_res.no_coverage > 0 or g_res.errors == 0:
+                        err_streak = 0
+                        did = True
+                    else:
+                        err_streak += 1
                     with counters_lock:
                         totals["gnatsgo"] += g_res.enriched
                     logger.info(
@@ -429,8 +559,12 @@ def run_coordinated_sweep(
                         g_res.no_coverage,
                         g_res.errors,
                     )
+                    if g_res.errors > 0 and g_res.enriched == 0 and g_res.no_coverage == 0:
+                        stop_event.wait(timeout=min(60.0, 10.0 * err_streak))
             except Exception as exc:  # noqa: BLE001
+                err_streak += 1
                 logger.warning("[Consumer:gNATSGO] Error: %s", exc)
+                stop_event.wait(timeout=min(60.0, 10.0 * err_streak))
             finally:
                 _set_lane_activity("gnatsgo_cog", None)
             if was_done or (not did and sweep_done.is_set()):
@@ -495,10 +629,35 @@ def run_coordinated_sweep(
             )
             return 0
 
+        src_lane = {
+            "inaturalist": "inat",
+            "seinet": "seinet",
+            "blm_aim": "blm_aim",
+            "usa_npn": "usa_npn",
+        }.get(src, "usa_npn")
+        src_lbl = {"inaturalist": "iNat", "seinet": "SEINet", "blm_aim": "BLM AIM", "usa_npn": "USA-NPN"}.get(src, src)
+
+        if _is_paused():
+            _wait_if_paused(src_lane)
+        if stop_event.is_set():
+            return 0
+        if network_down_event.is_set():
+            _wait_for_internet_recovery(src_lane, src_lbl)
+        if stop_event.is_set():
+            return 0
+
         with cooldown_lock:
             cd_until = source_cooldown_until.get(src, 0.0)
-        if time.monotonic() < cd_until:
-            return 0
+        rem_cd = cd_until - time.monotonic()
+        if rem_cd > 0.0:
+            _sleep_respecting_pause(
+                rem_cd,
+                lane=src_lane,
+                label=f"{src_lbl} cooldown",
+                detail=f"{src_lbl} upstream API cooldown ({rem_cd / 60.0:.1f}m remaining; other sources unaffected)",
+            )
+            if stop_event.is_set() or (hours > 0 and time.monotonic() >= deadline):
+                return 0
 
         gaps = subtract_covered_ranges(db, data_source=src, scope_key=scope, d1=yr_d1, d2=yr_d2)
         if not gaps:
@@ -527,6 +686,14 @@ def run_coordinated_sweep(
             consecutive_errors = 0
 
             while not stop_event.is_set():
+                if _is_paused():
+                    _wait_if_paused(src_lane)
+                    if stop_event.is_set():
+                        break
+                if network_down_event.is_set():
+                    _wait_for_internet_recovery(src_lane, src_lbl)
+                    if stop_event.is_set():
+                        break
                 if hours > 0 and time.monotonic() >= deadline:
                     break
                 if cap is not None and src_ingested_in_year >= cap:
@@ -543,13 +710,6 @@ def run_coordinated_sweep(
                 rem = (cap - src_ingested_in_year) if cap is not None else batch_size
                 ing_obs = 0
                 exhausted = False
-                src_lane = {
-                    "inaturalist": "inat",
-                    "seinet": "seinet",
-                    "blm_aim": "blm_aim",
-                    "usa_npn": "usa_npn",
-                }.get(src, "usa_npn")
-                src_lbl = {"inaturalist": "iNat", "seinet": "SEINet", "blm_aim": "BLM AIM", "usa_npn": "USA-NPN"}.get(src, src)
                 try:
                     _set_lane_activity(
                         src_lane,
@@ -646,14 +806,31 @@ def run_coordinated_sweep(
                         c_num, src, state or "US", gap_d1, gap_d2, consecutive_errors, max_err, exc,
                     )
                     if consecutive_errors >= max_err:
+                        _set_lane_activity(src_lane, None)
+                        if not check_internet_reachable():
+                            # Total local internet outage: pause in-place until connectivity returns
+                            # and retry the exact same (year, state, gap) slice without skipping!
+                            _wait_for_internet_recovery(src_lane, src_lbl)
+                            consecutive_errors = 0
+                            continue
+                        # Internet is up, so this single upstream API is unhealthy:
+                        # sleep 15m inside this source's own thread (other 3 sources keep running!)
+                        # and retry this slice instead of skipping the rest of the sweep.
                         with cooldown_lock:
                             source_cooldown_until[src] = time.monotonic() + 900.0
                         logger.warning(
-                            "[CircuitBreaker] %s failed %d consecutive times (%s %s..%s); "
-                            "cooling down for 15 min so other sources continue unobstructed.",
-                            src, consecutive_errors, state or "US", gap_d1, gap_d2,
+                            "[CircuitBreaker] %s failed %d consecutive times (%s %s..%s) while internet is up; "
+                            "sleeping 15 min in %s worker before retrying slice (other sources continue unobstructed).",
+                            src, consecutive_errors, state or "US", gap_d1, gap_d2, src_lbl,
                         )
-                        return src_ingested_in_year
+                        _sleep_respecting_pause(
+                            900.0,
+                            lane=src_lane,
+                            label=f"{src_lbl} cooldown 15m",
+                            detail=f"{src_lbl} upstream API cooldown (15m; retrying {state or 'US'} {slice_year})",
+                        )
+                        consecutive_errors = 0
+                        continue
                     stop_event.wait(timeout=3.0)
                     continue
 
@@ -724,6 +901,14 @@ def run_coordinated_sweep(
                 break
             target_yr, is_eoy, job_limit = job
             try:
+                if stop_event.is_set():
+                    continue
+                if _is_paused():
+                    _wait_if_paused("rainfall", "Paused")
+                if stop_event.is_set():
+                    continue
+                if network_down_event.is_set():
+                    _wait_for_internet_recovery("rainfall", "Rainfall")
                 if stop_event.is_set():
                     continue
                 pend_cnt = _count_pending_rainfall_for_years(db, [target_yr])
@@ -938,6 +1123,11 @@ def run_coordinated_sweep(
         if pid_file is not None and pid_file.exists():
             try:
                 pid_file.unlink()
+            except OSError:
+                pass
+        if pause_file is not None and pause_file.exists():
+            try:
+                pause_file.unlink()
             except OSError:
                 pass
         if activity_path.exists():

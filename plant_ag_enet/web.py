@@ -687,6 +687,7 @@ class HarvesterController:
         default_log, default_pid = HARVESTER_SOURCE_FILES[self.source]
         self.log_file = (Path(log_file) if log_file else data_dir / default_log).resolve()
         self.pid_file = (Path(pid_file) if pid_file else data_dir / default_pid).resolve()
+        self.pause_file = self.pid_file.with_suffix(".pause")
         self.cwd = Path(cwd).resolve() if cwd else self.db_path.parent.parent
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -915,6 +916,11 @@ class HarvesterController:
             cfg = self._sanitize_config(overrides)
             cmd = self.build_command(cfg)
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            if self.pause_file.exists():
+                try:
+                    self.pause_file.unlink()
+                except OSError:
+                    pass
             log_fh = self.log_file.open("ab")
             try:
                 self._proc = subprocess.Popen(
@@ -937,6 +943,11 @@ class HarvesterController:
     def stop(self) -> tuple[bool, dict[str, Any]]:
         with self._lock:
             pid = self._live_pid()
+            if self.pause_file.exists():
+                try:
+                    self.pause_file.unlink()
+                except OSError:
+                    pass
             if pid is None:
                 self._stopping = False
                 return (False, self._status_unlocked(tail_lines=160))
@@ -948,12 +959,43 @@ class HarvesterController:
                 return (False, self._status_unlocked(tail_lines=160))
             return (True, self._status_unlocked(tail_lines=160))
 
+    def pause(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            pid = self._live_pid()
+            if pid is None or self._stopping:
+                return (False, self._status_unlocked(tail_lines=160))
+            self.pause_file.parent.mkdir(parents=True, exist_ok=True)
+            self.pause_file.write_text(
+                f"{pid}\n{datetime.now(UTC).replace(microsecond=0).isoformat()}\n",
+                encoding="utf-8",
+            )
+            return (True, self._status_unlocked(tail_lines=160))
+
+    def resume(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            pid = self._live_pid()
+            was_paused = self.pause_file.exists()
+            if was_paused:
+                try:
+                    self.pause_file.unlink()
+                except OSError:
+                    pass
+            if pid is None:
+                return (False, self._status_unlocked(tail_lines=160))
+            return (was_paused, self._status_unlocked(tail_lines=160))
+
     def _status_unlocked(self, *, tail_lines: int = 160) -> dict[str, Any]:
         pid = self._live_pid()
         running = pid is not None
         if not running:
             self._stopping = False
             self._started_mono = None
+            if self.pause_file.exists():
+                try:
+                    self.pause_file.unlink()
+                except OSError:
+                    pass
+        paused = running and self.pause_file.exists()
         all_recent: list[str]
         metrics: dict[str, Any]
         try:
@@ -1106,6 +1148,7 @@ class HarvesterController:
         return {
             "source": self.source,
             "running": running,
+            "paused": paused,
             "stopping": self._stopping if running else False,
             "pid": pid,
             "started_at": started_at,
@@ -1242,6 +1285,7 @@ class MultiSourceHarvesterManager:
             "weather_cache_gb": aux["weather_cache_gb"],
             "auto_state_order": aux["auto_state_order"],
             "any_running": any(s["running"] for s in statuses.values()),
+            "any_paused": any(s.get("paused") for s in statuses.values()),
             "any_stopping": any(s["stopping"] for s in statuses.values()),
         }
 
@@ -2618,13 +2662,18 @@ INDEX_HTML = """<!doctype html>
   .close-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 8px; cursor: pointer; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: var(--muted); }
   .dot.running { background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: pulse 1.6s infinite; }
+  .dot.paused { background: #f59e0b; box-shadow: 0 0 6px rgba(245,158,11,0.55); }
   .dot.stopping { background: #fbbf24; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
   .btn-play { background: #10b981; color: #052e1c; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
   .btn-play:hover:not(:disabled) { background: #34d399; }
+  .btn-pause { background: #f59e0b; color: #1c1204; border: none; padding: 10px 16px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
+  .btn-pause:hover:not(:disabled) { background: #fbbf24; }
+  .btn-pause.resuming { background: #38bdf8; color: #051c29; }
+  .btn-pause.resuming:hover:not(:disabled) { background: #7dd3fc; }
   .btn-stop { background: #ef4444; color: #fff; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; }
   .btn-stop:hover:not(:disabled) { background: #f87171; }
-  .btn-play:disabled, .btn-stop:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-play:disabled, .btn-pause:disabled, .btn-stop:disabled { opacity: 0.4; cursor: not-allowed; }
   .hv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; margin-bottom: 14px; }
   .hv-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
   .hv-subnav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
@@ -3872,6 +3921,7 @@ function updateCoordTimingState(st) {
   COORD_TIMING_STATE.rates = m.rates || {};
   COORD_TIMING_STATE.lastEventTs = m.last_event_ts || smoothNow;
   COORD_TIMING_STATE.running = Boolean(st.running);
+  COORD_TIMING_STATE.paused = Boolean(st.paused);
 
   // Update empirical acquisition rate pills
   const r = COORD_TIMING_STATE.rates;
@@ -3890,8 +3940,13 @@ function updateCoordTimingState(st) {
   }
   const badge = document.getElementById('hv-timing-live-badge');
   if (badge) {
-    badge.textContent = COORD_TIMING_STATE.running ? 'LIVE · 60s WINDOW' : 'LAST 60s TRACE';
-    badge.className = COORD_TIMING_STATE.running ? 'badge g-ORGN' : 'badge g-UNKN';
+    if (COORD_TIMING_STATE.paused && COORD_TIMING_STATE.running) {
+      badge.textContent = 'PAUSED';
+      badge.className = 'badge g-SOIL';
+    } else {
+      badge.textContent = COORD_TIMING_STATE.running ? 'LIVE · 60s WINDOW' : 'LAST 60s TRACE';
+      badge.className = COORD_TIMING_STATE.running ? 'badge g-ORGN' : 'badge g-UNKN';
+    }
   }
   if (ACTIVE_TAB === 'harvester' && HV_FILTER === 'coordinated') {
     ensureCoordTimingLoop();
@@ -4229,8 +4284,9 @@ function initHarvesterDom() {
             </h2>
             <div id="hv-${s.key}-subtitle" class="muted" style="font-size:12px;margin-top:4px">${s.subtitle}</div>
           </div>
-          <div style="display:flex;gap:10px;align-items:center">
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
             <button id="hv-${s.key}-play" class="btn-play" onclick="startHarvester('${s.key}')">&#9654; ${s.isCoordinated ? 'Start Coordinated Sweep' : 'Start 1-Month Run'}</button>
+            <button id="hv-${s.key}-pause" class="btn-pause" onclick="togglePauseHarvester('${s.key}')" disabled>&#10074;&#10074; Pause Gracefully</button>
             <button id="hv-${s.key}-stop" class="btn-stop" onclick="stopHarvester('${s.key}')" disabled>&#9632; Stop Gracefully</button>
           </div>
         </div>
@@ -4326,14 +4382,14 @@ function initHarvesterDom() {
 function updateNavDots(allPayload) {
   const navDot = document.getElementById('hv-nav-dot');
   if (navDot) {
-    navDot.className = 'dot' + (allPayload.any_stopping ? ' stopping' : allPayload.any_running ? ' running' : '');
+    navDot.className = 'dot' + (allPayload.any_stopping ? ' stopping' : allPayload.any_paused ? ' paused' : allPayload.any_running ? ' running' : '');
   }
   const srcs = allPayload.sources || {};
   HV_SOURCES.forEach(s => {
     const sd = document.getElementById(`hv-subdot-${s.key}`);
     const st = srcs[s.key];
     if (sd && st) {
-      sd.className = 'dot' + (st.stopping ? ' stopping' : st.running ? ' running' : '');
+      sd.className = 'dot' + (st.stopping ? ' stopping' : st.paused ? ' paused' : st.running ? ' running' : '');
     }
   });
 }
@@ -4343,10 +4399,12 @@ function renderOneHarvester(srcKey, st) {
 
   const wasRunning = Boolean(HV_PREV_RUNNING[srcKey]);
   const isRunning = Boolean(st.running);
+  const isPaused = Boolean(st.paused) && isRunning;
   HV_PREV_RUNNING[srcKey] = isRunning;
 
   const badgeEl = document.getElementById(`hv-${srcKey}-badge`);
   const playBtn = document.getElementById(`hv-${srcKey}-play`);
+  const pauseBtn = document.getElementById(`hv-${srcKey}-pause`);
   const stopBtn = document.getElementById(`hv-${srcKey}-stop`);
   const subEl = document.getElementById(`hv-${srcKey}-subtitle`);
   const m = st.metrics || {};
@@ -4356,6 +4414,10 @@ function renderOneHarvester(srcKey, st) {
     badgeEl.className = 'badge g-SOIL';
     badgeEl.textContent = 'STOPPING...';
     subEl.textContent = `Sent SIGTERM to PID ${st.pid} — finishing current step, flushing rainfall & refreshing species stats...`;
+  } else if (isPaused) {
+    badgeEl.className = 'badge g-SOIL';
+    badgeEl.textContent = 'PAUSED';
+    subEl.textContent = `Gracefully paused (PID ${st.pid}) — holding current slice & cursors with SQLite locks released. Press Resume to continue.`;
   } else if (isRunning) {
     badgeEl.className = 'badge g-ORGN';
     badgeEl.textContent = 'RUNNING';
@@ -4368,8 +4430,14 @@ function renderOneHarvester(srcKey, st) {
       : (meta ? meta.subtitle : '');
   }
 
-  // Always reset Start / Stop buttons and inputs cleanly whenever a run completes or stops
+  // Always reset Start / Pause / Stop buttons and inputs cleanly whenever a run completes or stops
   playBtn.disabled = isRunning;
+  if (pauseBtn) {
+    pauseBtn.disabled = !isRunning || Boolean(st.stopping);
+    pauseBtn.dataset.paused = isPaused ? '1' : '0';
+    pauseBtn.className = isPaused ? 'btn-pause resuming' : 'btn-pause';
+    pauseBtn.innerHTML = isPaused ? '&#9654; Resume' : '&#10074;&#10074; Pause Gracefully';
+  }
   stopBtn.disabled = !isRunning || Boolean(st.stopping);
   [
     'hours','d1','d2','state','user','photo','pheno','collid','npnsp','batch','rain-every',
@@ -4511,6 +4579,25 @@ async function startHarvester(srcKey) {
     loadHarvester();
   } catch (err) {
     if (errEl) { errEl.style.display = ''; errEl.textContent = 'Start failed: ' + err.message; }
+  }
+}
+
+async function togglePauseHarvester(srcKey) {
+  const errEl = document.getElementById(`hv-${srcKey}-error`);
+  if (errEl) errEl.style.display = 'none';
+  const pauseBtn = document.getElementById(`hv-${srcKey}-pause`);
+  const isPaused = pauseBtn && pauseBtn.dataset.paused === '1';
+  const endpoint = isPaused ? '/api/harvester/resume' : '/api/harvester/pause';
+  try {
+    const st = await api(endpoint, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ source: srcKey }),
+    });
+    renderOneHarvester(srcKey, st);
+    loadHarvester();
+  } catch (err) {
+    if (errEl) { errEl.style.display = ''; errEl.textContent = (isPaused ? 'Resume' : 'Pause') + ' failed: ' + err.message; }
   }
 }
 
@@ -4793,6 +4880,18 @@ def make_handler(
                     ctrl = manager.get(body.get("source"))
                     stopped, st = ctrl.stop()
                     self._send_json(st, HTTPStatus.OK if stopped else HTTPStatus.CONFLICT)
+                    return
+                if path == "/api/harvester/pause":
+                    body = self._read_json_body()
+                    ctrl = manager.get(body.get("source"))
+                    paused_ok, st = ctrl.pause()
+                    self._send_json(st, HTTPStatus.OK if paused_ok else HTTPStatus.CONFLICT)
+                    return
+                if path == "/api/harvester/resume":
+                    body = self._read_json_body()
+                    ctrl = manager.get(body.get("source"))
+                    resumed_ok, st = ctrl.resume()
+                    self._send_json(st, HTTPStatus.OK if resumed_ok else HTTPStatus.CONFLICT)
                     return
                 if path == "/api/outliers/review":
                     body = self._read_json_body()

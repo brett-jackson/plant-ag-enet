@@ -192,7 +192,6 @@ class INatIngestor:
                 )
                 time.sleep(min(wait_s, 60.0))
                 now_wall = time.time()
-            self._record_request_ts(now_wall)
         self._last_req_ts = time.monotonic()
 
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -203,6 +202,8 @@ class INatIngestor:
 
             try:
                 resp = self._session.get(url, params=params, timeout=self.timeout)
+                if self.max_requests_per_day > 0:
+                    self._record_request_ts(time.time())
                 if resp.status_code == 429:
                     retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
                     if retry_after is not None:
