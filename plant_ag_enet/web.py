@@ -718,7 +718,7 @@ class HarvesterController:
                         """
                         SELECT requested_at
                         FROM api_request_log
-                        WHERE data_source = 'inaturalist' AND requested_at >= ?
+                        WHERE api_name = 'inaturalist' AND requested_at >= ?
                         ORDER BY requested_at ASC
                         """,
                         (cutoff,),
