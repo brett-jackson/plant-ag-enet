@@ -46,13 +46,12 @@ _SOIL_METRICS: tuple[tuple[str, str, str, float, bool], ...] = (
     ("slope_pct", "Slope", "%", 6.0, False),
 )
 
-# Rainfall/moisture σ metrics (`precip_365d_mm`, `precip_30d_mm`, `water_balance_30d_mm`)
-# were intentionally removed from outlier detection: transient storms and unmodeled
-# microtopography/hydrology dominate rainfall variance without indicating site unsuitability
-# unless paired with phenology-conditioned baselines or recorded moisture bounds.
-_WEATHER_METRICS: tuple[tuple[str, str, str, float, bool], ...] = (
-    ("mean_temp_30d_c", "30d temp", "°C", 3.5, False),
-)
+# Weather σ metrics (rainfall and 30d temperature) are intentionally disabled for
+# outlier detection: transient storms, unmodeled topography/hydrology, and seasonal
+# sampling of perennial/woody plants dominate short-window weather variance without
+# indicating site unsuitability. Contextual species weather medians are still loaded
+# from `species_rainfall_phenology_stats` for display on outlier cards.
+_WEATHER_METRICS: tuple[tuple[str, str, str, float, bool], ...] = ()
 
 
 @dataclass(slots=True)
@@ -368,83 +367,27 @@ def compute_outliers(
                     reasons_by_obs[oid].extend(obs_reasons[:2])
 
         # ------------------------------------------------------------------
-        # 4. Axis 3: WEATHER / TEMPERATURE outliers (1-km deduplicated baselines)
-        #    Note: rainfall σ is excluded from outlier scoring; 365d precip median
-        #    is retained only as contextual species profile metadata.
+        # 4. Contextual weather profiles (weather outlier axis disabled)
+        #    Read precomputed species-level medians from `species_rainfall_phenology_stats`
+        #    instead of scanning millions of raw rainfall rows.
         # ------------------------------------------------------------------
-        rain_rows = conn.execute(
+        for r in conn.execute(
             """
-            SELECT o.inat_id, o.species_symbol, o.latitude, o.longitude,
-                   r.precip_365d_mm, r.mean_temp_30d_c
-            FROM observation_rainfall r
-            INNER JOIN observations o ON o.inat_id = r.inat_id
-            WHERE o.species_symbol IS NOT NULL
+            SELECT species_symbol, precip_365d_median_mm, mean_temp_30d_mean_c
+            FROM species_rainfall_phenology_stats
+            WHERE phenology_stage = 'ALL'
             """
-        ).fetchall()
-
-        rain_by_sp: dict[str, list[Any]] = defaultdict(list)
-        for r in rain_rows:
+        ).fetchall():
             sym = r["species_symbol"]
-            if sym in eligible_species:
-                rain_by_sp[sym].append(r)
-
-        for sym, rows in rain_by_sp.items():
-            dedup_cells = {}
-            for r in rows:
-                ck = _cell_key(r["latitude"], r["longitude"], int(r["inat_id"]))
-                if ck not in dedup_cells:
-                    dedup_cells[ck] = r
-            base_rows = list(dedup_cells.values())
-            if len(base_rows) < min_species_obs:
+            if sym not in eligible_species:
                 continue
-            metric_stats = {}
             prof_parts = []
-            p365_vals = [float(r["precip_365d_mm"]) for r in base_rows if r["precip_365d_mm"] is not None]
-            if len(p365_vals) >= min_species_obs:
-                p365_med, _, _ = _robust_center_scale(p365_vals, min_scale=90.0, use_log1p=False)
-                prof_parts.append(f"365d precip {p365_med:.0f}mm")
-            for col, label, unit, min_sc, use_log in _WEATHER_METRICS:
-                vals = [float(r[col]) for r in base_rows if r[col] is not None]
-                if len(vals) < min_species_obs:
-                    continue
-                raw_med, t_med, sc = _robust_center_scale(vals, min_scale=min_sc, use_log1p=use_log)
-                metric_stats[col] = (raw_med, t_med, sc, label, unit, use_log)
-                if col == "mean_temp_30d_c":
-                    prof_parts.append(f"{label} {raw_med:.1f}{unit}")
+            if r["precip_365d_median_mm"] is not None:
+                prof_parts.append(f"365d precip {float(r['precip_365d_median_mm']):.0f}mm")
+            if r["mean_temp_30d_mean_c"] is not None:
+                prof_parts.append(f"30d temp {float(r['mean_temp_30d_mean_c']):.1f}°C")
             if prof_parts:
                 species_profiles[sym]["typical_weather"] = ", ".join(prof_parts)
-
-            for r in rows:
-                oid = int(r["inat_id"])
-                best_z = 0.0
-                obs_reasons = []
-                for col, (raw_med, t_med, sc, label, unit, use_log) in metric_stats.items():
-                    v = r[col]
-                    if v is None:
-                        continue
-                    vf = float(v)
-                    z = _robust_z(vf, t_med, sc, use_log1p=use_log)
-                    az = abs(z)
-                    if az >= weather_z_threshold:
-                        best_z = max(best_z, az)
-                        sign = "+" if z >= 0 else ""
-                        obs_reasons.append(
-                            {
-                                "axis": "weather",
-                                "metric": col,
-                                "obs": round(vf, 1),
-                                "expected": round(raw_med, 1),
-                                "score": round(az, 2),
-                                "detail": (
-                                    f"{label} {vf:.1f}{unit} vs sp. median {raw_med:.1f}{unit} ({sign}{z:.1f}σ)"
-                                ),
-                            }
-                        )
-                if best_z >= weather_z_threshold:
-                    obs_species[oid] = sym
-                    weather_scores[oid] = round(min(12.0, best_z), 2)
-                    obs_reasons.sort(key=lambda x: -x["score"])
-                    reasons_by_obs[oid].extend(obs_reasons[:2])
 
         # ------------------------------------------------------------------
         # 5. Materialize `observation_outliers`

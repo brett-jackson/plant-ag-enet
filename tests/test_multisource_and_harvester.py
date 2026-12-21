@@ -822,8 +822,8 @@ def test_outlier_detection_review_and_http_api(tmp_path: Path) -> None:
             (outlier_id, now),
         )
 
-        # Insert an observation with extreme rainfall only (normal temp, soil, substrate) ->
-        # must NOT be flagged as an outlier now that rainfall σ is excluded.
+        # Insert an observation with extreme rainfall AND 30d temperature only (normal soil & substrate) ->
+        # must NOT be flagged as an outlier now that the ephemeral weather σ axis is disabled.
         conn.execute(
             """
             INSERT INTO observations (
@@ -849,13 +849,14 @@ def test_outlier_detection_review_and_http_api(tmp_path: Path) -> None:
             """
             INSERT INTO observation_rainfall (
                 inat_id, grid_lat, grid_lon, precip_30d_mm, precip_365d_mm, mean_temp_30d_c, water_balance_30d_mm, enriched_at
-            ) VALUES (-8888, 33.9, -116.5, 420.0, 3200.0, 24.0, 360.0, ?)
+            ) VALUES (-8888, 33.9, -116.5, 420.0, 3200.0, -10.0, 360.0, ?)
             """,
             (now,),
         )
 
     res = compute_outliers(db, min_species_obs=8)
     assert res.total_outliers == 1
+    assert res.weather_outliers == 0
     assert res.multi_axis_outliers == 1
 
     # Save a Helium review with substrate fix and verify it survives recomputation

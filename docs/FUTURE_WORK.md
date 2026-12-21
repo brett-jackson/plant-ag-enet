@@ -118,3 +118,25 @@ Build a parallel US macrofungi / mycology analog sharing the same spatial-enviro
 - **Host Tree & Plant-Community Co-Occurrence Join**: Directly join fungal observations against **this `plant-ag-enet` database** (and USFS/LANDFIRE/iNat tree layers) to infer obligate mycorrhizal and saprobic host associations (e.g., *Quercus*, *Pinus*, *Pseudotsuga*, *Tsuga*, *Populus*) — turning the plant + fungi databases into a joint ecological graph.
 - **Short-Window Fruiting Weather Triggers**: Fungal fruiting is even more tightly coupled to antecedent weather than vascular plant phenology. Extend the rainfall/temperature pipeline with **3-day, 7-day, 14-day, and 30-day cumulative rainfall, recent dry-to-wet shock transitions, night-minimum / frost-trigger temperatures, and GridMET VPD/relative humidity** preceding each fruiting body observation.
 - **Multi-Source Fungal Data**: Combine iNaturalist Fungi (research-grade + ITS-sequenced observations), **MyCoPortal** (Symbiota v2 — exact same API architecture as SEINet, with rich collector `substrate` and `associatedTaxa` fields!), **Mushroom Observer** (open API with detailed substrate/habitat notes), and **GBIF Fungi DwC-A**.
+
+---
+
+## 6. Ecologically Grounded Outlier Detection Axes
+
+Short-window weather z-scores (30d/365d rainfall and 30d temperature) were removed from `observation_outliers` because transient storms, unmodeled microtopography/hydrology, and year-round observation of woody/perennial species dominate variance without indicating site unsuitability. More informative replacement axes to build next:
+
+1. **Elevation / Altitude Outliers (USGS 3DEP & State LiDAR DEMs)**
+   - Enrich exact-coordinate observations with elevation (plus local **Topographic Wetness Index / TWI**, slope, and aspect) from **USGS 3DEP** (10 m nationwide COG / 1 m LiDAR where available) and high-resolution state DEMs (e.g., **MNTOPO / Minnesota 1 m LiDAR**).
+   - Score altitude anomalies per species — ideally **latitude-adjusted (bioclimatic elevation)** using a regional lapse rate (~100–130 m elevation drop per +1° latitude) so alpine/montane species found at lower elevation in the north aren't false-flagged while genuine elevation mis-IDs or mis-geocodes stand out sharply.
+
+2. **Spatial / Geographic Cluster Anomalies (`lat`, `lon`)**
+   - Because many plant species have genuinely disjunct or multi-region ranges (e.g., coastal + montane, or eastern + relict midwestern populations), simple centroid-distance z-scores fail badly.
+   - Use density- or point-process-based spatial outlier detection per species — e.g., **Local Outlier Factor (LOF)** on great-circle / projected coordinates (spatially deduplicated to ~1–5 km cells so urban observer density doesn't distort local reachability) or **Neyman-Scott cluster point-process models** (fitting parent population clusters + offspring dispersal kernel) to flag isolated range disjuncts, mis-geocoded herbarium records, and cultivated escapes cleanly.
+
+3. **Temporal Phenology Outliers (Latitude-Conditioned Circular DOY)**
+   - Leverage the `3.45M+` `observation_phenology` annotations (`FLOWERING`, `FRUITING`, `FLOWER_BUDDING`, `NO_FLOWERS_OR_FRUITS`) to detect biologically anomalous reproductive timing — e.g., temperate-latitude oaks bearing acorns or native orchids flowering in February.
+   - Model each `(species, phenology_stage)` with **circular day-of-year statistics (von Mises / circular MAD)** conditioned on **latitude (and elevation / GDD)** via a simple linear/GAM phenology-by-latitude trend (`expected_doy(lat, elev)`), flagging large circular residuals (`|Δ DOY|`) as phenological anomalies (catching misdated photos, misidentifications, warm-microclimate escapes, or genuine phenological shifts).
+
+4. **Topography- & Phenology-Conditioned Moisture Anomalies**
+   - If moisture outliers are revisited later, pair **TWI + gNATSGO drainage/water-table depth** with either **phenology-conditioned antecedent rainfall** (e.g., desert annuals flowering with near-zero preceding 60–90d moisture) or **30-year PRISM climate normals** rather than single-year weather snapshots.
+
