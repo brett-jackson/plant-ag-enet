@@ -604,9 +604,22 @@ def run_coordinated_sweep(
 
     # Persistent per-source ingestors (preserve HTTP keep-alive pools, genus->family cache,
     # and the rolling 9,000 req/24h iNat budget across all states & years).
+    inat_fetch_detail = {"detail": "Fetching iNat..."}
+
+    def _on_inat_wait(label: str | None, detail: str) -> None:
+        if label is not None:
+            _set_lane_activity("inat", label, detail, kind="sleep")
+        else:
+            _set_lane_activity("inat", "Fetch iNat", inat_fetch_detail["detail"], kind="active")
+
     source_ingestors: dict[str, Any] = {}
     if "inaturalist" in selected_sources:
-        source_ingestors["inaturalist"] = INatIngestor(db, max_requests_per_day=9000, stop_event=stop_event)
+        source_ingestors["inaturalist"] = INatIngestor(
+            db,
+            max_requests_per_day=9000,
+            stop_event=stop_event,
+            on_wait=_on_inat_wait,
+        )
     if "seinet" in selected_sources:
         source_ingestors["seinet"] = SEINetIngestor(db)
     if "blm_aim" in selected_sources:
@@ -711,10 +724,13 @@ def run_coordinated_sweep(
                 ing_obs = 0
                 exhausted = False
                 try:
+                    fetch_detail = f"Fetching {src_lbl} ({state or 'US'} {slice_year})..."
+                    if src == "inaturalist":
+                        inat_fetch_detail["detail"] = fetch_detail
                     _set_lane_activity(
                         src_lane,
                         f"Fetch {src_lbl}",
-                        f"Fetching {src_lbl} ({state or 'US'} {slice_year})...",
+                        fetch_detail,
                     )
                     if src == "inaturalist" and inat is not None:
                         take = min(200, max(1, min(batch_size, rem)))

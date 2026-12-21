@@ -698,6 +698,41 @@ class HarvesterController:
         self._log_stat_key: tuple[int, int] | None = None
         self._log_cached_lines: list[str] = []
         self._log_cached_metrics: dict[str, Any] | None = None
+        self._inat_cap_cache: tuple[float, int, float | None] = (0.0, 0, None)
+
+    def _check_inat_24h_cap(self, cap: int = 9000) -> tuple[int, float | None]:
+        """Return `(count_last_24h, eta_seconds_until_below_cap)` cached for 30s."""
+        now_m = time.monotonic()
+        ts_c, cnt_c, eta_c = self._inat_cap_cache
+        if (now_m - ts_c) < 30.0:
+            return (cnt_c, eta_c)
+        now_wall = time.time()
+        cutoff = now_wall - 86400.0
+        cnt = 0
+        eta: float | None = None
+        if self.db_path.exists():
+            try:
+                conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT requested_at
+                        FROM api_request_log
+                        WHERE data_source = 'inaturalist' AND requested_at >= ?
+                        ORDER BY requested_at ASC
+                        """,
+                        (cutoff,),
+                    ).fetchall()
+                    cnt = len(rows)
+                    if cnt >= cap:
+                        excess_idx = min(cnt - 1, cnt - cap)
+                        eta = max(1.0, (float(rows[excess_idx][0]) + 86400.0) - now_wall)
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                pass
+        self._inat_cap_cache = (now_m, cnt, eta)
+        return (cnt, eta)
 
     def _read_pid_file(self) -> int | None:
         if not self.pid_file.exists():
@@ -1054,6 +1089,26 @@ class HarvesterController:
                         active_tasks = list(act_data["lanes"].values())
                 except Exception:  # noqa: BLE001
                     active_tasks = []
+
+            # Enrich an apparently long-running "Fetch iNat" block if the persisted rolling 24h cap is full
+            now_wall_chk = time.time()
+            for tk in active_tasks:
+                if (
+                    tk.get("lane") == "inat"
+                    and tk.get("kind") != "sleep"
+                    and str(tk.get("label") or "").startswith("Fetch iNat")
+                    and (now_wall_chk - float(tk.get("started_at") or now_wall_chk)) >= 15.0
+                ):
+                    n_24h, eta_s = self._check_inat_24h_cap(9000)
+                    if n_24h >= 9000:
+                        eta_txt = (
+                            f"~{eta_s / 3600.0:.1f}h"
+                            if eta_s and eta_s >= 3600.0
+                            else (f"~{eta_s / 60.0:.0f}m" if eta_s and eta_s >= 60.0 else "<1m")
+                        )
+                        tk["label"] = f"24h cap ({n_24h:,}/9,000)"
+                        tk["detail"] = f"iNat rolling 24h cap reached ({n_24h:,}/9,000 req); resumes in {eta_txt}"
+                        tk["kind"] = "sleep"
 
             # 2. Fallback inference (e.g. live PID started before heartbeat file existed):
             #    always show the real active task (flock-verified raster decoding, stats, sleep, or fetch)

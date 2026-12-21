@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
@@ -127,6 +128,7 @@ class INatIngestor:
         timeout: int = 30,
         max_retries: int = 3,
         stop_event: threading.Event | None = None,
+        on_wait: Callable[[str | None, str], None] | None = None,
     ) -> None:
         self.db = db
         self.min_interval_s = min_interval_s
@@ -134,6 +136,7 @@ class INatIngestor:
         self.timeout = timeout
         self.max_retries = max_retries
         self.stop_event = stop_event
+        self.on_wait = on_wait
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": USER_AGENT})
         self._last_req_ts = 0.0
@@ -191,23 +194,42 @@ class INatIngestor:
 
         now_wall = time.time()
         if self.max_requests_per_day > 0:
-            while True:
-                if self.stop_event is not None and self.stop_event.is_set():
-                    raise InterruptedError("iNat ingestor stopped while waiting on 24h budget")
-                cutoff_24h = now_wall - 86400.0
-                while self._req_timestamps and self._req_timestamps[0] < cutoff_24h:
-                    self._req_timestamps.popleft()
-                if len(self._req_timestamps) < self.max_requests_per_day:
-                    break
-                wait_s = max(0.5, (self._req_timestamps[0] + 86400.0) - now_wall)
-                logger.info(
-                    "iNat rolling 24h budget (%d/%d req) reached; sleeping %.1fs until oldest slot expires...",
-                    len(self._req_timestamps),
-                    self.max_requests_per_day,
-                    min(wait_s, 60.0),
-                )
-                self._sleep_interruptible(min(wait_s, 60.0))
-                now_wall = time.time()
+            notified_wait = False
+            try:
+                while True:
+                    if self.stop_event is not None and self.stop_event.is_set():
+                        raise InterruptedError("iNat ingestor stopped while waiting on 24h budget")
+                    cutoff_24h = now_wall - 86400.0
+                    while self._req_timestamps and self._req_timestamps[0] < cutoff_24h:
+                        self._req_timestamps.popleft()
+                    n_recent = len(self._req_timestamps)
+                    if n_recent < self.max_requests_per_day:
+                        break
+                    excess_idx = min(n_recent - 1, n_recent - self.max_requests_per_day)
+                    eta_s = max(1.0, (self._req_timestamps[excess_idx] + 86400.0) - now_wall)
+                    wait_s = max(0.5, (self._req_timestamps[0] + 86400.0) - now_wall)
+                    if self.on_wait is not None:
+                        eta_txt = (
+                            f"{eta_s / 3600.0:.1f}h"
+                            if eta_s >= 3600.0
+                            else (f"{eta_s / 60.0:.0f}m" if eta_s >= 60.0 else f"{eta_s:.0f}s")
+                        )
+                        self.on_wait(
+                            f"24h cap ({n_recent:,}/{self.max_requests_per_day:,})",
+                            f"iNat rolling 24h cap reached ({n_recent:,}/{self.max_requests_per_day:,} req); resumes in ~{eta_txt}",
+                        )
+                        notified_wait = True
+                    logger.info(
+                        "iNat rolling 24h budget (%d/%d req) reached; sleeping %.1fs until oldest slot expires...",
+                        n_recent,
+                        self.max_requests_per_day,
+                        min(wait_s, 60.0),
+                    )
+                    self._sleep_interruptible(min(wait_s, 60.0))
+                    now_wall = time.time()
+            finally:
+                if notified_wait and self.on_wait is not None:
+                    self.on_wait(None, "")
         self._last_req_ts = time.monotonic()
 
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -239,7 +261,16 @@ class INatIngestor:
                         attempt + 1,
                         max_attempts,
                     )
-                    self._sleep_interruptible(wait_s)
+                    if self.on_wait is not None:
+                        self.on_wait(
+                            f"429 backoff {wait_s:.0f}s",
+                            f"iNat HTTP 429 rate-limit backoff ({wait_s:.0f}s)",
+                        )
+                    try:
+                        self._sleep_interruptible(wait_s)
+                    finally:
+                        if self.on_wait is not None:
+                            self.on_wait(None, "")
                     continue
                 if resp.status_code in (500, 502, 503, 504):
                     if attempt >= self.max_retries - 1:
