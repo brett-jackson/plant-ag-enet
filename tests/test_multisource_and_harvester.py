@@ -1490,3 +1490,54 @@ def test_ingested_at_index_and_lock_free_read_session(tmp_path: Path) -> None:
     assert result_box == [0]
 
 
+def test_efficiency_optimizations_notes_unkn_photo_urls_and_indexes(tmp_path: Path) -> None:
+    """Verify UNKN sentinel stops notes re-scans, photo URLs store canonical medium, and indexes match."""
+    from plant_ag_enet.ingest.inat import _photo_size_urls
+    from plant_ag_enet.substrate.notes import classify_notes_batch
+
+    # 1. Canonical medium-only photo URL storage
+    sq, med, lg = _photo_size_urls("https://static.inaturalist.org/photos/12345/square.jpg")
+    assert sq is None
+    assert med == "https://static.inaturalist.org/photos/12345/medium.jpg"
+    assert lg is None
+
+    # 2. Schema indexes & overview without cursors
+    db = Database(tmp_path / "eff.db")
+    db.init_db()
+    with db.read_session() as conn:
+        sub_idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observation_substrates)").fetchall()}
+        rain_idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observation_rainfall)").fetchall()}
+        obs_idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observations)").fetchall()}
+    assert "idx_obs_sub_grp_code" in sub_idxs
+    assert "idx_obs_sub_inat" not in sub_idxs
+    assert "idx_obs_rain_precip_source" in rain_idxs
+    assert "idx_obs_coords" not in obs_idxs
+
+    ov = db.get_status_summary(include_cursors=False)
+    assert "cursors" not in ov
+
+    # 3. Notes NLP writes UNKN sentinel on None so second pass skips already-checked obs
+    now = utc_now_iso()
+    with db.session() as conn:
+        conn.execute(
+            "INSERT INTO species (usda_symbol, scientific_name, updated_at) VALUES ('ACRU', 'Acer rubrum', ?)",
+            (now,),
+        )
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on,
+                description, data_source, ingested_at
+            ) VALUES (9001, 'https://example.org/9001', 'ACRU', 'Acer rubrum', '2024-06-01',
+                      'Nice sunny walk in the park today', 'inaturalist', ?)
+            """,
+            (now,),
+        )
+    p1, c1 = classify_notes_batch(db, limit=10, backend="regex")
+    assert p1 == 1 and c1 == 0
+    # Second call must NOT re-process observation 9001!
+    p2, c2 = classify_notes_batch(db, limit=10, backend="regex")
+    assert p2 == 0 and c2 == 0
+
+
+

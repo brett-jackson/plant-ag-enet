@@ -270,6 +270,7 @@ class GnatsgoEnricher:
         self._cog_sampler = cog_sampler
         self._cog_explicit = cog_sampler is not None
         self._coarse_or_retired_mukeys: set[str] = set()
+        self._known_mukeys: set[str] = set()
         self._session = requests.Session()
         self._session.headers.update(
             {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
@@ -321,6 +322,24 @@ class GnatsgoEnricher:
                     out[parsed["mukey"]] = parsed
         return out
 
+    def _check_mukeys_in_db(self, candidate_mukeys: set[str]) -> set[str]:
+        """Check only the candidate mukeys via PK lookup instead of scanning all 100k+ mapunits."""
+        unchecked = [mk for mk in candidate_mukeys if mk and mk not in self._known_mukeys and mk not in self._coarse_or_retired_mukeys]
+        if unchecked:
+            with self.db.read_session() as conn:
+                for i in range(0, len(unchecked), 200):
+                    ch = unchecked[i : i + 200]
+                    qm = ",".join("?" for _ in ch)
+                    for r in conn.execute(
+                        f"SELECT mukey, musym, muname FROM gnatsgo_mapunits WHERE mukey IN ({qm})",
+                        ch,
+                    ).fetchall():
+                        mk = str(r["mukey"])
+                        self._known_mukeys.add(mk)
+                        if is_coarse_or_placeholder_mapunit(dict(r)):
+                            self._coarse_or_retired_mukeys.add(mk)
+        return {mk for mk in candidate_mukeys if mk in self._known_mukeys}
+
     def query_points_batch(
         self,
         coords: list[tuple[float, float]],
@@ -333,8 +352,7 @@ class GnatsgoEnricher:
         pts = [(i, lon, lat) for i, (lat, lon) in enumerate(coords)]
         table = self._post_sda(build_sda_mukeys_batch_sql(pts), fmt="JSON")
         mukey_by_coord: dict[tuple[float, float], str | None] = {c: None for c in coords}
-        needed_mukeys: set[str] = set()
-        known = known_mukeys or set()
+        returned_mukeys: set[str] = set()
         for row in table:
             if len(row) < 2:
                 continue
@@ -345,8 +363,13 @@ class GnatsgoEnricher:
             mk = str(row[1]).strip() if row[1] not in (None, "") else None
             if 0 <= idx < len(coords) and mukey_by_coord[coords[idx]] is None:
                 mukey_by_coord[coords[idx]] = mk
-                if mk and mk not in known:
-                    needed_mukeys.add(mk)
+                if mk:
+                    returned_mukeys.add(mk)
+
+        known = set(known_mukeys) if known_mukeys is not None else set()
+        if returned_mukeys:
+            known |= self._check_mukeys_in_db(returned_mukeys)
+        needed_mukeys = {mk for mk in returned_mukeys if mk not in known}
 
         new_soils: dict[str, dict[str, Any]] = {}
         if needed_mukeys:
@@ -428,12 +451,7 @@ class GnatsgoEnricher:
                     cached_hit_keys.add((lk, lonk))
                     point_cache[(lk, lonk)] = c["mukey"]
 
-            known_mukeys: set[str] = set()
-            for r in conn.execute("SELECT mukey, musym, muname FROM gnatsgo_mapunits").fetchall():
-                mk = str(r["mukey"])
-                known_mukeys.add(mk)
-                if is_coarse_or_placeholder_mapunit(dict(r)):
-                    self._coarse_or_retired_mukeys.add(mk)
+        known_mukeys: set[str] = self._known_mukeys
 
         uncached_keys = [ck for ck in coord_keys if ck not in cached_hit_keys]
         errors = 0
@@ -463,6 +481,16 @@ class GnatsgoEnricher:
                         cog_candidates[ck] = cres.mukey
                     else:
                         fallback_keys.append(ck)
+
+                # Check only the <=250 candidate mukeys via PK lookup (avoid 100k-row full scan)
+                cand_mukeys = set(cog_candidates.values())
+                if cand_mukeys:
+                    self._check_mukeys_in_db(cand_mukeys)
+                    # Filter out any newly discovered coarse/placeholder mapunits
+                    for ck in list(cog_candidates.keys()):
+                        if cog_candidates[ck] in self._coarse_or_retired_mukeys:
+                            cog_candidates.pop(ck)
+                            fallback_keys.append(ck)
 
                 # Fetch soil attributes for unseen COG mukeys in batched tabular SQL (no spatial WKT!)
                 unseen_cog_mus = sorted(
@@ -604,7 +632,7 @@ class GnatsgoEnricher:
                                 inf.primary_code.group.value,
                                 inf.secondary_code.value if inf.secondary_code else None,
                                 inf.confidence,
-                                inf.rationale,
+                                None,
                                 now,
                             )
                         )
@@ -755,7 +783,7 @@ class GnatsgoEnricher:
                                 inf.primary_code.group.value,
                                 inf.secondary_code.value if inf.secondary_code else None,
                                 inf.confidence,
-                                inf.rationale,
+                                None,
                                 now,
                             )
                         )

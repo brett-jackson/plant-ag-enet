@@ -65,10 +65,9 @@ def _infer_state_code(place_ids: list[int] | None, place_guess: str | None) -> s
 def _photo_size_urls(raw_url: str | None) -> tuple[str | None, str | None, str | None]:
     if not raw_url:
         return (None, None, None)
-    square = raw_url
-    medium = raw_url.replace("/square.", "/medium.")
-    large = raw_url.replace("/square.", "/large.")
-    return (square, medium, large)
+    # Store only canonical medium URL; square/large are trivial suffix swaps (saves ~300 MB)
+    medium = raw_url.replace("/square.", "/medium.") if "/square." in raw_url else raw_url
+    return (None, medium, None)
 
 
 def _compute_doy(observed_on: str | None) -> int | None:

@@ -121,7 +121,6 @@ CREATE TABLE IF NOT EXISTS observations (
 CREATE INDEX IF NOT EXISTS idx_obs_species ON observations (species_symbol);
 CREATE INDEX IF NOT EXISTS idx_obs_inat_taxon ON observations (inat_taxon_id);
 CREATE INDEX IF NOT EXISTS idx_obs_observed_on ON observations (observed_on);
-CREATE INDEX IF NOT EXISTS idx_obs_coords ON observations (latitude, longitude);
 CREATE INDEX IF NOT EXISTS idx_obs_state ON observations (state_code);
 CREATE INDEX IF NOT EXISTS idx_obs_data_source ON observations (data_source);
 CREATE INDEX IF NOT EXISTS idx_obs_ingested_at ON observations (ingested_at DESC, inat_id DESC);
@@ -168,10 +167,8 @@ CREATE TABLE IF NOT EXISTS observation_substrates (
     UNIQUE (inat_id, source, photo_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_obs_sub_inat ON observation_substrates (inat_id);
-CREATE INDEX IF NOT EXISTS idx_obs_sub_code ON observation_substrates (substrate_code);
-CREATE INDEX IF NOT EXISTS idx_obs_sub_group ON observation_substrates (substrate_group);
-CREATE INDEX IF NOT EXISTS idx_obs_sub_source ON observation_substrates (source);
+CREATE INDEX IF NOT EXISTS idx_obs_sub_grp_code
+    ON observation_substrates (substrate_group, substrate_code);
 
 CREATE TABLE IF NOT EXISTS gnatsgo_mapunits (
     mukey TEXT PRIMARY KEY,
@@ -260,6 +257,9 @@ CREATE TABLE IF NOT EXISTS observation_rainfall (
     temp_source TEXT,
     enriched_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_obs_rain_precip_source
+    ON observation_rainfall (precip_source);
 
 CREATE TABLE IF NOT EXISTS ingest_cursors (
     cursor_key TEXT PRIMARY KEY,
@@ -486,6 +486,9 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 45000;")
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA cache_size = -65536;")
+        conn.execute("PRAGMA mmap_size = 1073741824;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
@@ -495,6 +498,9 @@ class Database:
         conn = sqlite3.connect(self.path, timeout=45.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 45000;")
+        conn.execute("PRAGMA cache_size = -65536;")
+        conn.execute("PRAGMA mmap_size = 1073741824;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA query_only = ON;")
         try:
             yield conn
@@ -674,7 +680,7 @@ class Database:
         with self.session() as conn:
             conn.execute("DELETE FROM ingest_cursors WHERE cursor_key = ?", (cursor_key,))
 
-    def get_status_summary(self) -> dict[str, Any]:
+    def get_status_summary(self, *, include_cursors: bool = True) -> dict[str, Any]:
         with self.read_session() as conn:
             counts: dict[str, Any] = {}
             for table in [
@@ -734,12 +740,13 @@ class Database:
             ]
             counts["top_substrates"] = top_substrates
 
-            cursors = [
-                dict(row)
-                for row in conn.execute(
-                    "SELECT cursor_key, last_inat_id, total_observations, batches_completed, status, updated_at "
-                    "FROM ingest_cursors ORDER BY updated_at DESC"
-                ).fetchall()
-            ]
-            counts["cursors"] = cursors
+            if include_cursors:
+                cursors = [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT cursor_key, last_inat_id, total_observations, batches_completed, status, updated_at "
+                        "FROM ingest_cursors ORDER BY updated_at DESC"
+                    ).fetchall()
+                ]
+                counts["cursors"] = cursors
             return counts

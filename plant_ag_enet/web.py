@@ -1245,13 +1245,16 @@ class ExplorerQueries:
         conn = sqlite3.connect(self.db.path, timeout=45.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 45000;")
+        conn.execute("PRAGMA cache_size = -65536;")
+        conn.execute("PRAGMA mmap_size = 1073741824;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA query_only = ON;")
         return conn
 
     def _compute_overview(self) -> dict[str, Any]:
         conn = self._connect_ro()
         try:
-            summary = self.db.get_status_summary()
+            summary = self.db.get_status_summary(include_cursors=False)
             rain_sources = [
                 dict(r)
                 for r in conn.execute(
@@ -2259,7 +2262,7 @@ class ExplorerQueries:
                     (SELECT s.substrate_code FROM observation_substrates s
                      WHERE s.inat_id = o.inat_id AND s.source = 'photo_vision' LIMIT 1) AS photo_sub,
                     (SELECT s.substrate_code FROM observation_substrates s
-                     WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' LIMIT 1) AS notes_sub,
+                     WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' AND s.substrate_code != 'UNKN' LIMIT 1) AS notes_sub,
                     (SELECT s.substrate_code FROM observation_substrates s
                      WHERE s.inat_id = o.inat_id AND s.source = 'gnatsgo_inferred' LIMIT 1) AS gnatsgo_sub,
                     gm.muname, gm.texture_desc, gm.ph_h2o,
@@ -2349,16 +2352,28 @@ class ExplorerQueries:
                 params.append(review)
 
             where_sql = " AND ".join(clauses)
-            total = conn.execute(
-                f"""
-                SELECT COUNT(*)
-                FROM observation_outliers ou
-                INNER JOIN observations o ON o.inat_id = ou.inat_id
-                LEFT JOIN outlier_reviews rv ON rv.inat_id = ou.inat_id
-                WHERE {where_sql}
-                """,
-                params,
-            ).fetchone()[0]
+            needs_obs_join = bool(q or source or has_photo)
+            if needs_obs_join:
+                total = conn.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM observation_outliers ou
+                    INNER JOIN observations o ON o.inat_id = ou.inat_id
+                    LEFT JOIN outlier_reviews rv ON rv.inat_id = ou.inat_id
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchone()[0]
+            else:
+                total = conn.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM observation_outliers ou
+                    LEFT JOIN outlier_reviews rv ON rv.inat_id = ou.inat_id
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchone()[0]
 
             rows = conn.execute(
                 f"""
@@ -2381,7 +2396,7 @@ class ExplorerQueries:
                     (SELECT s.substrate_code FROM observation_substrates s
                      WHERE s.inat_id = o.inat_id AND s.source = 'photo_vision' LIMIT 1) AS photo_sub,
                     (SELECT s.substrate_code FROM observation_substrates s
-                     WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' LIMIT 1) AS notes_sub,
+                     WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' AND s.substrate_code != 'UNKN' LIMIT 1) AS notes_sub,
                     (SELECT s.substrate_code FROM observation_substrates s
                      WHERE s.inat_id = o.inat_id AND s.source = 'gnatsgo_inferred' LIMIT 1) AS gnatsgo_sub,
                     gm.muname, gm.texture_desc, gm.ph_h2o, gm.sand_pct, gm.organic_matter_pct,

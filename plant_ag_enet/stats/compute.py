@@ -7,7 +7,6 @@ import math
 import statistics
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date
 from typing import Any
 
 from plant_ag_enet.db.schema import Database, utc_now_iso
@@ -110,9 +109,26 @@ def compute_species_substrate_stats(
     include_obscured_gnatsgo: bool = False,
     min_observations: int = 1,
 ) -> int:
-    """Compute and materialize `species_substrate_stats` for every observed species."""
+    """Compute and materialize `species_substrate_stats` for every observed species (streaming low-RAM)."""
     now = utc_now_iso()
+    n_cont = len(GNATSGO_CONTINUOUS_FIELDS)
+    n_cat = len(GNATSGO_CATEGORICAL_FIELDS)
+
+    # Compact per-species streaming accumulators (eliminates ~7M temporary Python dicts)
+    code_weights_by_sp: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    group_weights_by_sp: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    src_counts_by_sp: dict[str, dict[str, Counter[str]]] = defaultdict(lambda: defaultdict(Counter))
+    notes_obs_by_sp: dict[str, set[int]] = defaultdict(set)
+    photo_obs_by_sp: dict[str, set[int]] = defaultdict(set)
+
+    gnatsgo_count_by_sp: dict[str, int] = defaultdict(int)
+    raw_ph_by_sp: dict[str, list[float]] = defaultdict(list)
+    # Per-species site accumulators: site_key -> [sums[10], cnts[10], cats[6]]
+    # where each cat slot is either None, str (single-visit fast path), or Counter (multi-visit).
+    sites_by_sp: dict[str, dict[Any, list[Any]]] = defaultdict(dict)
+
     with db.read_session() as conn:
+        conn.row_factory = None
         species_rows = conn.execute(
             """
             SELECT
@@ -130,8 +146,8 @@ def compute_species_substrate_stats(
             (min_observations,),
         ).fetchall()
 
-        # Load all non-UNKN substrate assignments per species
-        sub_rows = conn.execute(
+        # Stream all non-UNKN substrate assignments directly into per-species counters
+        sub_cur = conn.execute(
             """
             SELECT
                 o.species_symbol,
@@ -146,10 +162,21 @@ def compute_species_substrate_stats(
             WHERE o.species_symbol IS NOT NULL
               AND sub.substrate_code != 'UNKN'
             """
-        ).fetchall()
+        )
+        for sym, inat_id, src, code, grp, conf, obs_obsc in sub_cur:
+            if src == "gnatsgo_inferred" and not include_obscured_gnatsgo and obs_obsc:
+                continue
+            weight = SOURCE_WEIGHTS.get(src, 1.0) * max(0.1, float(conf or 0.5))
+            code_weights_by_sp[sym][code] += weight
+            group_weights_by_sp[sym][grp] += weight
+            src_counts_by_sp[sym][src][code] += 1
+            if src == "notes_nlp":
+                notes_obs_by_sp[sym].add(int(inat_id))
+            elif src == "photo_vision":
+                photo_obs_by_sp[sym].add(int(inat_id))
 
         obs_filter = "" if include_obscured_gnatsgo else "AND og.is_obscured_coord = 0"
-        gnatsgo_rows = conn.execute(
+        gn_cur = conn.execute(
             f"""
             SELECT
                 o.species_symbol,
@@ -166,48 +193,77 @@ def compute_species_substrate_stats(
               AND og.status = 'ok'
               {obs_filter}
             """
-        ).fetchall()
+        )
+        for row in gn_cur:
+            sym = row[0]
+            idx_rec = gnatsgo_count_by_sp[sym]
+            gnatsgo_count_by_sp[sym] = idx_rec + 1
 
-    subs_by_species: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in sub_rows:
-        if r["source"] == "gnatsgo_inferred" and not include_obscured_gnatsgo and r["obscured"]:
-            continue
-        subs_by_species[r["species_symbol"]].append(dict(r))
+            ph_val = row[8]
+            if ph_val is not None:
+                raw_ph_by_sp[sym].append(float(ph_val))
 
-    gnatsgo_by_species: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in gnatsgo_rows:
-        gnatsgo_by_species[r["species_symbol"]].append(dict(r))
+            lat = row[1]
+            lon = row[2]
+            if lat is not None and lon is not None:
+                site_key: Any = (round(float(lat), 3), round(float(lon), 3))
+            else:
+                site_key = ("mukey", row[3], idx_rec)
+
+            sp_sites = sites_by_sp[sym]
+            acc = sp_sites.get(site_key)
+            if acc is None:
+                sums = [0.0] * n_cont
+                cnts = [0] * n_cont
+                cats: list[Any] = [None] * n_cat
+                for i in range(n_cont):
+                    v = row[4 + i]
+                    if v is not None:
+                        sums[i] = float(v)
+                        cnts[i] = 1
+                for j in range(n_cat):
+                    cv = row[14 + j]
+                    if cv:
+                        s_cv = str(cv).strip()
+                        if s_cv:
+                            cats[j] = s_cv
+                sp_sites[site_key] = [sums, cnts, cats]
+            else:
+                sums, cnts, cats = acc
+                for i in range(n_cont):
+                    v = row[4 + i]
+                    if v is not None:
+                        sums[i] += float(v)
+                        cnts[i] += 1
+                for j in range(n_cat):
+                    cv = row[14 + j]
+                    if cv:
+                        s_cv = str(cv).strip()
+                        if s_cv:
+                            cur_c = cats[j]
+                            if cur_c is None:
+                                cats[j] = s_cv
+                            elif isinstance(cur_c, str):
+                                c_obj: Counter[str] = Counter()
+                                c_obj[cur_c] += 1
+                                c_obj[s_cv] += 1
+                                cats[j] = c_obj
+                            else:
+                                cur_c[s_cv] += 1
 
     records_to_write: list[tuple[Any, ...]] = []
-    for sp in species_rows:
-        sym = sp["species_symbol"]
-        sub_list = subs_by_species.get(sym, [])
-        g_list = gnatsgo_by_species.get(sym, [])
-
-        combined_code_weights: dict[str, float] = defaultdict(float)
-        combined_group_weights: dict[str, float] = defaultdict(float)
-        by_source_counts: dict[str, Counter[str]] = defaultdict(Counter)
-        obs_by_source: dict[str, set[int]] = defaultdict(set)
-
-        for item in sub_list:
-            src = item["source"]
-            code = item["substrate_code"]
-            grp = item["substrate_group"]
-            conf = float(item["confidence"] or 0.5)
-            weight = SOURCE_WEIGHTS.get(src, 1.0) * max(0.1, conf)
-
-            combined_code_weights[code] += weight
-            combined_group_weights[grp] += weight
-            by_source_counts[src][code] += 1
-            obs_by_source[src].add(int(item["inat_id"]))
+    for sym, sci_name, common_name, n_obs, n_exact in species_rows:
+        combined_code_weights = code_weights_by_sp.get(sym) or {}
+        combined_group_weights = group_weights_by_sp.get(sym) or {}
+        by_source_counts = src_counts_by_sp.get(sym) or {}
 
         dom_code = _top_key(combined_code_weights)
         dom_group = _top_key(combined_group_weights)
-        dom_notes = _top_key(dict(by_source_counts["notes_nlp"])) if by_source_counts["notes_nlp"] else None
-        dom_photo = _top_key(dict(by_source_counts["photo_vision"])) if by_source_counts["photo_vision"] else None
+        dom_notes = _top_key(dict(by_source_counts["notes_nlp"])) if by_source_counts.get("notes_nlp") else None
+        dom_photo = _top_key(dict(by_source_counts["photo_vision"])) if by_source_counts.get("photo_vision") else None
         dom_gnatsgo = (
             _top_key(dict(by_source_counts["gnatsgo_inferred"]))
-            if by_source_counts["gnatsgo_inferred"]
+            if by_source_counts.get("gnatsgo_inferred")
             else None
         )
         entropy, specialist = _shannon_entropy_and_specialist(combined_code_weights)
@@ -217,63 +273,57 @@ def compute_species_substrate_stats(
             for src, cnt in by_source_counts.items()
         }
 
-        # Summarize gNATSGO soil attributes site-deduplicated (~100 m cells, 0.001 deg)
-        # so repeat fixed-station visits (e.g. USA-NPN) get 1 equal vote per site.
-        sites_map: dict[Any, list[dict[str, Any]]] = defaultdict(list)
-        for idx, row in enumerate(g_list):
-            lat = row.get("latitude")
-            lon = row.get("longitude")
-            if lat is not None and lon is not None:
-                site_key: Any = (round(float(lat), 3), round(float(lon), 3))
-            else:
-                site_key = ("mukey", row.get("mukey"), idx)
-            sites_map[site_key].append(row)
+        n_g = gnatsgo_count_by_sp.get(sym, 0)
+        sp_sites = sites_by_sp.get(sym) or {}
 
         gnatsgo_summary: dict[str, Any] = {
-            "n_records": len(g_list),
-            "n_sites": len(sites_map),
+            "n_records": n_g,
+            "n_sites": len(sp_sites),
             "site_dedup_precision_deg": 0.001,
             "continuous": {},
             "categorical": {},
         }
-        if g_list:
-            raw_ph_vals = [row["ph_h2o"] for row in g_list if row["ph_h2o"] is not None]
-            raw_ph_sum = _summarize_numeric(raw_ph_vals)
+        if n_g > 0:
+            raw_ph_sum = _summarize_numeric(raw_ph_by_sp.get(sym) or [])
             if raw_ph_sum is not None:
                 gnatsgo_summary["raw_ph_h2o"] = raw_ph_sum
 
-            for field in GNATSGO_CONTINUOUS_FIELDS:
-                site_vals: list[float] = []
-                for s_rows in sites_map.values():
-                    f_vals = [float(r[field]) for r in s_rows if r[field] is not None]
-                    if f_vals:
-                        site_vals.append(sum(f_vals) / len(f_vals))
+            site_acc_vals = list(sp_sites.values())
+            for i, field in enumerate(GNATSGO_CONTINUOUS_FIELDS):
+                site_vals = [
+                    sums[i] / cnts[i]
+                    for sums, cnts, _cats in site_acc_vals
+                    if cnts[i] > 0
+                ]
                 summary = _summarize_numeric(site_vals)
                 if summary is not None:
                     gnatsgo_summary["continuous"][field] = summary
-            for field in GNATSGO_CATEGORICAL_FIELDS:
-                site_modals: list[str] = []
-                for s_rows in sites_map.values():
-                    f_vals = [str(r[field]).strip() for r in s_rows if r[field]]
-                    if f_vals:
-                        site_modals.append(Counter(f_vals).most_common(1)[0][0])
-                if site_modals:
-                    c = Counter(site_modals)
+            for j, field in enumerate(GNATSGO_CATEGORICAL_FIELDS):
+                c_field: Counter[str] = Counter()
+                for _sums, _cnts, cats in site_acc_vals:
+                    cv = cats[j]
+                    if cv is None:
+                        continue
+                    if isinstance(cv, str):
+                        c_field[cv] += 1
+                    else:
+                        c_field[cv.most_common(1)[0][0]] += 1
+                if c_field:
                     gnatsgo_summary["categorical"][field] = {
-                        "modal": c.most_common(1)[0][0],
-                        "counts": dict(c.most_common(8)),
+                        "modal": c_field.most_common(1)[0][0],
+                        "counts": dict(c_field.most_common(8)),
                     }
 
         records_to_write.append(
             (
                 sym,
-                sp["scientific_name"],
-                sp["common_name"],
-                int(sp["n_obs"]),
-                int(sp["n_exact"]),
-                len(obs_by_source["notes_nlp"]),
-                len(obs_by_source["photo_vision"]),
-                len(g_list),
+                sci_name,
+                common_name,
+                int(n_obs),
+                int(n_exact),
+                len(notes_obs_by_sp.get(sym) or ()),
+                len(photo_obs_by_sp.get(sym) or ()),
+                n_g,
                 dom_code,
                 dom_group,
                 dom_notes,
@@ -316,11 +366,21 @@ def compute_species_rainfall_phenology_stats(
     *,
     min_observations: int = 1,
 ) -> int:
-    """Compute and materialize `species_rainfall_phenology_stats` per (species, phenology)."""
+    """Compute and materialize `species_rainfall_phenology_stats` per (species, phenology) (streaming low-RAM)."""
     now = utc_now_iso()
 
+    # Bucket layout: [n, doys, month_counter, p7, p14, p30, p90, p365, wb30, dsr1, wet30, t30]
+    buckets: dict[tuple[str, str], list[Any]] = {}
+    sci_names: dict[str, str] = {}
+    unann = PhenologyStage.UNANNOTATED.value
+
     with db.read_session() as conn:
-        obs_rain_rows = conn.execute(
+        conn.row_factory = None
+        pheno_by_obs: dict[int, list[str]] = defaultdict(list)
+        for inat_id, stage in conn.execute("SELECT inat_id, phenology_stage FROM observation_phenology"):
+            pheno_by_obs[int(inat_id)].append(stage)
+
+        rain_cur = conn.execute(
             """
             SELECT
                 o.inat_id,
@@ -342,34 +402,53 @@ def compute_species_rainfall_phenology_stats(
             LEFT JOIN species s ON s.usda_symbol = o.species_symbol
             WHERE o.species_symbol IS NOT NULL
             """
-        ).fetchall()
+        )
+        for (
+            inat_id, sym, sci, obs_on, doy,
+            p7, p14, p30, p90, p365, wb30, dsr1, wet30, t30,
+        ) in rain_cur:
+            sci_names[sym] = sci
+            month_val: int | None = None
+            if obs_on and len(obs_on) >= 7:
+                try:
+                    m_int = int(obs_on[5:7])
+                    if 1 <= m_int <= 12:
+                        month_val = m_int
+                except ValueError:
+                    pass
+            stages = pheno_by_obs.get(int(inat_id))
+            target_stages = ("ALL", *stages) if stages else ("ALL", unann)
+            for st in target_stages:
+                key = (sym, st)
+                b = buckets.get(key)
+                if b is None:
+                    b = [0, [], Counter(), [], [], [], [], [], [], [], [], []]
+                    buckets[key] = b
+                b[0] += 1
+                if doy is not None:
+                    b[1].append(int(doy))
+                if month_val is not None:
+                    b[2][month_val] += 1
+                if p7 is not None:
+                    b[3].append(float(p7))
+                if p14 is not None:
+                    b[4].append(float(p14))
+                if p30 is not None:
+                    b[5].append(float(p30))
+                if p90 is not None:
+                    b[6].append(float(p90))
+                if p365 is not None:
+                    b[7].append(float(p365))
+                if wb30 is not None:
+                    b[8].append(float(wb30))
+                if dsr1 is not None:
+                    b[9].append(float(dsr1))
+                if wet30 is not None:
+                    b[10].append(float(wet30))
+                if t30 is not None:
+                    b[11].append(float(t30))
 
-        pheno_rows = conn.execute(
-            "SELECT inat_id, phenology_stage FROM observation_phenology"
-        ).fetchall()
-
-    pheno_by_obs: dict[int, list[str]] = defaultdict(list)
-    for r in pheno_rows:
-        pheno_by_obs[int(r["inat_id"])].append(r["phenology_stage"])
-
-    # Bucket observations into (species_symbol, stage) -> list[row]
-    # Every observation contributes to 'ALL' AND to each of its annotated phenology stages
-    # (or 'UNANNOTATED' if it has no phenology annotations).
-    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    sci_names: dict[str, str] = {}
-
-    for row in obs_rain_rows:
-        d = dict(row)
-        sym = d["species_symbol"]
-        sci_names[sym] = d["scientific_name"]
-        buckets[(sym, "ALL")].append(d)
-
-        stages = pheno_by_obs.get(int(d["inat_id"]))
-        if stages:
-            for st in stages:
-                buckets[(sym, st)].append(d)
-        else:
-            buckets[(sym, PhenologyStage.UNANNOTATED.value)].append(d)
+    pheno_by_obs.clear()
 
     def _mean(vals: list[float]) -> float | None:
         return round(sum(vals) / len(vals), 3) if vals else None
@@ -383,36 +462,20 @@ def compute_species_rainfall_phenology_stats(
         return round(statistics.stdev(vals), 3) if len(vals) >= 2 else 0.0
 
     records_to_write: list[tuple[Any, ...]] = []
-    for (sym, stage), rows in sorted(buckets.items()):
-        if len(rows) < min_observations:
+    for (sym, stage), b in sorted(buckets.items()):
+        n_rows = b[0]
+        if n_rows < min_observations:
             continue
-
-        doys = [int(r["observed_doy"]) for r in rows if r["observed_doy"] is not None]
-        months: list[int] = []
-        for r in rows:
-            if r["observed_on"]:
-                try:
-                    months.append(date.fromisoformat(str(r["observed_on"])[:10]).month)
-                except ValueError:
-                    pass
-        modal_month = Counter(months).most_common(1)[0][0] if months else None
-
-        p7 = [float(r["precip_7d_mm"]) for r in rows if r["precip_7d_mm"] is not None]
-        p14 = [float(r["precip_14d_mm"]) for r in rows if r["precip_14d_mm"] is not None]
-        p30 = sorted(float(r["precip_30d_mm"]) for r in rows if r["precip_30d_mm"] is not None)
-        p90 = [float(r["precip_90d_mm"]) for r in rows if r["precip_90d_mm"] is not None]
-        p365 = [float(r["precip_365d_mm"]) for r in rows if r["precip_365d_mm"] is not None]
-        wb30 = [float(r["water_balance_30d_mm"]) for r in rows if r["water_balance_30d_mm"] is not None]
-        dsr1 = [float(r["days_since_rain_1mm"]) for r in rows if r["days_since_rain_1mm"] is not None]
-        wet30 = [float(r["wet_days_30d"]) for r in rows if r["wet_days_30d"] is not None]
-        t30 = [float(r["mean_temp_30d_c"]) for r in rows if r["mean_temp_30d_c"] is not None]
+        doys, month_cnt, p7, p14, p30, p90, p365, wb30, dsr1, wet30, t30 = b[1:]
+        p30.sort()
+        modal_month = month_cnt.most_common(1)[0][0] if month_cnt else None
 
         records_to_write.append(
             (
                 sym,
                 sci_names[sym],
                 stage,
-                len(rows),
+                n_rows,
                 round(statistics.median(doys), 1) if doys else None,
                 min(doys) if doys else None,
                 max(doys) if doys else None,

@@ -102,6 +102,9 @@ class _BackboneExtractor:
             if self.use_fp16:
                 self._dino_model = self._dino_model.half()
 
+        # Persistent CPU worker pool for parallel PIL resize/tensor normalization overlapping MPS GPU
+        self._prep_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="cnn-prep")
+
     def embed_pil_images(
         self,
         images: list[Any],
@@ -116,10 +119,27 @@ class _BackboneExtractor:
         when `head2_use_concat=True` at larger sample sizes).
         """
         torch = self._torch
+        use_parallel_prep = len(images) >= 8
+
+        # Pre-kick DINOv2 CPU preprocessing in parallel so it overlaps with ConvNeXt MPS execution
+        dino_bs = min(32 if self.use_fp16 else 16, batch_size)
+        dino_futures: list[Any] = []
+        if self._dino_model is not None and self._dino_proc is not None and use_parallel_prep:
+            for i in range(0, len(images), dino_bs):
+                sl = images[i : i + dino_bs]
+                dino_futures.append(
+                    self._prep_pool.submit(self._dino_proc, images=sl, return_tensors="pt")
+                )
+
+        if use_parallel_prep:
+            cnn_tensors = list(self._prep_pool.map(self._cnn_tf, images))
+        else:
+            cnn_tensors = [self._cnn_tf(img) for img in images]
+
         cnn_chunks: list[np.ndarray] = []
-        with torch.no_grad():
-            for i in range(0, len(images), batch_size):
-                batch = torch.stack([self._cnn_tf(img) for img in images[i : i + batch_size]]).to(
+        with torch.inference_mode():
+            for i in range(0, len(cnn_tensors), batch_size):
+                batch = torch.stack(cnn_tensors[i : i + batch_size]).to(
                     self.device, dtype=self._dtype
                 )
                 cnn_chunks.append(self._cnn(batch).float().cpu().numpy())
@@ -129,20 +149,33 @@ class _BackboneExtractor:
             return (cnn_emb, cnn_emb)
 
         dino_chunks: list[np.ndarray] = []
-        dino_bs = min(32 if self.use_fp16 else 16, batch_size)
-        with torch.no_grad():
-            for i in range(0, len(images), dino_bs):
-                inp = self._dino_proc(images=images[i : i + dino_bs], return_tensors="pt")
-                inp = {
-                    k: (
-                        v.to(self.device, dtype=self._dtype)
-                        if v.is_floating_point()
-                        else v.to(self.device)
-                    )
-                    for k, v in inp.items()
-                }
-                out = self._dino_model(**inp).last_hidden_state[:, 0]
-                dino_chunks.append(out.float().cpu().numpy())
+        with torch.inference_mode():
+            if dino_futures:
+                for fut in dino_futures:
+                    inp = fut.result()
+                    inp = {
+                        k: (
+                            v.to(self.device, dtype=self._dtype)
+                            if v.is_floating_point()
+                            else v.to(self.device)
+                        )
+                        for k, v in inp.items()
+                    }
+                    out = self._dino_model(**inp).last_hidden_state[:, 0]
+                    dino_chunks.append(out.float().cpu().numpy())
+            else:
+                for i in range(0, len(images), dino_bs):
+                    inp = self._dino_proc(images=images[i : i + dino_bs], return_tensors="pt")
+                    inp = {
+                        k: (
+                            v.to(self.device, dtype=self._dtype)
+                            if v.is_floating_point()
+                            else v.to(self.device)
+                        )
+                        for k, v in inp.items()
+                    }
+                    out = self._dino_model(**inp).last_hidden_state[:, 0]
+                    dino_chunks.append(out.float().cpu().numpy())
         dino_emb = self._normalize(np.vstack(dino_chunks).astype(np.float32))
         concat_emb = np.hstack([cnn_emb, dino_emb])
         return (concat_emb, cnn_emb)

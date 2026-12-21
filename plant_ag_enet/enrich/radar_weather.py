@@ -23,7 +23,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -38,6 +38,24 @@ from plant_ag_enet.db.schema import Database, utc_now_iso
 from plant_ag_enet.enrich.grib_reader import EcCodesReader
 
 logger = logging.getLogger(__name__)
+
+_WORKER_ECCODES_READER: EcCodesReader | None = None
+
+
+def _decode_and_sample_grib_worker(
+    task: tuple[str, np.ndarray, np.ndarray],
+) -> tuple[np.ndarray | None, str | None]:
+    """Decode one daily GRIB1/GRIB2 file and sample target points in an isolated worker process."""
+    global _WORKER_ECCODES_READER
+    grib_path_str, lats_arr, lons_arr = task
+    try:
+        if _WORKER_ECCODES_READER is None:
+            _WORKER_ECCODES_READER = EcCodesReader()
+        grid = _WORKER_ECCODES_READER.decode_file(grib_path_str)
+        vals = _WORKER_ECCODES_READER.sample_points(grid, lats_arr, lons_arr)
+        return (vals.astype(np.float32, copy=False), None)
+    except Exception as exc:  # noqa: BLE001
+        return (None, str(exc))
 
 # Dataset operational boundaries (matching open-ppr-tile/src/clients/radar_precip.py)
 STAGE_FOUR_START_DATE = date(2002, 1, 1)
@@ -216,11 +234,17 @@ class RadarGridmetEnricher:
         iem_workers: int = 2,
         iem_rps: float = 2.5,
         timeout: int = 45,
+        decode_workers: int | None = None,
     ) -> None:
         self.db = db
         self.cache_dir = Path(cache_dir)
         self.aws_workers = max(1, aws_workers)
         self.iem_workers = max(1, iem_workers)
+        self.decode_workers = (
+            max(1, decode_workers)
+            if decode_workers is not None
+            else min(6, max(1, (os.cpu_count() or 4) // 2))
+        )
         self.iem_limiter = _RateLimiter(iem_rps)
         self.timeout = timeout
         self._reader: EcCodesReader | None = None
@@ -583,27 +607,71 @@ class RadarGridmetEnricher:
                             logger.warning("%s fetch failed for %s: %s", src, d, exc)
 
             # 3. Decode each daily GRIB file ONCE and sample all observations needing that date
-            reader = self._get_reader()
             src_bit = {"mrms_aws_24h": 1, "mrms_iem_24h": 2, "stage4_24h": 4}
-            logger.info("Sampling %d decoded radar daily grids across %d CONUS observations...", len(radar_files), n_obs)
+            sorted_radar = sorted(radar_files.items())
+            use_mp = (
+                self.decode_workers > 1
+                and len(sorted_radar) >= 6
+                and (self._reader is None or type(self._reader) is EcCodesReader)
+            )
+            logger.info(
+                "Sampling %d decoded radar daily grids across %d CONUS observations (%s)...",
+                len(sorted_radar),
+                n_obs,
+                f"{self.decode_workers} workers" if use_mp else "serial",
+            )
 
-            for d, (src, grib_path) in sorted(radar_files.items()):
-                pairs = date_to_obs[d]
-                obs_indices = np.array([p[0] for p in pairs], dtype=np.int64)
-                delta_indices = np.array([p[1] for p in pairs], dtype=np.int64)
-                try:
-                    grid = reader.decode_file(grib_path)
-                    vals = reader.sample_points(grid, lats_all[obs_indices], lons_all[obs_indices])
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed decoding %s: %s", grib_path.name, exc)
-                    continue
+            if use_mp:
+                work_items: list[tuple[date, str, Path, np.ndarray, np.ndarray]] = []
+                for d, (src, grib_path) in sorted_radar:
+                    pairs = date_to_obs[d]
+                    obs_indices = np.array([p[0] for p in pairs], dtype=np.int64)
+                    delta_indices = np.array([p[1] for p in pairs], dtype=np.int64)
+                    work_items.append((d, src, grib_path, obs_indices, delta_indices))
 
-                valid = np.isfinite(vals)
-                if np.any(valid):
-                    v_obs = obs_indices[valid]
-                    v_del = delta_indices[valid]
-                    precip_mat[v_obs, v_del] = vals[valid].astype(np.float32)
-                    precip_src_flags[v_obs] |= src_bit[src]
+                with ProcessPoolExecutor(max_workers=self.decode_workers) as pool:
+                    fut_map = {
+                        pool.submit(
+                            _decode_and_sample_grib_worker,
+                            (str(grib_path), lats_all[obs_indices], lons_all[obs_indices]),
+                        ): (src, grib_path, obs_indices, delta_indices)
+                        for _d, src, grib_path, obs_indices, delta_indices in work_items
+                    }
+                    for fut in as_completed(fut_map):
+                        src, grib_path, obs_indices, delta_indices = fut_map[fut]
+                        try:
+                            vals, err_msg = fut.result()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Failed decoding %s: %s", grib_path.name, exc)
+                            continue
+                        if err_msg or vals is None:
+                            logger.warning("Failed decoding %s: %s", grib_path.name, err_msg)
+                            continue
+                        valid = np.isfinite(vals)
+                        if np.any(valid):
+                            v_obs = obs_indices[valid]
+                            v_del = delta_indices[valid]
+                            precip_mat[v_obs, v_del] = vals[valid]
+                            precip_src_flags[v_obs] |= src_bit[src]
+            else:
+                reader = self._get_reader()
+                for d, (src, grib_path) in sorted_radar:
+                    pairs = date_to_obs[d]
+                    obs_indices = np.array([p[0] for p in pairs], dtype=np.int64)
+                    delta_indices = np.array([p[1] for p in pairs], dtype=np.int64)
+                    try:
+                        grid = reader.decode_file(grib_path)
+                        vals = reader.sample_points(grid, lats_all[obs_indices], lons_all[obs_indices])
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Failed decoding %s: %s", grib_path.name, exc)
+                        continue
+
+                    valid = np.isfinite(vals)
+                    if np.any(valid):
+                        v_obs = obs_indices[valid]
+                        v_del = delta_indices[valid]
+                        precip_mat[v_obs, v_del] = vals[valid].astype(np.float32)
+                        precip_src_flags[v_obs] |= src_bit[src]
 
             # 4. Gap-fill any missing radar cells (beam blockage / pre-2002 / missing file) with GridMET pr
             missing_radar = np.isnan(precip_mat) & np.isfinite(gridmet_pr_mat)
@@ -772,20 +840,57 @@ class RadarGridmetEnricher:
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("MRMS AWS %s fetch failed for %s: %s", region, d, exc)
 
-            reader = self._get_reader()
-            for d, grib_path in sorted(reg_files.items()):
-                pairs = reg_date_map[d]
-                oi_arr = np.array([p[0] for p in pairs], dtype=np.int64)
-                di_arr = np.array([p[1] for p in pairs], dtype=np.int64)
-                try:
-                    grid = reader.decode_file(grib_path)
-                    vals = reader.sample_points(grid, lats_r[oi_arr], lons_r[oi_arr])
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed decoding %s: %s", grib_path.name, exc)
-                    continue
-                valid = np.isfinite(vals)
-                if np.any(valid):
-                    p_mat[oi_arr[valid], di_arr[valid]] = vals[valid].astype(np.float32)
+            sorted_reg = sorted(reg_files.items())
+            use_mp_reg = (
+                self.decode_workers > 1
+                and len(sorted_reg) >= 6
+                and (self._reader is None or type(self._reader) is EcCodesReader)
+            )
+            if use_mp_reg:
+                reg_work = [
+                    (
+                        grib_path,
+                        np.array([p[0] for p in reg_date_map[d]], dtype=np.int64),
+                        np.array([p[1] for p in reg_date_map[d]], dtype=np.int64),
+                    )
+                    for d, grib_path in sorted_reg
+                ]
+                with ProcessPoolExecutor(max_workers=self.decode_workers) as pool:
+                    fut_map_r = {
+                        pool.submit(
+                            _decode_and_sample_grib_worker,
+                            (str(grib_path), lats_r[oi_arr], lons_r[oi_arr]),
+                        ): (grib_path, oi_arr, di_arr)
+                        for grib_path, oi_arr, di_arr in reg_work
+                    }
+                    for fut in as_completed(fut_map_r):
+                        grib_path, oi_arr, di_arr = fut_map_r[fut]
+                        try:
+                            vals, err_msg = fut.result()
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Failed decoding %s: %s", grib_path.name, exc)
+                            continue
+                        if err_msg or vals is None:
+                            logger.warning("Failed decoding %s: %s", grib_path.name, err_msg)
+                            continue
+                        valid = np.isfinite(vals)
+                        if np.any(valid):
+                            p_mat[oi_arr[valid], di_arr[valid]] = vals[valid]
+            else:
+                reader = self._get_reader()
+                for d, grib_path in sorted_reg:
+                    pairs = reg_date_map[d]
+                    oi_arr = np.array([p[0] for p in pairs], dtype=np.int64)
+                    di_arr = np.array([p[1] for p in pairs], dtype=np.int64)
+                    try:
+                        grid = reader.decode_file(grib_path)
+                        vals = reader.sample_points(grid, lats_r[oi_arr], lons_r[oi_arr])
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Failed decoding %s: %s", grib_path.name, exc)
+                        continue
+                    valid = np.isfinite(vals)
+                    if np.any(valid):
+                        p_mat[oi_arr[valid], di_arr[valid]] = vals[valid].astype(np.float32)
 
             now = utc_now_iso()
             reg_rows: list[dict[str, Any]] = []

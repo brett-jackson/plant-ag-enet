@@ -398,11 +398,26 @@ def classify_notes_batch(
     with db.session() as conn:
         for row, res in zip(rows, predictions, strict=True):
             if res is None:
-                if reclassify:
-                    conn.execute(
-                        "DELETE FROM observation_substrates WHERE inat_id = ? AND source = 'notes_nlp' AND photo_id = 0",
-                        (row["inat_id"],),
+                # Mark as UNKN (conf=0.0) so non-substrate notes are not infinitely re-classified
+                conn.execute(
+                    """
+                    INSERT INTO observation_substrates (
+                        inat_id, source, substrate_code, substrate_group,
+                        secondary_code, confidence, model_name, evidence_text,
+                        photo_id, classified_at
                     )
+                    VALUES (?, 'notes_nlp', 'UNKN', 'UNKN', NULL, 0.0, ?, NULL, 0, ?)
+                    ON CONFLICT(inat_id, source, photo_id) DO UPDATE SET
+                        substrate_code = 'UNKN',
+                        substrate_group = 'UNKN',
+                        secondary_code = NULL,
+                        confidence = 0.0,
+                        model_name = excluded.model_name,
+                        evidence_text = NULL,
+                        classified_at = excluded.classified_at
+                    """,
+                    (row["inat_id"], model_label, now),
+                )
                 continue
             conn.execute(
                 """
