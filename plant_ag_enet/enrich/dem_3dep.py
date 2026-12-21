@@ -779,8 +779,9 @@ class Dem3depEnricher:
                             tx, ty = px // ifd.tile_w, py // ifd.tile_h
                             by_subtile[(tx, ty)].append((oid, lat, lon))
 
-                        # Prefetch all unique subtiles in this 1° tile in parallel
-                        unique_subtiles = list(by_subtile.keys())
+                        # Prefetch & sample in waves of 128 subtiles so the 512-slot LRU cache
+                        # NEVER evicts a prefetched subtile before its observations are sampled!
+                        unique_subtiles = sorted(by_subtile.keys())
 
                         def _prefetch(st_key: tuple[int, int], _tm: DemTileMeta = tmeta, _ifd: DemCogIfd = ifd) -> bool:
                             try:
@@ -789,28 +790,31 @@ class Dem3depEnricher:
                             except Exception:  # noqa: BLE001
                                 return False
 
-                        list(pool.map(_prefetch, unique_subtiles))
-
                         src_label = "3dep_10m" if tmeta.gsd <= 15.0 else "3dep_30m"
-                        for st_pts in by_subtile.values():
-                            for oid, lat, lon in st_pts:
-                                try:
-                                    elev, slope, aspect = self.sampler.sample_point_on_tile(tmeta, ifd, lat, lon)
-                                except Exception:  # noqa: BLE001
-                                    errors += 1
-                                    continue
-                                processed += 1
-                                if elev is None:
-                                    pending_writes.append((oid, None, None, None, "no_coverage", now_iso))
-                                    no_cov += 1
-                                else:
-                                    pending_writes.append((oid, elev, slope, aspect, src_label, now_iso))
-                                    if src_label == "3dep_10m":
-                                        enr_10m += 1
+                        for w_start in range(0, len(unique_subtiles), 128):
+                            if stop_event.is_set():
+                                break
+                            wave = unique_subtiles[w_start : w_start + 128]
+                            list(pool.map(_prefetch, wave))
+                            for st_key in wave:
+                                for oid, lat, lon in by_subtile[st_key]:
+                                    try:
+                                        elev, slope, aspect = self.sampler.sample_point_on_tile(tmeta, ifd, lat, lon)
+                                    except Exception:  # noqa: BLE001
+                                        errors += 1
+                                        continue
+                                    processed += 1
+                                    if elev is None:
+                                        pending_writes.append((oid, None, None, None, "no_coverage", now_iso))
+                                        no_cov += 1
                                     else:
-                                        enr_30m += 1
-                                if len(pending_writes) >= commit_batch_size:
-                                    _flush_writes()
+                                        pending_writes.append((oid, elev, slope, aspect, src_label, now_iso))
+                                        if src_label == "3dep_10m":
+                                            enr_10m += 1
+                                        else:
+                                            enr_30m += 1
+                                    if len(pending_writes) >= commit_batch_size:
+                                        _flush_writes()
 
                         tiles_done += 1
 
