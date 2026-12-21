@@ -9,7 +9,8 @@ import sqlite3
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -79,6 +80,28 @@ def _compute_doy(observed_on: str | None) -> int | None:
         return None
 
 
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse HTTP Retry-After header (numeric seconds or RFC 7231 HTTP-date) into delay seconds."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        return max(1.0, min(300.0, secs))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(1.0, min(300.0, delta))
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass(slots=True)
 class IngestBatchResult:
     cursor_key: str
@@ -111,48 +134,115 @@ class INatIngestor:
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": USER_AGENT})
         self._last_req_ts = 0.0
+        self._adaptive_interval_s = float(min_interval_s)
+        self._clean_streak = 0
         self._req_timestamps: deque[float] = deque()
+        self._req_log_loaded = False
+        self._req_writes_since_prune = 0
         self._genus_family_cache: dict[str, str | None] = {}
 
-    def _pace_request(self) -> None:
-        """Enforce both per-second politeness (`min_interval_s`) and rolling 24h daily cap (`max_requests_per_day`)."""
-        now = time.monotonic()
-        elapsed = now - self._last_req_ts
-        if elapsed < self.min_interval_s:
-            time.sleep(self.min_interval_s - elapsed)
-            now = time.monotonic()
+    def _ensure_req_log_loaded(self) -> None:
+        if self._req_log_loaded:
+            return
+        self._req_log_loaded = True
+        if self.max_requests_per_day <= 0:
+            return
+        recent = self.db.load_recent_api_requests("inaturalist", window_seconds=86400.0)
+        if recent:
+            self._req_timestamps.extend(recent)
+            logger.info(
+                "Loaded %d persisted iNat API request timestamps from last 24h (cap=%d/24h)",
+                len(self._req_timestamps),
+                self.max_requests_per_day,
+            )
 
+    def _record_request_ts(self, now_wall: float) -> None:
+        self._req_timestamps.append(now_wall)
+        self._req_writes_since_prune += 1
+        prune_before: float | None = None
+        if self._req_writes_since_prune >= 100:
+            prune_before = now_wall - 86400.0
+            self._req_writes_since_prune = 0
+        self.db.record_api_request("inaturalist", now_wall, prune_before=prune_before)
+
+    def _pace_request(self) -> None:
+        """Enforce adaptive per-request pacing and persisted rolling 24h daily cap (`max_requests_per_day`)."""
+        self._ensure_req_log_loaded()
+        now_mono = time.monotonic()
+        target_interval = max(self.min_interval_s, self._adaptive_interval_s)
+        elapsed = now_mono - self._last_req_ts
+        if self._last_req_ts > 0.0 and elapsed < target_interval:
+            time.sleep(target_interval - elapsed)
+            now_mono = time.monotonic()
+
+        now_wall = time.time()
         if self.max_requests_per_day > 0:
-            cutoff_24h = now - 86400.0
-            while self._req_timestamps and self._req_timestamps[0] < cutoff_24h:
-                self._req_timestamps.popleft()
-            if len(self._req_timestamps) >= self.max_requests_per_day:
-                wait_s = max(0.5, (self._req_timestamps[0] + 86400.0) - now)
+            while True:
+                cutoff_24h = now_wall - 86400.0
+                while self._req_timestamps and self._req_timestamps[0] < cutoff_24h:
+                    self._req_timestamps.popleft()
+                if len(self._req_timestamps) < self.max_requests_per_day:
+                    break
+                wait_s = max(0.5, (self._req_timestamps[0] + 86400.0) - now_wall)
                 logger.info(
-                    "iNat daily cap (%d req/24h) reached; pacing %.1fs...",
+                    "iNat rolling 24h budget (%d/%d req) reached; sleeping %.1fs until oldest slot expires...",
+                    len(self._req_timestamps),
                     self.max_requests_per_day,
-                    wait_s,
+                    min(wait_s, 60.0),
                 )
                 time.sleep(min(wait_s, 60.0))
-                now = time.monotonic()
-            self._req_timestamps.append(now)
-        self._last_req_ts = now
+                now_wall = time.time()
+            self._record_request_ts(now_wall)
+        self._last_req_ts = time.monotonic()
 
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         url = f"{INAT_API_BASE}/{path.lstrip('/')}"
-        for attempt in range(self.max_retries):
+        max_attempts = max(self.max_retries, 5)
+        for attempt in range(max_attempts):
             self._pace_request()
 
             try:
                 resp = self._session.get(url, params=params, timeout=self.timeout)
-                if resp.status_code in (429, 500, 502, 503, 504):
+                if resp.status_code == 429:
+                    retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                    if retry_after is not None:
+                        wait_s = retry_after
+                    else:
+                        wait_s = min(60.0, max(5.0, self._adaptive_interval_s * 1.8, (2 ** attempt) * 4.0))
+                    self._clean_streak = 0
+                    self._adaptive_interval_s = min(
+                        30.0,
+                        max(self._adaptive_interval_s * 1.5, wait_s * 0.65),
+                    )
+                    logger.info(
+                        "iNat HTTP 429 (Retry-After=%s); backing off %.1fs (adaptive interval -> %.1fs, attempt %d/%d)",
+                        resp.headers.get("Retry-After") or "none",
+                        wait_s,
+                        self._adaptive_interval_s,
+                        attempt + 1,
+                        max_attempts,
+                    )
+                    time.sleep(wait_s)
+                    continue
+                if resp.status_code in (500, 502, 503, 504):
+                    if attempt >= self.max_retries - 1:
+                        break
                     backoff = (2 ** attempt) * 2.0
                     time.sleep(backoff)
                     continue
                 resp.raise_for_status()
+                # Smoothly decay adaptive spacing back toward min_interval_s after consecutive clean 200s
+                if self._adaptive_interval_s > self.min_interval_s:
+                    self._clean_streak += 1
+                    if self._clean_streak >= 5:
+                        self._adaptive_interval_s = max(
+                            self.min_interval_s,
+                            self._adaptive_interval_s * 0.85,
+                        )
+                        self._clean_streak = 0
                 return resp.json()
             except requests.RequestException:
-                if attempt == self.max_retries - 1:
+                if attempt >= self.max_retries - 1:
                     raise
                 time.sleep((2 ** attempt) * 1.5)
         raise RuntimeError(f"Exhausted retries requesting {url}")

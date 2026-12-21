@@ -285,6 +285,15 @@ CREATE TABLE IF NOT EXISTS harvest_coverage (
 CREATE INDEX IF NOT EXISTS idx_harvest_coverage_lookup
     ON harvest_coverage (data_source, scope_key, status);
 
+CREATE TABLE IF NOT EXISTS api_request_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    api_name TEXT NOT NULL,
+    requested_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_req_log_lookup
+    ON api_request_log (api_name, requested_at);
+
 CREATE TABLE IF NOT EXISTS species_substrate_stats (
     species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
     scientific_name TEXT NOT NULL,
@@ -679,6 +688,54 @@ class Database:
     def reset_cursor(self, cursor_key: str) -> None:
         with self.session() as conn:
             conn.execute("DELETE FROM ingest_cursors WHERE cursor_key = ?", (cursor_key,))
+
+    def load_recent_api_requests(
+        self,
+        api_name: str,
+        *,
+        window_seconds: float = 86400.0,
+        now_epoch: float | None = None,
+    ) -> list[float]:
+        """Return wall-clock Unix timestamps of API requests within the rolling window."""
+        import time as _time
+
+        cutoff = (_time.time() if now_epoch is None else now_epoch) - window_seconds
+        try:
+            with self.read_session() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT requested_at
+                    FROM api_request_log
+                    WHERE api_name = ? AND requested_at >= ?
+                    ORDER BY requested_at ASC
+                    """,
+                    (api_name, cutoff),
+                ).fetchall()
+                return [float(r[0]) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+
+    def record_api_request(
+        self,
+        api_name: str,
+        requested_at: float,
+        *,
+        prune_before: float | None = None,
+    ) -> None:
+        """Persist one API request timestamp (and optionally prune expired entries)."""
+        try:
+            with self.session() as conn:
+                conn.execute(
+                    "INSERT INTO api_request_log (api_name, requested_at) VALUES (?, ?)",
+                    (api_name, float(requested_at)),
+                )
+                if prune_before is not None:
+                    conn.execute(
+                        "DELETE FROM api_request_log WHERE api_name = ? AND requested_at < ?",
+                        (api_name, float(prune_before)),
+                    )
+        except sqlite3.OperationalError:
+            pass
 
     def get_status_summary(self, *, include_cursors: bool = True) -> dict[str, Any]:
         with self.read_session() as conn:

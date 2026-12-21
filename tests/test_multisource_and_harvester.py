@@ -1540,4 +1540,81 @@ def test_efficiency_optimizations_notes_unkn_photo_urls_and_indexes(tmp_path: Pa
     assert p2 == 0 and c2 == 0
 
 
+def test_inat_persisted_24h_budget_and_retry_after(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify rolling 24h iNat request timestamps persist across restarts and Retry-After / adaptive 429 backoff work."""
+    import time
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    from plant_ag_enet.ingest.inat import INatIngestor, _parse_retry_after
+
+    # 1. Retry-After parser (numeric + HTTP-date + invalid)
+    assert _parse_retry_after("17") == 17.0
+    assert _parse_retry_after("9999") == 300.0
+    assert _parse_retry_after("not-a-date") is None
+    future_hdr = format_datetime(datetime.now(UTC) + timedelta(seconds=25), usegmt=True)
+    parsed_dt = _parse_retry_after(future_hdr)
+    assert parsed_dt is not None and 20.0 <= parsed_dt <= 27.0
+
+    # 2. Rolling 24h persistence across separate INatIngestor instances (simulating restart)
+    db = Database(tmp_path / "budget.db")
+    db.init_db()
+    now_wall = time.time()
+    # Record 1 expired (>24h ago) + 2 active requests
+    db.record_api_request("inaturalist", now_wall - 90000.0)
+    db.record_api_request("inaturalist", now_wall - 120.0)
+    db.record_api_request("inaturalist", now_wall - 60.0)
+
+    ing1 = INatIngestor(db, min_interval_s=0.0, max_requests_per_day=9000)
+    ing1._pace_request()
+    assert len(ing1._req_timestamps) == 3  # 2 active loaded + 1 newly recorded
+
+    # Restart -> brand new INatIngestor must reload all 3 persisted timestamps!
+    ing2 = INatIngestor(db, min_interval_s=0.0, max_requests_per_day=9000)
+    ing2._ensure_req_log_loaded()
+    assert len(ing2._req_timestamps) == 3
+
+    # 3. Respect Retry-After on HTTP 429 and bump/decay adaptive interval cleanly
+    slept: list[float] = []
+    monkeypatch.setattr("plant_ag_enet.ingest.inat.time.sleep", lambda s: slept.append(float(s)))
+
+    class _FakeResp:
+        def __init__(self, status_code: int, headers: dict[str, str] | None = None, payload: Any = None) -> None:
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._payload = payload or {"results": []}
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> Any:
+            return self._payload
+
+    responses = [
+        _FakeResp(429, headers={"Retry-After": "14"}),
+        _FakeResp(200, payload={"results": [{"id": 1}]}),
+        *[_FakeResp(200, payload={"results": []}) for _ in range(5)],
+    ]
+    call_idx = {"i": 0}
+
+    def _fake_get(_url: str, *, params: Any = None, timeout: Any = None) -> _FakeResp:
+        r = responses[call_idx["i"]]
+        call_idx["i"] += 1
+        return r
+
+    ing2._session.get = _fake_get  # type: ignore[method-assign]
+    out = ing2._get_json("observations", {"per_page": 1})
+    assert out == {"results": [{"id": 1}]}
+    assert 14.0 in slept
+    bumped_interval = ing2._adaptive_interval_s
+    assert bumped_interval >= 9.0
+
+    # 5 consecutive clean 200s must decay adaptive interval smoothly
+    for _ in range(5):
+        ing2._get_json("observations", {"per_page": 1})
+    assert ing2._adaptive_interval_s < bumped_interval
+
+
+
 
