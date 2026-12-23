@@ -2151,9 +2151,31 @@ def test_phenology_precision_rules_and_usa_npn_mapping(tmp_path: Path) -> None:
     assert any(r["metric"] == "jan1_default_date" for r in out_rows[jan1_kept[0]])
 
 
+def test_harvester_all_includes_inat_24h_count_and_defaults_to_coordinated(tmp_path: Path) -> None:
+    """`/api/harvester/all` exposes rolling 24h iNat request count & UI defaults to Coordinated."""
+    import time
 
+    from plant_ag_enet.web import INDEX_HTML, MultiSourceHarvesterManager
 
+    db = Database(tmp_path / "inat_quota.db")
+    db.init_db()
+    now_wall = time.time()
+    # 3 recent requests inside rolling 24h window + 1 stale request (>24h ago) + 1 other API
+    for dt in (60.0, 300.0, 3600.0):
+        db.record_api_request("inaturalist", now_wall - dt)
+    db.record_api_request("inaturalist", now_wall - 90000.0)
+    db.record_api_request("seinet", now_wall - 30.0)
 
+    mgr = MultiSourceHarvesterManager(db.path)
+    payload = mgr.get_all_status(tail_lines=10, db=db)
+    q = payload["inat_24h"]
+    assert q["count"] == 3
+    assert q["limit"] == 9000
+    assert q["remaining"] == 8997
+    assert q["pct"] == 0.0
+    assert q["eta_seconds"] is None
 
-
+    assert "let HV_FILTER = 'coordinated';" in INDEX_HTML
+    assert "iNat 24h Requests" in INDEX_HTML
+    assert "hv-rate-inat24" in INDEX_HTML
 

@@ -701,10 +701,10 @@ class HarvesterController:
         self._inat_cap_cache: tuple[float, int, float | None] = (0.0, 0, None)
 
     def _check_inat_24h_cap(self, cap: int = 9000) -> tuple[int, float | None]:
-        """Return `(count_last_24h, eta_seconds_until_below_cap)` cached for 30s."""
+        """Return `(count_last_24h, eta_seconds_until_below_cap)` cached for 10s."""
         now_m = time.monotonic()
         ts_c, cnt_c, eta_c = self._inat_cap_cache
-        if (now_m - ts_c) < 30.0:
+        if (now_m - ts_c) < 10.0:
             return (cnt_c, eta_c)
         now_wall = time.time()
         cutoff = now_wall - 86400.0
@@ -1334,11 +1334,21 @@ class MultiSourceHarvesterManager:
     def get_all_status(self, *, tail_lines: int = 120, db: Database | None = None) -> dict[str, Any]:
         statuses = {src: ctrl.get_status(tail_lines=tail_lines) for src, ctrl in self.controllers.items()}
         aux = self._get_aux_cached(db)
+        cap_ctrl = self.controllers.get("coordinated") or self.controllers.get("inaturalist")
+        inat_limit = 9000
+        inat_n24, inat_eta_s = cap_ctrl._check_inat_24h_cap(inat_limit) if cap_ctrl is not None else (0, None)
         return {
             "sources": statuses,
             "coverage": aux["coverage"],
             "weather_cache_gb": aux["weather_cache_gb"],
             "auto_state_order": aux["auto_state_order"],
+            "inat_24h": {
+                "count": inat_n24,
+                "limit": inat_limit,
+                "remaining": max(0, inat_limit - inat_n24),
+                "pct": round(100.0 * inat_n24 / float(inat_limit), 1),
+                "eta_seconds": round(inat_eta_s, 1) if inat_eta_s is not None else None,
+            },
             "any_running": any(s["running"] for s in statuses.values()),
             "any_paused": any(s.get("paused") for s in statuses.values()),
             "any_stopping": any(s["stopping"] for s in statuses.values()),
@@ -3499,7 +3509,7 @@ const HV_SOURCES = [
   },
 ];
 
-let HV_FILTER = 'all';
+let HV_FILTER = 'coordinated';
 let US_MAP_DATA = null;
 const HV_AUTO_SCROLL_MAP = { coordinated: true, inaturalist: true, seinet: true, blm_aim: true, usa_npn: true };
 const HV_PREV_RUNNING = { coordinated: false, inaturalist: false, seinet: false, blm_aim: false, usa_npn: false };
@@ -4329,8 +4339,8 @@ function initHarvesterDom() {
   el.dataset.init = '1';
   el.innerHTML = `
     <div class="hv-subnav">
-      <button class="active" data-src="all" onclick="setHarvesterFilter('all')">All Sources</button>
-      ${HV_SOURCES.map(s => `<button data-src="${s.key}" onclick="setHarvesterFilter('${s.key}')"><span class="dot" id="hv-subdot-${s.key}"></span>${s.label}</button>`).join('')}
+      <button class="${HV_FILTER === 'all' ? 'active' : ''}" data-src="all" onclick="setHarvesterFilter('all')">All Sources</button>
+      ${HV_SOURCES.map(s => `<button class="${HV_FILTER === s.key ? 'active' : ''}" data-src="${s.key}" onclick="setHarvesterFilter('${s.key}')"><span class="dot" id="hv-subdot-${s.key}"></span>${s.label}</button>`).join('')}
     </div>
     ${HV_SOURCES.map(s => `
       <div class="card" id="hv-panel-${s.key}" style="margin-bottom:22px">
@@ -4359,6 +4369,7 @@ function initHarvesterDom() {
           <div class="kpi"><div class="lbl">New Species Added</div><div class="val" style="color:#7dd3fc" id="hv-${s.key}-k-newspp">+0</div><div class="sub" id="hv-${s.key}-k-species">—</div></div>
           <div class="kpi"><div class="lbl">gNATSGO Soil</div><div class="val" id="hv-${s.key}-k-soil">+0</div><div class="sub" id="hv-${s.key}-k-photos">NRCS SDA</div></div>
           <div class="kpi"><div class="lbl">Rainfall Enriched</div><div class="val" id="hv-${s.key}-k-rain">+0</div><div class="sub" id="hv-${s.key}-k-rainsub">MRMS/Stage IV + GridMET</div></div>
+          ${(s.key === 'coordinated' || s.key === 'inaturalist') ? `<div class="kpi"><div class="lbl">iNat 24h Requests</div><div class="val" id="hv-${s.key}-k-inat24">—</div><div class="sub" id="hv-${s.key}-k-inat24sub">Rolling 24h cap: 9,000</div></div>` : ''}
         </div>
 
         <div class="hv-split">
@@ -4405,6 +4416,7 @@ function initHarvesterDom() {
                 <span id="hv-rate-60s" class="hv-rate-pill">60s Live: <b>0.0 obs/s</b></span>
                 <span id="hv-rate-5m" class="hv-rate-pill">5m Rolling: <b>0.0 obs/s</b></span>
                 <span id="hv-rate-run" class="hv-rate-pill">Run Avg: <b>0.0 obs/s</b></span>
+                <span id="hv-rate-inat24" class="hv-rate-pill">iNat 24h: <b>—</b></span>
               </div>
             </div>
             <div class="hv-timing-box">
@@ -4436,6 +4448,7 @@ function initHarvesterDom() {
       }
     });
   });
+  setHarvesterFilter(HV_FILTER);
 }
 
 function updateNavDots(allPayload) {
@@ -4546,14 +4559,41 @@ function renderOneHarvester(srcKey, st) {
   if (srcKey === 'coordinated') updateCoordTimingState(st);
 }
 
+function formatInatQuota(q) {
+  if (!q || q.count == null) return { html: '—', sub: 'Rolling 24h cap: 9,000', color: 'var(--text)', pillHtml: 'iNat 24h: <b>—</b>' };
+  const cnt = Number(q.count) || 0;
+  const lim = Number(q.limit) || 9000;
+  const rem = Math.max(0, lim - cnt);
+  const pct = q.pct != null ? Number(q.pct) : (100 * cnt / lim);
+  const col = (rem === 0 || pct >= 95) ? '#f87171' : (pct >= 75 ? '#fbbf24' : '#38bdf8');
+  let sub = `${fmt(pct, 1)}% · ${fmt(rem, 0)} remaining`;
+  if (rem === 0 && q.eta_seconds != null) {
+    const s = Number(q.eta_seconds);
+    const etaTxt = s >= 3600 ? `~${(s / 3600).toFixed(1)}h` : (s >= 60 ? `~${Math.round(s / 60)}m` : '<1m');
+    sub = `${fmt(pct, 1)}% · Cap hit (slot in ${etaTxt})`;
+  }
+  const html = `<span style="color:${col}">${fmt(cnt, 0)}</span><span class="muted" style="font-size:14px;font-weight:500"> / ${fmt(lim, 0)}</span>`;
+  const pillHtml = `iNat 24h: <b style="color:${col}">${fmt(cnt, 0)} / ${fmt(lim, 0)}</b> <span class="muted">(${fmt(pct, 1)}%)</span>`;
+  return { html, sub, color: col, pillHtml };
+}
+
 function renderAllHarvesters(allPayload) {
   HV_LAST_STATUS = allPayload;
   updateNavDots(allPayload);
   const srcs = allPayload.sources || {};
   const covBySrc = (allPayload.coverage || {}).by_source || {};
   const cacheGb = allPayload.weather_cache_gb;
+  const inatQ = formatInatQuota(allPayload.inat_24h);
+  const rateInat = document.getElementById('hv-rate-inat24');
+  if (rateInat) rateInat.innerHTML = inatQ.pillHtml;
   HV_SOURCES.forEach(s => {
     renderOneHarvester(s.key, srcs[s.key]);
+    if (s.key === 'coordinated' || s.key === 'inaturalist') {
+      const qVal = document.getElementById(`hv-${s.key}-k-inat24`);
+      const qSub = document.getElementById(`hv-${s.key}-k-inat24sub`);
+      if (qVal) qVal.innerHTML = inatQ.html;
+      if (qSub) qSub.textContent = inatQ.sub;
+    }
     const covEl = document.getElementById(`hv-${s.key}-cov`);
     if (!covEl) return;
     if (s.key === 'coordinated') {
