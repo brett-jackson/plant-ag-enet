@@ -248,6 +248,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--soil-z", type=float, default=3.8)
     p_out.add_argument("--weather-z", type=float, default=3.8)
 
+    # compute-phenology-altitude
+    p_pa = sub.add_parser("compute-phenology-altitude", help="Compute intraspecies phenology timing vs. elevation (Hopkins' Law) stats")
+    p_pa.add_argument("--min-obs", type=int, default=20)
+    p_pa.add_argument("--min-elev-span", type=float, default=150.0)
+
     # run-pipeline
     p_run = sub.add_parser("run-pipeline", help="Run an end-to-end batch: ingest -> notes -> photos -> gNATSGO -> rainfall -> stats")
     p_run.add_argument("--batch-size", type=int, default=50)
@@ -837,6 +842,22 @@ def main(argv: list[str] | None = None) -> int:
             f"Computed outliers in {res.elapsed_seconds}s across {res.species_evaluated} species: "
             f"{res.total_outliers} total (multi={res.multi_axis_outliers}, substrate={res.substrate_outliers}, "
             f"soil={res.soil_outliers}, weather={res.weather_outliers})."
+        )
+        return 0
+
+    if args.command == "compute-phenology-altitude":
+        from plant_ag_enet.stats.phenology_altitude import compute_phenology_altitude_stats
+
+        db.init_db()
+        res = compute_phenology_altitude_stats(
+            db,
+            min_obs=args.min_obs,
+            min_elev_span_m=args.min_elev_span,
+        )
+        print(
+            f"Computed {res.species_stage_rows} phenology-altitude profiles across {res.distinct_species} species "
+            f"({res.observations_used:,} obs) in {res.elapsed_seconds}s "
+            f"(flowering median raw={res.median_raw_days_per_100m}, lat-adj={res.median_adj_days_per_100m} days/+100m)."
         )
         return 0
 

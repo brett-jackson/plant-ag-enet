@@ -365,6 +365,35 @@ CREATE TABLE IF NOT EXISTS species_rainfall_phenology_stats (
 CREATE INDEX IF NOT EXISTS idx_rain_pheno_stage
     ON species_rainfall_phenology_stats (phenology_stage);
 
+CREATE TABLE IF NOT EXISTS species_phenology_altitude (
+    species_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    phenology_stage TEXT NOT NULL,
+    n_obs INTEGER NOT NULL,
+    elev_min_m REAL NOT NULL,
+    elev_max_m REAL NOT NULL,
+    elev_span_m REAL NOT NULL,
+    elev_median_m REAL NOT NULL,
+    doy_mean REAL NOT NULL,
+    doy_std REAL NOT NULL,
+    slope_days_per_100m REAL NOT NULL,
+    intercept_doy REAL NOT NULL,
+    r_value REAL NOT NULL,
+    r2_univariate REAL NOT NULL,
+    p_value REAL NOT NULL,
+    adj_slope_days_per_100m REAL,
+    adj_slope_days_per_deg_lat REAL,
+    adj_intercept_doy REAL,
+    r2_multivariate REAL,
+    adj_t_stat_elev REAL,
+    adj_p_value_elev REAL,
+    elev_bins_json TEXT NOT NULL,
+    computed_at TEXT NOT NULL,
+    PRIMARY KEY (species_symbol, phenology_stage)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_pheno_alt_stage_slope
+    ON species_phenology_altitude (phenology_stage, adj_slope_days_per_100m DESC);
+
 CREATE TABLE IF NOT EXISTS species_outlier_profiles (
     species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
     profile_json TEXT NOT NULL,

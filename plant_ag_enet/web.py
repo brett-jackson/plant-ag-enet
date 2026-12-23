@@ -1698,6 +1698,160 @@ class ExplorerQueries:
         finally:
             conn.close()
 
+    def get_phenology_altitude(
+        self,
+        *,
+        stage: str = "FLOWERING",
+        direction: str = "all",
+        family: str = "",
+        q: str = "",
+        min_obs: int = 30,
+        min_span: float = 200.0,
+        sig_only: bool = False,
+        sort: str = "abs_slope",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return empirical Hopkins' Bioclimatic Law summary, family medians, and filterable species list."""
+        stg = (stage or "FLOWERING").upper()
+        if stg not in ("FLOWERING", "FRUITING", "BUDDING"):
+            stg = "FLOWERING"
+        conn = self._connect_ro()
+        try:
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='species_phenology_altitude'"
+            ).fetchone()
+            if not has_tbl:
+                return {"available": False, "stage": stg, "total": 0, "items": [], "families": [], "histogram": []}
+
+            all_rows = conn.execute(
+                """
+                SELECT spa.species_symbol, s.scientific_name, s.common_name, s.family,
+                       spa.n_obs, spa.elev_min_m, spa.elev_max_m, spa.elev_span_m, spa.elev_median_m,
+                       spa.doy_mean, spa.doy_std,
+                       spa.slope_days_per_100m, spa.r_value, spa.r2_univariate, spa.p_value,
+                       spa.adj_slope_days_per_100m, spa.adj_slope_days_per_deg_lat,
+                       spa.r2_multivariate, spa.adj_p_value_elev
+                FROM species_phenology_altitude spa
+                INNER JOIN species s ON s.usda_symbol = spa.species_symbol
+                WHERE spa.phenology_stage = ?
+                """,
+                (stg,),
+            ).fetchall()
+
+            # Compute global empirical summary over well-sampled species (n>=30, span>=200m)
+            well = [r for r in all_rows if r["n_obs"] >= 30 and r["elev_span_m"] >= 200.0 and r["adj_slope_days_per_100m"] is not None]
+            adj_vals = [float(r["adj_slope_days_per_100m"]) for r in well]
+            lat_vals = [float(r["adj_slope_days_per_deg_lat"]) for r in well if r["adj_slope_days_per_deg_lat"] is not None]
+            spring_vals = [float(r["adj_slope_days_per_100m"]) for r in well if 60.0 <= float(r["doy_mean"]) <= 175.0]
+            autumn_vals = [float(r["adj_slope_days_per_100m"]) for r in well if 210.0 <= float(r["doy_mean"]) <= 315.0]
+            sig_pos = sum(1 for r in well if (r["adj_p_value_elev"] or 1.0) < 0.01 and float(r["adj_slope_days_per_100m"]) > 0)
+            sig_neg = sum(1 for r in well if (r["adj_p_value_elev"] or 1.0) < 0.01 and float(r["adj_slope_days_per_100m"]) < 0)
+
+            # Histogram bins from -8 to +10 days / +100m (step 1.0)
+            hist_edges = list(range(-8, 11))
+            hist_counts = [0] * (len(hist_edges) - 1)
+            for v in adj_vals:
+                if v < hist_edges[0]:
+                    hist_counts[0] += 1
+                elif v >= hist_edges[-1]:
+                    hist_counts[-1] += 1
+                else:
+                    hist_counts[math.floor(v) - hist_edges[0]] += 1
+            histogram = [
+                {"lo": hist_edges[i], "hi": hist_edges[i + 1], "count": hist_counts[i]}
+                for i in range(len(hist_counts))
+            ]
+
+            # Family-level median lapse rates (families with >= 8 modeled species)
+            fam_map: dict[str, list[float]] = {}
+            for r in well:
+                fam = r["family"]
+                if fam:
+                    fam_map.setdefault(str(fam), []).append(float(r["adj_slope_days_per_100m"]))
+            families = [
+                {
+                    "family": fam,
+                    "n_species": len(vals),
+                    "median_adj_slope": round(statistics.median(vals), 2),
+                    "pct_positive": round(100.0 * sum(1 for v in vals if v > 0) / len(vals), 1),
+                }
+                for fam, vals in fam_map.items()
+                if len(vals) >= 8
+            ]
+            families.sort(key=lambda x: -x["median_adj_slope"])
+
+            # Filter rows for paginated table
+            q_low = q.strip().lower()
+            fam_low = family.strip().lower()
+            filtered = []
+            for r in all_rows:
+                if r["n_obs"] < min_obs or r["elev_span_m"] < min_span:
+                    continue
+                adj = r["adj_slope_days_per_100m"]
+                eff_slope = float(adj if adj is not None else r["slope_days_per_100m"])
+                eff_p = float(r["adj_p_value_elev"] if r["adj_p_value_elev"] is not None else r["p_value"])
+                if sig_only and eff_p >= 0.01:
+                    continue
+                if direction == "positive" and eff_slope <= 0:
+                    continue
+                if direction == "negative" and eff_slope >= 0:
+                    continue
+                if direction == "spring" and not (60.0 <= float(r["doy_mean"]) <= 175.0):
+                    continue
+                if direction == "autumn" and not (210.0 <= float(r["doy_mean"]) <= 315.0):
+                    continue
+                if fam_low and (r["family"] or "").lower() != fam_low:
+                    continue
+                if q_low and (
+                    q_low not in (r["scientific_name"] or "").lower()
+                    and q_low not in (r["common_name"] or "").lower()
+                    and q_low not in (r["family"] or "").lower()
+                    and q_low not in (r["species_symbol"] or "").lower()
+                ):
+                    continue
+                d = dict(r)
+                d["eff_slope"] = eff_slope
+                d["eff_p"] = eff_p
+                filtered.append(d)
+
+            if sort == "pos_slope":
+                filtered.sort(key=lambda x: (-x["eff_slope"], -x["n_obs"]))
+            elif sort == "neg_slope":
+                filtered.sort(key=lambda x: (x["eff_slope"], -x["n_obs"]))
+            elif sort == "r2":
+                filtered.sort(key=lambda x: (-(x["r2_multivariate"] or x["r2_univariate"] or 0.0), -x["n_obs"]))
+            elif sort == "span":
+                filtered.sort(key=lambda x: (-x["elev_span_m"], -x["n_obs"]))
+            elif sort == "obs":
+                filtered.sort(key=lambda x: (-x["n_obs"], -abs(x["eff_slope"])))
+            else:
+                filtered.sort(key=lambda x: (-abs(x["eff_slope"]), -x["n_obs"]))
+
+            total = len(filtered)
+            page = filtered[max(0, offset) : max(0, offset) + max(1, min(100, limit))]
+            return {
+                "available": True,
+                "stage": stg,
+                "summary": {
+                    "n_species_total": len(all_rows),
+                    "n_species_well_sampled": len(well),
+                    "median_adj_days_per_100m": round(statistics.median(adj_vals), 2) if adj_vals else None,
+                    "median_spring_days_per_100m": round(statistics.median(spring_vals), 2) if spring_vals else None,
+                    "median_autumn_days_per_100m": round(statistics.median(autumn_vals), 2) if autumn_vals else None,
+                    "median_days_per_deg_lat": round(statistics.median(lat_vals), 2) if lat_vals else None,
+                    "n_sig_positive": sig_pos,
+                    "n_sig_negative": sig_neg,
+                    "pct_positive": round(100.0 * sum(1 for v in adj_vals if v > 0) / len(adj_vals), 1) if adj_vals else None,
+                },
+                "histogram": histogram,
+                "families": families,
+                "total": total,
+                "items": page,
+            }
+        finally:
+            conn.close()
+
     def list_species(
         self,
         *,
@@ -2012,6 +2166,51 @@ class ExplorerQueries:
                         ph_comp["median_status"] = "in_range"
                         ph_comp["median_delta_from_range"] = 0.0
             detail["ph_comparison"] = ph_comp
+
+            # Intraspecies phenology timing vs. altitude (Hopkins' Law) + sampled scatter points
+            pheno_alt: list[dict[str, Any]] = []
+            has_pa = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='species_phenology_altitude'"
+            ).fetchone()
+            if has_pa:
+                for pr in conn.execute(
+                    """
+                    SELECT phenology_stage, n_obs, elev_min_m, elev_max_m, elev_span_m, elev_median_m,
+                           doy_mean, doy_std, slope_days_per_100m, intercept_doy, r_value,
+                           r2_univariate, p_value, adj_slope_days_per_100m, adj_slope_days_per_deg_lat,
+                           adj_intercept_doy, r2_multivariate, adj_t_stat_elev, adj_p_value_elev,
+                           elev_bins_json
+                    FROM species_phenology_altitude
+                    WHERE species_symbol = ?
+                    ORDER BY CASE phenology_stage WHEN 'FLOWERING' THEN 1 WHEN 'FRUITING' THEN 2 ELSE 3 END
+                    """,
+                    (detail["species_symbol"],),
+                ).fetchall():
+                    pd = dict(pr)
+                    pd["elev_bins"] = json.loads(pd.pop("elev_bins_json") or "[]")
+                    pheno_alt.append(pd)
+            pheno_alt_points: dict[str, list[list[Any]]] = {}
+            if pheno_alt:
+                primary_stg = pheno_alt[0]["phenology_stage"]
+                pts = conn.execute(
+                    """
+                    SELECT ROUND(ot.elev_m, 1), o.observed_doy, ROUND(o.latitude, 2), COALESCE(o.state_code, '')
+                    FROM observations o
+                    INNER JOIN observation_topography ot ON ot.inat_id = o.inat_id
+                    INNER JOIN observation_phenology op ON op.inat_id = o.inat_id
+                    WHERE o.species_symbol = ?
+                      AND o.obscured = 0
+                      AND ot.elev_m IS NOT NULL
+                      AND o.observed_doy IS NOT NULL
+                      AND op.phenology_stage = ?
+                    ORDER BY (o.inat_id * 2654435761) % 4294967296
+                    LIMIT 360
+                    """,
+                    (detail["species_symbol"], primary_stg),
+                ).fetchall()
+                pheno_alt_points[primary_stg] = [[r[0], r[1], r[2], r[3]] for r in pts]
+            detail["phenology_altitude"] = pheno_alt
+            detail["phenology_altitude_points"] = pheno_alt_points
 
             obs = [
                 dict(r)
@@ -2815,6 +3014,7 @@ INDEX_HTML = """<!doctype html>
     <button class="active" data-tab="overview">Overview</button>
     <button data-tab="species">Species</button>
     <button data-tab="taxa">Families &amp; Genera</button>
+    <button data-tab="altitude">Altitude &times; Phenology</button>
     <button data-tab="observations">Observations &amp; Photos</button>
     <button data-tab="outliers">Outliers</button>
     <button data-tab="harvester" id="nav-harvester"><span class="dot" id="hv-nav-dot"></span>Harvester</button>
@@ -2824,6 +3024,7 @@ INDEX_HTML = """<!doctype html>
   <section id="tab-overview"></section>
   <section id="tab-species" style="display:none"></section>
   <section id="tab-taxa" style="display:none"></section>
+  <section id="tab-altitude" style="display:none"></section>
   <section id="tab-observations" style="display:none"></section>
   <section id="tab-outliers" style="display:none"></section>
   <section id="tab-harvester" style="display:none"></section>
@@ -2908,7 +3109,68 @@ let HV_AUTO_SCROLL = true;
 let HV_LAST_STATUS = null;
 let spState = { q:'', substrate:'', group:'', nwpl:'', usda_traits:'', sort:'obs', offset:0, limit:50 };
 let txState = { rank:'family', q:'', offset:0, limit:50 };
+let altState = { stage:'FLOWERING', direction:'all', family:'', q:'', min_obs:50, min_span:300, sig_only:true, sort:'abs_slope', offset:0, limit:50 };
 let obState = { q:'', substrate:'', phenology:'', state:'', has_notes:false, offset:0, limit:36 };
+
+function doyToMonthDay(doy) {
+  const d = ((Math.round(doy) - 1) % 365 + 365) % 365;
+  const ms = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const md = [31,28,31,30,31,30,31,31,30,31,30,31];
+  let rem = d;
+  for (let i = 0; i < 12; i++) {
+    if (rem < md[i]) return ms[i] + ' ' + (rem + 1);
+    rem -= md[i];
+  }
+  return 'Dec 31';
+}
+
+function renderPhenoAltitudeSvg(pa, pts) {
+  if (!pa) return '';
+  const W = 560, H = 220, padL = 48, padR = 16, padT = 16, padB = 34;
+  const eMin = Math.floor(pa.elev_min_m / 100) * 100;
+  const eMax = Math.max(eMin + 200, Math.ceil(pa.elev_max_m / 100) * 100);
+  const allDoys = [];
+  (pts || []).forEach(p => allDoys.push(p[1]));
+  (pa.elev_bins || []).forEach(b => { allDoys.push(b.doy_q25, b.doy_q75); });
+  const dMin = Math.max(1, Math.floor((Math.min(...allDoys, pa.doy_mean - 40)) / 15) * 15);
+  const dMax = Math.min(366, Math.ceil((Math.max(...allDoys, pa.doy_mean + 40)) / 15) * 15);
+  const xOf = e => padL + ((e - eMin) / Math.max(1, eMax - eMin)) * (W - padL - padR);
+  const yOf = d => padT + (1 - (d - dMin) / Math.max(1, dMax - dMin)) * (H - padT - padB);
+
+  const dots = (pts || []).map(p =>
+    `<circle cx="${xOf(p[0]).toFixed(1)}" cy="${yOf(p[1]).toFixed(1)}" r="2.3" fill="#38bdf8" fill-opacity="0.32"><title>${p[0]} m · ${doyToMonthDay(p[1])} (DOY ${p[1]}) · ${p[2]}°N ${esc(p[3])}</title></circle>`
+  ).join('');
+
+  const bins = pa.elev_bins || [];
+  let ribbon = '';
+  let medLine = '';
+  if (bins.length >= 2) {
+    const upper = bins.map(b => `${xOf(b.elev_mid_m).toFixed(1)},${yOf(b.doy_q75).toFixed(1)}`).join(' ');
+    const lower = bins.slice().reverse().map(b => `${xOf(b.elev_mid_m).toFixed(1)},${yOf(b.doy_q25).toFixed(1)}`).join(' ');
+    ribbon = `<polygon points="${upper} ${lower}" fill="#34d399" fill-opacity="0.18" />`;
+    const mpts = bins.map(b => `${xOf(b.elev_mid_m).toFixed(1)},${yOf(b.doy_median).toFixed(1)}`).join(' ');
+    medLine = `<polyline points="${mpts}" fill="none" stroke="#34d399" stroke-width="2.3" />` +
+      bins.map(b => `<circle cx="${xOf(b.elev_mid_m).toFixed(1)}" cy="${yOf(b.doy_median).toFixed(1)}" r="3.8" fill="#34d399" stroke="#070b09" stroke-width="1"><title>Elev ~${b.elev_mid_m} m (n=${b.n}): median ${doyToMonthDay(b.doy_median)} (IQR ${doyToMonthDay(b.doy_q25)}–${doyToMonthDay(b.doy_q75)})</title></circle>`).join('');
+  }
+
+  // Fitted univariate line across observed elevation span
+  const y1 = pa.intercept_doy + pa.slope_days_per_100m * (pa.elev_min_m / 100);
+  const y2 = pa.intercept_doy + pa.slope_days_per_100m * (pa.elev_max_m / 100);
+  const fitLine = `<line x1="${xOf(pa.elev_min_m).toFixed(1)}" y1="${yOf(y1).toFixed(1)}" x2="${xOf(pa.elev_max_m).toFixed(1)}" y2="${yOf(y2).toFixed(1)}" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5 3" />`;
+
+  const xTicks = [0, 0.25, 0.5, 0.75, 1].map(f => Math.round(eMin + f * (eMax - eMin)));
+  const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => Math.round(dMin + f * (dMax - dMin)));
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:600px;height:auto;display:block;background:#09120f;border:1px solid var(--border);border-radius:8px">
+      ${yTicks.map(t => `<line x1="${padL}" y1="${yOf(t).toFixed(1)}" x2="${W-padR}" y2="${yOf(t).toFixed(1)}" stroke="#1b2b25" stroke-width="1" />
+        <text x="${padL-6}" y="${(yOf(t)+3).toFixed(1)}" text-anchor="end" fill="#8ea398" font-size="10">${doyToMonthDay(t)}</text>`).join('')}
+      ${xTicks.map(t => `<line x1="${xOf(t).toFixed(1)}" y1="${padT}" x2="${xOf(t).toFixed(1)}" y2="${H-padB}" stroke="#1b2b25" stroke-width="1" />
+        <text x="${xOf(t).toFixed(1)}" y="${H-16}" text-anchor="middle" fill="#8ea398" font-size="10">${t} m</text>`).join('')}
+      <text x="${(padL+W-padR)/2}" y="${H-3}" text-anchor="middle" fill="#6b8076" font-size="10">Elevation (3DEP 10 m DEM) · Green = band median/IQR · Gold dashed = OLS fit</text>
+      ${ribbon}${dots}${fitLine}${medLine}
+    </svg>`;
+}
 
 document.querySelectorAll('nav button').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -2916,12 +3178,13 @@ document.querySelectorAll('nav button').forEach(btn => {
     btn.classList.add('active');
     const tab = btn.dataset.tab;
     ACTIVE_TAB = tab;
-    ['overview','species','taxa','observations','outliers','harvester'].forEach(t => {
+    ['overview','species','taxa','altitude','observations','outliers','harvester'].forEach(t => {
       document.getElementById('tab-'+t).style.display = (t === tab) ? '' : 'none';
     });
     if (tab === 'overview') loadOverview();
     if (tab === 'species') loadSpecies();
     if (tab === 'taxa') loadTaxa();
+    if (tab === 'altitude') loadAltitude();
     if (tab === 'observations') loadObservations();
     if (tab === 'outliers') loadOutliers();
     if (tab === 'harvester') {
@@ -3153,6 +3416,46 @@ async function showSpecies(symbol) {
   const nw = d.nwpl;
   const pc = d.ph_comparison;
   const allRain = (d.rainfall_by_phenology || []).find(r => r.phenology_stage === 'ALL');
+  const paList = d.phenology_altitude || [];
+  const paPts = d.phenology_altitude_points || {};
+
+  let altCard = '';
+  if (paList.length) {
+    const p0 = paList[0];
+    const pts0 = paPts[p0.phenology_stage] || [];
+    const sgnColor = v => (v == null ? 'var(--muted)' : (v > 0 ? '#34d399' : '#f87171'));
+    altCard = `
+      <div class="card">
+        <h4 style="margin-top:0">Intraspecies Phenology Timing vs. Altitude (Hopkins' Law)</h4>
+        <div style="display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:14px;align-items:start">
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px">
+              <b>${esc(p0.phenology_stage)}</b> · ${fmt(p0.n_obs,0)} exact-coord obs across ${fmt(p0.elev_min_m,0)}–${fmt(p0.elev_max_m,0)} m (span ${fmt(p0.elev_span_m,0)} m)
+            </div>
+            ${renderPhenoAltitudeSvg(p0, pts0)}
+          </div>
+          <div>
+            <table>
+              <thead><tr><th>Stage</th><th>n</th><th>Elev Span</th><th>Raw d/100m</th><th>Lat-Adj d/100m</th><th>d/°Lat</th><th>R²</th></tr></thead>
+              <tbody>
+                ${paList.map(r => `<tr>
+                  <td><b>${esc(r.phenology_stage)}</b></td>
+                  <td>${fmt(r.n_obs,0)}</td>
+                  <td>${fmt(r.elev_min_m,0)}–${fmt(r.elev_max_m,0)}m</td>
+                  <td style="color:${sgnColor(r.slope_days_per_100m)}">${r.slope_days_per_100m >= 0 ? '+' : ''}${fmt(r.slope_days_per_100m,2)}</td>
+                  <td style="color:${sgnColor(r.adj_slope_days_per_100m)};font-weight:700">${r.adj_slope_days_per_100m != null ? ((r.adj_slope_days_per_100m >= 0 ? '+' : '') + fmt(r.adj_slope_days_per_100m,2)) : '—'}</td>
+                  <td>${r.adj_slope_days_per_deg_lat != null ? ((r.adj_slope_days_per_deg_lat >= 0 ? '+' : '') + fmt(r.adj_slope_days_per_deg_lat,2)) : '—'}</td>
+                  <td>${fmt(r.r2_multivariate ?? r.r2_univariate,2)}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+            <div class="muted" style="font-size:11px;margin-top:8px">
+              Positive slope = later at higher elevation (spring cooling / Hopkins' Law). Negative slope = earlier at higher elevation (often autumn bloomers compressing before frost).
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
 
   let traitsCard = '';
   if (uc || nw) {
@@ -3231,6 +3534,7 @@ async function showSpecies(symbol) {
       <button class="close-btn" onclick="closeModal()">Close</button>
     </div>
     ${traitsCard}
+    ${altCard}
     <div class="grid2">
       <div class="card">
         <h4 style="margin-top:0">Substrate Distribution (specialist=${fmt(d.substrate_specialist_score,2)})</h4>
@@ -4906,6 +5210,128 @@ async function loadOutliers() {
     </div>`;
 }
 
+async function loadAltitude() {
+  const qs = new URLSearchParams({
+    stage: altState.stage, direction: altState.direction, family: altState.family, q: altState.q,
+    min_obs: altState.min_obs, min_span: altState.min_span, sig_only: altState.sig_only ? '1' : '0',
+    sort: altState.sort, limit: altState.limit, offset: altState.offset,
+  });
+  const data = await api('/api/phenology-altitude?' + qs.toString());
+  const el = document.getElementById('tab-altitude');
+  if (!data.available) {
+    el.innerHTML = `<div class="card">No phenology-altitude stats computed yet. Run <code>plant-ag-enet compute-phenology-altitude</code>.</div>`;
+    return;
+  }
+  const s = data.summary || {};
+  const hist = data.histogram || [];
+  const maxC = Math.max(1, ...hist.map(b => b.count));
+  const fams = data.families || [];
+  const sgnFmt = v => v == null ? '—' : ((v >= 0 ? '+' : '') + fmt(v, 2));
+  const sgnCol = v => v == null ? 'var(--muted)' : (v > 0 ? '#34d399' : '#f87171');
+
+  el.innerHTML = `
+    <div class="kpis">
+      <div class="kpi"><div class="label">Modeled Species (${esc(data.stage)})</div><div class="val">${fmt(s.n_species_well_sampled,0)}</div><div class="sub">${fmt(s.n_species_total,0)} total (&ge;20 obs, &ge;150 m span)</div></div>
+      <div class="kpi"><div class="label">Median Lat-Adj Lapse Rate</div><div class="val" style="color:${sgnCol(s.median_adj_days_per_100m)}">${sgnFmt(s.median_adj_days_per_100m)}</div><div class="sub">days / +100 m · ${fmt(s.pct_positive,1)}% positive</div></div>
+      <div class="kpi"><div class="label">Spring Bloomers (Mar–Jun)</div><div class="val" style="color:${sgnCol(s.median_spring_days_per_100m)}">${sgnFmt(s.median_spring_days_per_100m)}</div><div class="sub">days / +100 m (later at altitude)</div></div>
+      <div class="kpi"><div class="label">Autumn Bloomers (Aug–Nov)</div><div class="val" style="color:${sgnCol(s.median_autumn_days_per_100m)}">${sgnFmt(s.median_autumn_days_per_100m)}</div><div class="sub">days / +100 m (season compression)</div></div>
+      <div class="kpi"><div class="label">Median Latitude Shift</div><div class="val" style="color:#38bdf8">${sgnFmt(s.median_days_per_deg_lat)}</div><div class="sub">days / +1&deg; N (controlled for elev)</div></div>
+      <div class="kpi"><div class="label">Significant Gradients (p&lt;0.01)</div><div class="val">${fmt(s.n_sig_positive,0)} / ${fmt(s.n_sig_negative,0)}</div><div class="sub">+delay / &minus;advance at altitude</div></div>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h3 style="margin-top:0">US Flora Elevation Lapse-Rate Distribution (days / +100 m, Lat-Adjusted)</h3>
+        <div style="display:flex;align-items:flex-end;gap:4px;height:130px;padding:10px 4px 2px;background:#09120f;border:1px solid var(--border);border-radius:8px">
+          ${hist.map(b => {
+            const hPct = Math.max(2, Math.round(100 * b.count / maxC));
+            const col = b.lo >= 0 ? '#34d399' : '#f87171';
+            return `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%" title="${b.lo} to ${b.hi} days/+100m: ${b.count} species">
+              <div style="width:100%;height:${hPct}%;background:${col};opacity:0.8;border-radius:3px 3px 0 0"></div>
+            </div>`;
+          }).join('')}
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:4px">
+          <span>&le; &minus;8 d/100m (earlier high)</span><span>0</span><span>&ge; +10 d/100m (later high)</span>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">Family Median Lapse Rates (&ge;8 species)</h3>
+        <div style="max-height:165px;overflow-y:auto">
+          <table>
+            <thead><tr><th>Family</th><th>Species</th><th>Med d/100m</th><th>% Positive</th></tr></thead>
+            <tbody>
+              ${fams.slice(0, 25).map(f => `<tr class="clickable" onclick="altState.family='${esc(f.family)}';altState.offset=0;loadAltitude()">
+                <td><b>${esc(f.family)}</b></td><td>${f.n_species}</td>
+                <td style="color:${sgnCol(f.median_adj_slope)};font-weight:700">${sgnFmt(f.median_adj_slope)}</td>
+                <td>${fmt(f.pct_positive,0)}%</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="controls">
+      <input type="search" placeholder="Search species or family..." value="${esc(altState.q)}"
+             onkeydown="if(event.key==='Enter'){altState.q=this.value;altState.offset=0;loadAltitude()}" />
+      <select onchange="altState.stage=this.value;altState.offset=0;loadAltitude()">
+        <option value="FLOWERING" ${altState.stage==='FLOWERING'?'selected':''}>Flowering</option>
+        <option value="FRUITING" ${altState.stage==='FRUITING'?'selected':''}>Fruiting</option>
+        <option value="BUDDING" ${altState.stage==='BUDDING'?'selected':''}>Flower Budding</option>
+      </select>
+      <select onchange="altState.direction=this.value;altState.offset=0;loadAltitude()">
+        <option value="all" ${altState.direction==='all'?'selected':''}>All Directions</option>
+        <option value="positive" ${altState.direction==='positive'?'selected':''}>Positive (Later at Altitude)</option>
+        <option value="negative" ${altState.direction==='negative'?'selected':''}>Inverse (Earlier at Altitude)</option>
+        <option value="spring" ${altState.direction==='spring'?'selected':''}>Spring Bloomers (Mar–Jun)</option>
+        <option value="autumn" ${altState.direction==='autumn'?'selected':''}>Autumn Bloomers (Aug–Nov)</option>
+      </select>
+      <select onchange="altState.sort=this.value;altState.offset=0;loadAltitude()">
+        <option value="abs_slope" ${altState.sort==='abs_slope'?'selected':''}>Sort: Steepest |Slope|</option>
+        <option value="pos_slope" ${altState.sort==='pos_slope'?'selected':''}>Sort: Most Positive (+d/100m)</option>
+        <option value="neg_slope" ${altState.sort==='neg_slope'?'selected':''}>Sort: Most Negative (&minus;d/100m)</option>
+        <option value="r2" ${altState.sort==='r2'?'selected':''}>Sort: Highest R&sup2;</option>
+        <option value="span" ${altState.sort==='span'?'selected':''}>Sort: Widest Elev Span</option>
+        <option value="obs" ${altState.sort==='obs'?'selected':''}>Sort: Most Obs</option>
+      </select>
+      <select onchange="altState.min_obs=parseInt(this.value,10);altState.offset=0;loadAltitude()">
+        <option value="20" ${altState.min_obs===20?'selected':''}>&ge;20 obs</option>
+        <option value="50" ${altState.min_obs===50?'selected':''}>&ge;50 obs</option>
+        <option value="100" ${altState.min_obs===100?'selected':''}>&ge;100 obs</option>
+        <option value="250" ${altState.min_obs===250?'selected':''}>&ge;250 obs</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)">
+        <input type="checkbox" ${altState.sig_only?'checked':''} onchange="altState.sig_only=this.checked;altState.offset=0;loadAltitude()" />
+        p &lt; 0.01 only
+      </label>
+      ${altState.family ? `<button class="close-btn" onclick="altState.family='';altState.offset=0;loadAltitude()">Family: ${esc(altState.family)} &times;</button>` : ''}
+      <span class="muted">${fmt(data.total,0)} species</span>
+    </div>
+    <div class="card" style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Species</th><th>Family</th><th>n</th><th>Mean Timing</th><th>Elev Range (m)</th><th>Raw d/100m</th><th>Lat-Adj d/100m</th><th>d/&deg;Lat</th><th>R&sup2;</th><th>p</th></tr></thead>
+        <tbody>
+          ${data.items.map(r => `<tr class="clickable" onclick="showSpecies('${esc(r.species_symbol)}')">
+            <td><b><i>${esc(r.scientific_name)}</i></b> <span class="muted">${esc(r.common_name||'')}</span></td>
+            <td>${esc(r.family||'—')}</td>
+            <td>${fmt(r.n_obs,0)}</td>
+            <td>${doyToMonthDay(r.doy_mean)}</td>
+            <td>${fmt(r.elev_min_m,0)}–${fmt(r.elev_max_m,0)} <span class="muted">(&Delta;${fmt(r.elev_span_m,0)})</span></td>
+            <td style="color:${sgnCol(r.slope_days_per_100m)}">${sgnFmt(r.slope_days_per_100m)}</td>
+            <td style="color:${sgnCol(r.adj_slope_days_per_100m)};font-weight:700">${sgnFmt(r.adj_slope_days_per_100m)}</td>
+            <td>${sgnFmt(r.adj_slope_days_per_deg_lat)}</td>
+            <td>${fmt(r.r2_multivariate ?? r.r2_univariate, 2)}</td>
+            <td class="muted">${r.eff_p < 0.0001 ? '&lt;1e-4' : fmt(r.eff_p, 4)}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="pager">
+      <button ${altState.offset<=0?'disabled':''} onclick="altState.offset=Math.max(0,altState.offset-altState.limit);loadAltitude()">Prev</button>
+      <span>${data.total ? altState.offset+1 : 0}–${Math.min(data.total, altState.offset+data.items.length)} of ${fmt(data.total,0)}</span>
+      <button ${altState.offset+altState.limit>=data.total?'disabled':''} onclick="altState.offset+=altState.limit;loadAltitude()">Next</button>
+    </div>`;
+}
+
 async function pollHarvesterLoop() {
   try {
     const lines = ACTIVE_TAB === 'harvester' ? 160 : 5;
@@ -5073,6 +5499,22 @@ def make_handler(
                         queries.get_ph_comparison(
                             min_obs=_int("min_obs", 5),
                             limit=_int("limit", 15),
+                        )
+                    )
+                    return
+                if path == "/api/phenology-altitude":
+                    self._send_json(
+                        queries.get_phenology_altitude(
+                            stage=_str("stage", "FLOWERING"),
+                            direction=_str("direction", "all"),
+                            family=_str("family"),
+                            q=_str("q"),
+                            min_obs=_int("min_obs", 30),
+                            min_span=float(_str("min_span", "200") or "200"),
+                            sig_only=_str("sig_only").lower() in ("1", "true", "yes"),
+                            sort=_str("sort", "abs_slope"),
+                            limit=_int("limit", 50),
+                            offset=_int("offset", 0),
                         )
                     )
                     return
