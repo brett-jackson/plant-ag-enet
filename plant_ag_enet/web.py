@@ -1048,6 +1048,9 @@ class HarvesterController:
             self._log_cached_lines = all_recent
             self._log_cached_metrics = parsed_metrics
             metrics = dict(parsed_metrics)
+        # Always stamp live wall-clock time even on log-cache hits so browser
+        # clock-offset sync never drifts/snaps backward while the log is quiet.
+        metrics["server_now_ts"] = round(time.time(), 3)
         lines = all_recent[-max(1, tail_lines) :] if all_recent else []
         elapsed: float | None = None
         started_at: str | None = self._started_iso if running else metrics.get("started_at_log")

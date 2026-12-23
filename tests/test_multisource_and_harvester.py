@@ -2179,3 +2179,25 @@ def test_harvester_all_includes_inat_24h_count_and_defaults_to_coordinated(tmp_p
     assert "iNat 24h Requests" in INDEX_HTML
     assert "hv-rate-inat24" in INDEX_HTML
 
+
+def test_harvester_status_server_now_ts_advances_on_log_cache_hit(tmp_path: Path, monkeypatch: Any) -> None:
+    """`metrics['server_now_ts']` must stay fresh on log-cache hits so the timing diagram never stutters."""
+    from plant_ag_enet.web import HarvesterController
+
+    db = Database(tmp_path / "clock_sync.db")
+    db.init_db()
+    ctrl = HarvesterController(db.path, source="coordinated")
+    ctrl.log_file.write_text("2026-12-22 20:00:00 [INFO] Starting coordinated sweep\n", encoding="utf-8")
+
+    fake_now = [1_700_000_000.0]
+    monkeypatch.setattr("plant_ag_enet.web.time.time", lambda: fake_now[0])
+
+    st1 = ctrl.get_status(tail_lines=10)
+    assert st1["metrics"]["server_now_ts"] == 1_700_000_000.0
+
+    # Advance wall clock 12s without modifying the log file (guaranteed cache hit)
+    fake_now[0] = 1_700_000_012.5
+    st2 = ctrl.get_status(tail_lines=10)
+    assert st2["metrics"]["server_now_ts"] == 1_700_000_012.5
+
+
