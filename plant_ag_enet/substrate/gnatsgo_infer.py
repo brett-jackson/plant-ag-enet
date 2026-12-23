@@ -223,7 +223,7 @@ def reclassify_gnatsgo_substrates(db: Any) -> dict[str, int]:
         }
         obs_rows = conn.execute(
             """
-            SELECT s.id, s.substrate_code, s.secondary_code, og.mukey
+            SELECT s.inat_id, s.photo_id, s.substrate_code, s.secondary_code, og.mukey
             FROM observation_substrates s
             INNER JOIN observation_gnatsgo og ON og.inat_id = s.inat_id
             WHERE s.source = 'gnatsgo_inferred' AND og.status = 'ok' AND og.mukey IS NOT NULL
@@ -245,7 +245,8 @@ def reclassify_gnatsgo_substrates(db: Any) -> dict[str, int]:
                         inf.confidence,
                         inf.rationale,
                         now,
-                        int(r["id"]),
+                        int(r["inat_id"]),
+                        int(r["photo_id"]),
                     )
                 )
         if updates:
@@ -254,7 +255,7 @@ def reclassify_gnatsgo_substrates(db: Any) -> dict[str, int]:
                 UPDATE observation_substrates
                 SET substrate_code = ?, substrate_group = ?, secondary_code = ?,
                     confidence = ?, evidence_text = ?, classified_at = ?
-                WHERE id = ?
+                WHERE inat_id = ? AND source = 'gnatsgo_inferred' AND photo_id = ?
                 """,
                 updates,
             )

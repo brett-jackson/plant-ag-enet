@@ -115,18 +115,31 @@ CREATE TABLE IF NOT EXISTS observations (
     habitat_text TEXT,
     substrate_raw TEXT,
     occurrence_uid TEXT,
-    ingested_at TEXT NOT NULL
+    ingested_at TEXT NOT NULL,
+    pending_mask INTEGER DEFAULT 15
 );
 
-CREATE INDEX IF NOT EXISTS idx_obs_species ON observations (species_symbol);
+CREATE INDEX IF NOT EXISTS idx_obs_species ON observations (species_symbol, observed_on DESC);
 CREATE INDEX IF NOT EXISTS idx_obs_inat_taxon ON observations (inat_taxon_id);
 CREATE INDEX IF NOT EXISTS idx_obs_observed_on ON observations (observed_on);
 CREATE INDEX IF NOT EXISTS idx_obs_state ON observations (state_code);
-CREATE INDEX IF NOT EXISTS idx_obs_data_source ON observations (data_source);
-CREATE INDEX IF NOT EXISTS idx_obs_ingested_at ON observations (ingested_at DESC, inat_id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_obs_source_record
     ON observations (data_source, source_record_id)
     WHERE source_record_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_obs_pending_soil
+    ON observations (inat_id)
+    WHERE pending_mask IS NOT NULL AND (pending_mask & 1) != 0
+      AND obscured = 0 AND latitude IS NOT NULL AND longitude IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_obs_pending_rain
+    ON observations (observed_on, inat_id)
+    WHERE pending_mask IS NOT NULL AND (pending_mask & 2) != 0
+      AND latitude IS NOT NULL AND longitude IS NOT NULL AND observed_on IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_obs_pending_notes
+    ON observations (inat_id DESC)
+    WHERE pending_mask IS NOT NULL AND (pending_mask & 4) != 0;
+CREATE INDEX IF NOT EXISTS idx_obs_pending_photo
+    ON observations (inat_id DESC)
+    WHERE pending_mask IS NOT NULL AND (pending_mask & 8) != 0;
 
 CREATE TABLE IF NOT EXISTS observation_photos (
     photo_id INTEGER PRIMARY KEY,
@@ -148,12 +161,11 @@ CREATE TABLE IF NOT EXISTS observation_phenology (
     phenology_category TEXT NOT NULL,
     vote_score INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (inat_id, phenology_stage)
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_phenology_stage ON observation_phenology (phenology_stage);
 
 CREATE TABLE IF NOT EXISTS observation_substrates (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
     inat_id INTEGER NOT NULL REFERENCES observations(inat_id) ON DELETE CASCADE,
     source TEXT NOT NULL CHECK (source IN ('photo_vision', 'notes_nlp', 'gnatsgo_inferred', 'field_measured', 'manual')),
     substrate_code TEXT NOT NULL REFERENCES substrate_taxonomy(code),
@@ -164,11 +176,8 @@ CREATE TABLE IF NOT EXISTS observation_substrates (
     evidence_text TEXT,
     photo_id INTEGER NOT NULL DEFAULT 0,
     classified_at TEXT NOT NULL,
-    UNIQUE (inat_id, source, photo_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_obs_sub_grp_code
-    ON observation_substrates (substrate_group, substrate_code);
+    PRIMARY KEY (inat_id, source, photo_id)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS gnatsgo_mapunits (
     mukey TEXT PRIMARY KEY,
@@ -208,7 +217,7 @@ CREATE TABLE IF NOT EXISTS gnatsgo_point_cache (
     mukey TEXT,
     fetched_at TEXT NOT NULL,
     PRIMARY KEY (lat_key, lon_key)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS observation_gnatsgo (
     inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
@@ -239,7 +248,7 @@ CREATE TABLE IF NOT EXISTS weather_daily_cache (
     temp_mean_c REAL,
     et0_mm REAL,
     PRIMARY KEY (lat_grid, lon_grid, obs_date)
-);
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS observation_rainfall (
     inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
@@ -266,9 +275,6 @@ CREATE TABLE IF NOT EXISTS observation_rainfall (
     temp_source TEXT,
     enriched_at TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_obs_rain_precip_source
-    ON observation_rainfall (precip_source);
 
 CREATE TABLE IF NOT EXISTS ingest_cursors (
     cursor_key TEXT PRIMARY KEY,
@@ -359,6 +365,12 @@ CREATE TABLE IF NOT EXISTS species_rainfall_phenology_stats (
 CREATE INDEX IF NOT EXISTS idx_rain_pheno_stage
     ON species_rainfall_phenology_stats (phenology_stage);
 
+CREATE TABLE IF NOT EXISTS species_outlier_profiles (
+    species_symbol TEXT PRIMARY KEY REFERENCES species(usda_symbol) ON DELETE CASCADE,
+    profile_json TEXT NOT NULL,
+    computed_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS observation_outliers (
     inat_id INTEGER PRIMARY KEY REFERENCES observations(inat_id) ON DELETE CASCADE,
     species_symbol TEXT NOT NULL REFERENCES species(usda_symbol) ON DELETE CASCADE,
@@ -371,7 +383,7 @@ CREATE TABLE IF NOT EXISTS observation_outliers (
     weather_score REAL NOT NULL DEFAULT 0.0,
     phenology_score REAL NOT NULL DEFAULT 0.0,
     reasons_json TEXT NOT NULL,
-    species_profile_json TEXT NOT NULL,
+    species_profile_json TEXT NOT NULL DEFAULT '',
     computed_at TEXT NOT NULL
 );
 
@@ -487,6 +499,35 @@ LEFT JOIN observation_rainfall r ON r.inat_id = o.inat_id;
 """
 
 
+PENDING_SOIL = 1
+PENDING_RAIN = 2
+PENDING_NOTES = 4
+PENDING_PHOTO = 8
+PENDING_ALL = PENDING_SOIL | PENDING_RAIN | PENDING_NOTES | PENDING_PHOTO
+
+
+def clear_pending_bits(conn: sqlite3.Connection, inat_ids: list[int] | set[int], bit: int) -> None:
+    """Clear enrichment bit(s) in `observations.pending_mask` (NULL once all bits are 0)."""
+    if not inat_ids:
+        return
+    ids = list(inat_ids)
+    inv_bit = ~int(bit)
+    for i in range(0, len(ids), 500):
+        ch = ids[i : i + 500]
+        qm = ",".join("?" for _ in ch)
+        conn.execute(
+            f"""
+            UPDATE observations
+            SET pending_mask = CASE
+                WHEN (pending_mask & ?) = 0 THEN NULL
+                ELSE (pending_mask & ?)
+            END
+            WHERE inat_id IN ({qm}) AND pending_mask IS NOT NULL
+            """,
+            (inv_bit, inv_bit, *ch),
+        )
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
@@ -505,8 +546,8 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 45000;")
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
-        conn.execute("PRAGMA cache_size = -65536;")
-        conn.execute("PRAGMA mmap_size = 1073741824;")
+        conn.execute("PRAGMA cache_size = -262144;")
+        conn.execute("PRAGMA mmap_size = 4294967296;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
@@ -517,8 +558,8 @@ class Database:
         conn = sqlite3.connect(self.path, timeout=45.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 45000;")
-        conn.execute("PRAGMA cache_size = -65536;")
-        conn.execute("PRAGMA mmap_size = 1073741824;")
+        conn.execute("PRAGMA cache_size = -262144;")
+        conn.execute("PRAGMA mmap_size = 4294967296;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         conn.execute("PRAGMA query_only = ON;")
         try:
@@ -563,6 +604,7 @@ class Database:
                     ("habitat_text", "TEXT"),
                     ("substrate_raw", "TEXT"),
                     ("occurrence_uid", "TEXT"),
+                    ("pending_mask", "INTEGER DEFAULT 15"),
                 ):
                     if col not in obs_cols:
                         conn_pre.execute(f"ALTER TABLE observations ADD COLUMN {col} {ddl}")

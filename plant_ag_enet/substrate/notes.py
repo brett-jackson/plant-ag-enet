@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.db.schema import PENDING_NOTES, Database, clear_pending_bits, utc_now_iso
 from plant_ag_enet.taxonomy import SubstrateCode
 
 
@@ -333,6 +333,7 @@ def classify_notes_batch(
 
     extractor = NotesSubstrateExtractor()
     where_extra = "" if reclassify else """
+        AND o.pending_mask IS NOT NULL AND (o.pending_mask & 4) != 0
         AND NOT EXISTS (
             SELECT 1 FROM observation_substrates s
             WHERE s.inat_id = o.inat_id AND s.source = 'notes_nlp' AND s.photo_id = 0
@@ -346,12 +347,12 @@ def classify_notes_batch(
             FROM observations o
             WHERE (
                 o.description IS NOT NULL
-                OR o.tags_json IS NOT NULL
                 OR o.habitat_text IS NOT NULL
                 OR o.substrate_raw IS NOT NULL
+                OR o.tags_json IS NOT NULL
             )
             {where_extra}
-            ORDER BY o.ingested_at DESC, o.inat_id DESC
+            ORDER BY o.inat_id DESC
             LIMIT ?
             """,
             (limit,),
@@ -448,5 +449,6 @@ def classify_notes_batch(
                 ),
             )
             classified += 1
+        clear_pending_bits(conn, [int(r["inat_id"]) for r in rows], PENDING_NOTES)
 
     return (processed, classified)

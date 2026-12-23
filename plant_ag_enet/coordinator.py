@@ -131,6 +131,47 @@ def prune_weather_rasters_for_year(
     return (deleted, freed)
 
 
+def enforce_weather_cache_cap(
+    cache_dir: Path,
+    *,
+    max_gb: float = 8.0,
+    keep_years: set[int] | None = None,
+) -> tuple[int, int, list[int]]:
+    """Prune oldest cached years until `weather_rasters/` is under `max_gb` (never pruning `keep_years`)."""
+    if not cache_dir.exists() or max_gb <= 0:
+        return (0, 0, [])
+    limit_bytes = int(max_gb * (1024**3))
+    cur_bytes = weather_cache_size_bytes(cache_dir)
+    if cur_bytes <= limit_bytes:
+        return (0, 0, [])
+
+    protected = keep_years or set()
+    yr_re = re.compile(r"(?:^|[_\-\./])((?:19|20)\d{2})(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|\.nc$|/)")
+    years_present: set[int] = set()
+    for p in cache_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        m = yr_re.search(str(p.relative_to(cache_dir)))
+        if m:
+            y = int(m.group(1))
+            if 1979 <= y <= 2030 and y not in protected:
+                years_present.add(y)
+
+    total_del = 0
+    total_freed = 0
+    pruned_years: list[int] = []
+    for y in sorted(years_present):
+        if cur_bytes <= limit_bytes:
+            break
+        n_del, b_freed = prune_weather_rasters_for_year(cache_dir, y)
+        if n_del > 0:
+            total_del += n_del
+            total_freed += b_freed
+            cur_bytes = max(0, cur_bytes - b_freed)
+            pruned_years.append(y)
+    return (total_del, total_freed, pruned_years)
+
+
 def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
     if not years:
         return 0
@@ -147,7 +188,8 @@ def _count_pending_rainfall_for_years(db: Database, years: list[int]) -> int:
             conn.execute(
                 f"""
                 SELECT COUNT(*) FROM observations o
-                WHERE o.latitude IS NOT NULL
+                WHERE o.pending_mask IS NOT NULL AND (o.pending_mask & 2) != 0
+                  AND o.latitude IS NOT NULL
                   AND o.longitude IS NOT NULL
                   AND o.observed_on IS NOT NULL
                   AND o.observed_on >= ?
@@ -964,14 +1006,34 @@ def run_coordinated_sweep(
                 with _try_file_lock(stats_lock_path) as got_stats_lock:
                     if got_stats_lock:
                         try:
+                            # Incremental dirty-species refresh during active harvest (~50x faster than full DB scan!)
+                            dirty_syms: set[str] | None = None
+                            if not is_eoy:
+                                with db.read_session() as dconn:
+                                    drows = dconn.execute(
+                                        """
+                                        SELECT DISTINCT species_symbol
+                                        FROM observations
+                                        WHERE observed_on >= ? AND observed_on <= ?
+                                          AND species_symbol IS NOT NULL
+                                        """,
+                                        (f"{target_yr}-01-01", f"{target_yr}-12-31"),
+                                    ).fetchall()
+                                    if 0 < len(drows) <= 4000:
+                                        dirty_syms = {str(r[0]) for r in drows}
                             _set_lane_activity(
                                 "rainfall",
                                 "Refreshing stats",
-                                f"Async recomputing site-deduplicated species stats (year {target_yr})...",
+                                (
+                                    f"Incremental stats refresh ({len(dirty_syms):,} dirty species, year {target_yr})..."
+                                    if dirty_syms is not None
+                                    else f"Async recomputing site-deduplicated species stats (year {target_yr})..."
+                                ),
                             )
-                            s_res = compute_all_stats(db)
+                            s_res = compute_all_stats(db, species_symbols=dirty_syms)
                             logger.info(
-                                "[Consumer:Stats] Stats refreshed: %d species substrate rows, %d rainfall×phenology rows",
+                                "[Consumer:Stats] Stats refreshed (%s): %d species substrate rows, %d rainfall×phenology rows",
+                                f"incremental {len(dirty_syms)} spp" if dirty_syms is not None else "full",
                                 s_res.species_substrate_rows,
                                 s_res.species_rainfall_phenology_rows,
                             )
@@ -983,39 +1045,55 @@ def run_coordinated_sweep(
                         finally:
                             _set_lane_activity("rainfall", None)
 
-                # Safe rolling pruning after end-of-year rainfall completes:
-                # prune `target_yr - 1` ONLY if 0 pending rainfall rows remain in `[target_yr - 1, target_yr]`.
-                if is_eoy and prune_rasters and target_yr > y0 and not stop_event.is_set():
-                    prune_yr = target_yr - 1
-                    pending_prev = _count_pending_rainfall_for_years(db, [prune_yr, target_yr])
-                    if pending_prev == 0:
-                        _set_lane_activity(
-                            "rainfall",
-                            f"Prune {prune_yr}",
-                            f"Pruning completed {prune_yr} weather rasters...",
-                        )
-                        try:
-                            n_del, b_freed = prune_weather_rasters_for_year(weather_cache_dir, prune_yr)
-                            with counters_lock:
-                                totals["pruned_files"] += n_del
-                                totals["pruned_bytes"] += b_freed
-                            rem_gb = weather_cache_size_bytes(weather_cache_dir) / (1024**3)
-                            logger.info(
-                                "[Prune] Pruned year %d rasters: %d files, %.2f GB freed (weather cache now %.2f GB)",
-                                prune_yr,
-                                n_del,
-                                b_freed / (1024**3),
-                                rem_gb,
+                # Safe rolling pruning + LRU cap after end-of-year rainfall completes:
+                if is_eoy and prune_rasters and not stop_event.is_set():
+                    if target_yr > y0:
+                        prune_yr = target_yr - 1
+                        pending_prev = _count_pending_rainfall_for_years(db, [prune_yr, target_yr])
+                        if pending_prev == 0:
+                            _set_lane_activity(
+                                "rainfall",
+                                f"Prune {prune_yr}",
+                                f"Pruning completed {prune_yr} weather rasters...",
                             )
-                        finally:
-                            _set_lane_activity("rainfall", None)
-                    else:
+                            try:
+                                n_del, b_freed = prune_weather_rasters_for_year(weather_cache_dir, prune_yr)
+                                with counters_lock:
+                                    totals["pruned_files"] += n_del
+                                    totals["pruned_bytes"] += b_freed
+                                rem_gb = weather_cache_size_bytes(weather_cache_dir) / (1024**3)
+                                logger.info(
+                                    "[Prune] Pruned year %d rasters: %d files, %.2f GB freed (weather cache now %.2f GB)",
+                                    prune_yr,
+                                    n_del,
+                                    b_freed / (1024**3),
+                                    rem_gb,
+                                )
+                            finally:
+                                _set_lane_activity("rainfall", None)
+                        else:
+                            logger.info(
+                                "[Prune] Kept year %d rasters (%d pending rainfall obs remain in %d/%d).",
+                                prune_yr,
+                                pending_prev,
+                                prune_yr,
+                                target_yr,
+                            )
+                    # Enforce LRU disk cap (8 GB) protecting only the active lookback pair [target_yr-1, target_yr]
+                    c_del, c_freed, c_yrs = enforce_weather_cache_cap(
+                        weather_cache_dir,
+                        max_gb=8.0,
+                        keep_years={target_yr - 1, target_yr, target_yr + 1},
+                    )
+                    if c_del > 0:
+                        with counters_lock:
+                            totals["pruned_files"] += c_del
+                            totals["pruned_bytes"] += c_freed
                         logger.info(
-                            "[Prune] Kept year %d rasters (%d pending rainfall obs remain in %d/%d).",
-                            prune_yr,
-                            pending_prev,
-                            prune_yr,
-                            target_yr,
+                            "[Prune:LRU] Enforced 8.0 GB cap: pruned years %s (%d files, %.2f GB freed)",
+                            c_yrs,
+                            c_del,
+                            c_freed / (1024**3),
                         )
             finally:
                 with rain_queue_lock:

@@ -152,13 +152,14 @@ def _count_db_species_and_obs(db: Database) -> tuple[int, int]:
 
 
 def _count_pending_backlogs(db: Database) -> dict[str, int]:
-    """Quick SQLite counts of pending work per consumer queue."""
+    """O(pending) SQLite counts of pending work per consumer queue via partial indexes."""
     with db.read_session() as conn:
         pending_gnatsgo = int(
             conn.execute(
                 """
                 SELECT COUNT(*) FROM observations o
-                WHERE o.latitude IS NOT NULL AND o.longitude IS NOT NULL AND o.obscured = 0
+                WHERE o.pending_mask IS NOT NULL AND (o.pending_mask & 1) != 0
+                  AND o.latitude IS NOT NULL AND o.longitude IS NOT NULL AND o.obscured = 0
                   AND NOT EXISTS (SELECT 1 FROM observation_gnatsgo g WHERE g.inat_id = o.inat_id)
                 """
             ).fetchone()[0]
@@ -167,7 +168,8 @@ def _count_pending_backlogs(db: Database) -> dict[str, int]:
             conn.execute(
                 """
                 SELECT COUNT(*) FROM observations o
-                WHERE o.latitude IS NOT NULL AND o.longitude IS NOT NULL AND o.observed_on IS NOT NULL
+                WHERE o.pending_mask IS NOT NULL AND (o.pending_mask & 2) != 0
+                  AND o.latitude IS NOT NULL AND o.longitude IS NOT NULL AND o.observed_on IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id)
                 """
             ).fetchone()[0]
@@ -175,8 +177,9 @@ def _count_pending_backlogs(db: Database) -> dict[str, int]:
         pending_photos = int(
             conn.execute(
                 """
-                SELECT COUNT(*) FROM observation_photos p
-                WHERE p.photo_index = 0
+                SELECT COUNT(*) FROM observations o
+                INNER JOIN observation_photos p ON p.inat_id = o.inat_id AND p.photo_index = 0
+                WHERE o.pending_mask IS NOT NULL AND (o.pending_mask & 8) != 0
                   AND NOT EXISTS (
                       SELECT 1 FROM observation_substrates s
                       WHERE s.inat_id = p.inat_id AND s.source = 'photo_vision' AND s.photo_id = p.photo_id

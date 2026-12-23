@@ -2600,7 +2600,9 @@ class ExplorerQueries:
                 SELECT
                     ou.inat_id, ou.species_symbol, ou.scientific_name, ou.n_species_obs,
                     ou.primary_axis, ou.overall_score, ou.substrate_score, ou.soil_score, ou.weather_score, ou.phenology_score,
-                    ou.reasons_json, ou.species_profile_json, ou.computed_at,
+                    ou.reasons_json,
+                    COALESCE(NULLIF(ou.species_profile_json, ''), sop.profile_json, '{{}}') AS species_profile_json,
+                    ou.computed_at,
                     o.url, o.common_name, o.observed_on, o.state_code, o.place_guess,
                     o.latitude, o.longitude, o.obscured, o.description,
                     o.data_source, o.source_collection, o.habitat_text,
@@ -2623,6 +2625,7 @@ class ExplorerQueries:
                     r.precip_30d_mm, r.precip_365d_mm, r.mean_temp_30d_c
                 FROM observation_outliers ou
                 INNER JOIN observations o ON o.inat_id = ou.inat_id
+                LEFT JOIN species_outlier_profiles sop ON sop.species_symbol = ou.species_symbol
                 LEFT JOIN outlier_reviews rv ON rv.inat_id = ou.inat_id
                 LEFT JOIN observation_gnatsgo og ON og.inat_id = o.inat_id
                 LEFT JOIN gnatsgo_mapunits gm ON gm.mukey = og.mukey

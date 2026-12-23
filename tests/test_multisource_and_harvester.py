@@ -1500,7 +1500,8 @@ def test_ingested_at_index_and_lock_free_read_session(tmp_path: Path) -> None:
 
     with db.read_session() as conn:
         idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observations)").fetchall()}
-        assert "idx_obs_ingested_at" in idxs
+        assert {"idx_obs_pending_soil", "idx_obs_pending_rain", "idx_obs_pending_notes", "idx_obs_pending_photo"} <= idxs
+        assert "idx_obs_ingested_at" not in idxs
 
     # Hold _write_lock on main thread; a worker thread using read_session() must NOT deadlock!
     result_box: list[int] = []
@@ -1541,10 +1542,12 @@ def test_efficiency_optimizations_notes_unkn_photo_urls_and_indexes(tmp_path: Pa
         sub_idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observation_substrates)").fetchall()}
         rain_idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observation_rainfall)").fetchall()}
         obs_idxs = {r["name"] for r in conn.execute("PRAGMA index_list(observations)").fetchall()}
-    assert "idx_obs_sub_grp_code" in sub_idxs
+    assert "idx_obs_sub_grp_code" not in sub_idxs
     assert "idx_obs_sub_inat" not in sub_idxs
-    assert "idx_obs_rain_precip_source" in rain_idxs
+    assert "idx_obs_rain_precip_source" not in rain_idxs
+    assert "idx_obs_data_source" not in obs_idxs
     assert "idx_obs_coords" not in obs_idxs
+    assert {"idx_obs_pending_soil", "idx_obs_pending_rain", "idx_obs_pending_notes", "idx_obs_pending_photo"} <= obs_idxs
 
     ov = db.get_status_summary(include_cursors=False)
     assert "cursors" not in ov
@@ -2199,5 +2202,84 @@ def test_harvester_status_server_now_ts_advances_on_log_cache_hit(tmp_path: Path
     fake_now[0] = 1_700_000_012.5
     st2 = ctrl.get_status(tail_lines=10)
     assert st2["metrics"]["server_now_ts"] == 1_700_000_012.5
+
+
+def test_incremental_stats_pending_mask_and_weather_lru_cap(tmp_path: Path) -> None:
+    """Verify Wave 1–3: incremental dirty-species stats, pending_mask bit clearing, WITHOUT ROWID, and LRU cap."""
+    from plant_ag_enet.coordinator import enforce_weather_cache_cap
+    from plant_ag_enet.db.schema import (
+        PENDING_NOTES,
+        PENDING_RAIN,
+        PENDING_SOIL,
+        clear_pending_bits,
+    )
+    from plant_ag_enet.stats.compute import compute_all_stats
+
+    db = Database(tmp_path / "waves.db")
+    db.init_db()
+    now = utc_now_iso()
+
+    # Verify WITHOUT ROWID tables exist cleanly
+    with db.read_session() as conn:
+        for tbl in ("observation_phenology", "observation_substrates", "gnatsgo_point_cache", "weather_daily_cache"):
+            ddl = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()[0]
+            assert "WITHOUT ROWID" in ddl.upper()
+
+    with db.session() as conn:
+        for sym, sci in (("ACRU", "Acer rubrum"), ("QURU", "Quercus rubra")):
+            conn.execute(
+                "INSERT INTO species (usda_symbol, scientific_name, updated_at) VALUES (?, ?, ?)",
+                (sym, sci, now),
+            )
+        conn.execute(
+            """
+            INSERT INTO observations (
+                inat_id, url, species_symbol, scientific_name, observed_on, observed_doy,
+                latitude, longitude, obscured, data_source, ingested_at
+            ) VALUES
+                (1, 'https://example.org/1', 'ACRU', 'Acer rubrum', '2024-05-01', 122, 35.0, -83.0, 0, 'inaturalist', ?),
+                (2, 'https://example.org/2', 'QURU', 'Quercus rubra', '2024-06-01', 153, 36.0, -82.0, 0, 'inaturalist', ?)
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO observation_rainfall (
+                inat_id, grid_lat, grid_lon, precip_30d_mm, days_covered_365d, precip_source, enriched_at
+            ) VALUES (1, 35.0, -83.0, 88.5, 365, 'mrms_aws_24h', ?),
+                     (2, 36.0, -82.0, NULL, 0, 'no_coverage', ?)
+            """,
+            (now, now),
+        )
+        clear_pending_bits(conn, [1], PENDING_SOIL | PENDING_RAIN | PENDING_NOTES)
+
+    with db.read_session() as conn:
+        m1 = conn.execute("SELECT pending_mask FROM observations WHERE inat_id = 1").fetchone()[0]
+        assert m1 == 8  # only PENDING_PHOTO remains
+
+    full = compute_all_stats(db)
+    assert full.species_substrate_rows == 2
+    # no_coverage row for QURU must NOT create a bogus rainfall_phenology_stats row
+    assert full.species_rainfall_phenology_rows == 2  # ACRU (ALL + UNANNOTATED)
+
+    # Incremental update for ACRU only must preserve QURU untouched
+    inc = compute_all_stats(db, species_symbols={"ACRU"})
+    assert inc.species_substrate_rows == 1
+    with db.read_session() as conn:
+        syms = {r[0] for r in conn.execute("SELECT species_symbol FROM species_substrate_stats").fetchall()}
+        assert syms == {"ACRU", "QURU"}
+
+    # LRU weather cache cap prunes oldest unprotected year while preserving keep_years
+    wdir = tmp_path / "weather_rasters"
+    (wdir / "stage4_24h" / "2014").mkdir(parents=True)
+    (wdir / "mrms_aws_24h" / "2024").mkdir(parents=True)
+    (wdir / "stage4_24h" / "2014" / "st4_20140601.grib2").write_bytes(b"x" * 2_000_000)
+    (wdir / "mrms_aws_24h" / "2024" / "mrms_20240601.grib2").write_bytes(b"y" * 2_000_000)
+    n_del, freed, yrs = enforce_weather_cache_cap(wdir, max_gb=0.0025, keep_years={2024})
+    assert n_del == 1 and yrs == [2014] and freed == 2_000_000
+    assert (wdir / "mrms_aws_24h" / "2024" / "mrms_20240601.grib2").exists()
+
 
 

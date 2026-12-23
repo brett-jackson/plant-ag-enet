@@ -34,7 +34,7 @@ import numpy as np
 import requests
 
 from plant_ag_enet.config import USER_AGENT
-from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.db.schema import PENDING_RAIN, Database, clear_pending_bits, utc_now_iso
 from plant_ag_enet.enrich.grib_reader import EcCodesReader
 
 logger = logging.getLogger(__name__)
@@ -413,7 +413,10 @@ class RadarGridmetEnricher:
         elif re_enrich:
             where_extra = ""
         else:
-            where_extra = "AND NOT EXISTS (SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id)"
+            where_extra = (
+                "AND o.pending_mask IS NOT NULL AND (o.pending_mask & 2) != 0 "
+                "AND NOT EXISTS (SELECT 1 FROM observation_rainfall r WHERE r.inat_id = o.inat_id)"
+            )
 
         today_str = date.today().isoformat()
         selected_year = target_year
@@ -473,6 +476,7 @@ class RadarGridmetEnricher:
 
         conus_obs: list[tuple[int, float, float, date]] = []
         non_conus_by_region: dict[str, list[tuple[int, float, float, date]]] = defaultdict(list)
+        no_cov_obs: list[tuple[int, float, float]] = []
         today = date.today()
 
         for r in rows:
@@ -488,6 +492,8 @@ class RadarGridmetEnricher:
                 conus_obs.append((int(r["inat_id"]), lat, lon, obs_d))
             elif region in ("ALASKA", "HAWAII", "CARIB") and obs_d >= MRMS_AWS_START_DATE + timedelta(days=7):
                 non_conus_by_region[region].append((int(r["inat_id"]), lat, lon, obs_d))
+            else:
+                no_cov_obs.append((int(r["inat_id"]), lat, lon))
 
         processed = len(conus_obs) + sum(len(v) for v in non_conus_by_region.values())
         radar_downloaded = 0
@@ -690,6 +696,10 @@ class RadarGridmetEnricher:
 
                 days_cov = int(np.sum(np.isfinite(p_row)))
                 if days_cov == 0:
+                    # Only tombstone as no_coverage if radar/gridmet files were actually available
+                    # (i.e. ocean/coastal mask like FL Keys, NOT a transient network outage).
+                    if radar_files or len(years_needed_all) > 0:
+                        no_cov_obs.append((inat_id, lat, lon))
                     errors += 1
                     continue
 
@@ -801,6 +811,7 @@ class RadarGridmetEnricher:
                     """,
                     db_rows,
                 )
+                clear_pending_bits(conn, [int(r["inat_id"]) for r in db_rows], PENDING_RAIN)
             conus_enriched = len(db_rows)
 
         # 6. Non-contiguous US domains (ALASKA, HAWAII, CARIB) via AWS S3 MRMS 24h Pass2
@@ -899,6 +910,10 @@ class RadarGridmetEnricher:
                 p_row = p_mat[oi]
                 days_cov = int(np.sum(np.isfinite(p_row)))
                 if days_cov == 0:
+                    # Only tombstone as no_coverage if radar/gridmet files were actually available
+                    # (i.e. ocean/coastal mask like FL Keys, NOT a transient network outage).
+                    if radar_files or len(years_needed_all) > 0:
+                        no_cov_obs.append((inat_id, lat, lon))
                     errors += 1
                     continue
 
@@ -978,7 +993,30 @@ class RadarGridmetEnricher:
                     """,
                     reg_rows,
                 )
+                clear_pending_bits(conn, [int(r["inat_id"]) for r in reg_rows], PENDING_RAIN)
             non_conus_enriched += len(reg_rows)
+
+        # Persist lightweight `no_coverage` tombstones for permanently out-of-grid/date observations
+        # (e.g. pre-2020 HI/AK, pre-1980 CONUS, ocean-masked coastal pixels) so completed years
+        # reach 0 pending and weather raster pruning works reliably.
+        if no_cov_obs and not only_open_meteo and not re_enrich:
+            now_nc = utc_now_iso()
+            nc_rows = [
+                (oid, round(lat, 2), round(lon, 2), 0, "no_coverage", None, now_nc)
+                for oid, lat, lon in no_cov_obs
+            ]
+            with self.db.session() as conn:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO observation_rainfall (
+                        inat_id, grid_lat, grid_lon, days_covered_365d,
+                        precip_source, temp_source, enriched_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    nc_rows,
+                )
+                clear_pending_bits(conn, [oid for oid, _, _ in no_cov_obs], PENDING_RAIN)
 
         return RadarWeatherEnrichResult(
             processed=processed,

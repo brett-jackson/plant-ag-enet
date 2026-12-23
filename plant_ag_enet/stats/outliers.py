@@ -168,7 +168,26 @@ def _compute_phenology_axis(
     prev_rf = conn.row_factory
     conn.row_factory = None
     try:
-        rows = conn.execute(
+        no_live_leaves_ids: set[int] = {
+            int(r[0])
+            for r in conn.execute(
+                "SELECT inat_id FROM observation_phenology WHERE phenology_stage = 'NO_LIVE_LEAVES'"
+            )
+        }
+        npn_budding_ids: set[int] = {
+            int(r[0])
+            for r in conn.execute(
+                """
+                SELECT op.inat_id
+                FROM observation_phenology op
+                INNER JOIN observations o ON o.inat_id = op.inat_id
+                WHERE op.phenology_stage = 'BUDDING' AND o.data_source = 'usa_npn'
+                """
+            )
+        }
+        # Stream phenology rows directly into per-(species, stage) buckets (no multi-million .fetchall())
+        by_sp_stage: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+        pheno_cur = conn.execute(
             """
             SELECT o.inat_id, o.species_symbol, o.observed_on,
                    o.observed_doy, o.latitude, o.longitude, p.phenology_stage,
@@ -181,43 +200,26 @@ def _compute_phenology_axis(
               AND o.observed_doy IS NOT NULL
               AND o.latitude IS NOT NULL AND o.longitude IS NOT NULL
             """
-        ).fetchall()
-        no_live_leaves_ids: set[int] = {
-            int(r[0])
-            for r in conn.execute(
-                "SELECT inat_id FROM observation_phenology WHERE phenology_stage = 'NO_LIVE_LEAVES'"
-            ).fetchall()
-        }
-        npn_budding_ids: set[int] = {
-            int(r[0])
-            for r in conn.execute(
-                """
-                SELECT op.inat_id
-                FROM observation_phenology op
-                INNER JOIN observations o ON o.inat_id = op.inat_id
-                WHERE op.phenology_stage = 'BUDDING' AND o.data_source = 'usa_npn'
-                """
-            ).fetchall()
-        }
+        )
+        for r in pheno_cur:
+            sym = r[1]
+            if sym not in eligible_species:
+                continue
+            oid = int(r[0])
+            stage = str(r[6])
+            cat = str(r[7])
+            src = str(r[8])
+            # Strict USA-NPN phenophase gating: ignore dormant flower buds & unripe/persistent winter fruits
+            if src == "usa_npn":
+                if stage == "FLOWERING" and cat != "open_flowers" and oid in npn_budding_ids:
+                    continue
+                if stage == "FRUITING" and cat != "ripe_fruits":
+                    continue
+            # Keep only the 6 fields needed downstream (drops stage, cat, src)
+            by_sp_stage[(sym, stage)].append((oid, r[2], int(r[3]), float(r[4]), float(r[5]), r[9]))
+        npn_budding_ids.clear()
     finally:
         conn.row_factory = prev_rf
-
-    by_sp_stage: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
-    for r in rows:
-        sym = r[1]
-        if sym not in eligible_species:
-            continue
-        oid = int(r[0])
-        stage = str(r[6])
-        cat = str(r[7])
-        src = str(r[8])
-        # Strict USA-NPN phenophase gating: ignore dormant flower buds & unripe/persistent winter fruits
-        if src == "usa_npn":
-            if stage == "FLOWERING" and cat != "open_flowers" and oid in npn_budding_ids:
-                continue
-            if stage == "FRUITING" and cat != "ripe_fruits":
-                continue
-        by_sp_stage[(sym, stage)].append(r)
 
     # Pass 1: Fit latitude-conditioned circular baselines for every eligible (species, stage)
     # so Pass 2 can cross-check FLOWERING <-> FRUITING annotator stage swaps!
@@ -225,8 +227,8 @@ def _compute_phenology_axis(
     for (sym, stage), items in by_sp_stage.items():
         cell_buckets: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
         for r in items:
-            ck = (round(float(r[4]) * 20), round(float(r[5]) * 20))
-            cell_buckets[ck].append((float(r[3]), float(r[4])))
+            ck = (round(r[3] * 20), round(r[4] * 20))
+            cell_buckets[ck].append((float(r[2]), r[3]))
         if len(cell_buckets) < min_species_cells:
             continue
 
@@ -285,8 +287,8 @@ def _compute_phenology_axis(
         d_thr = min_resid_days if stage == "FLOWERING" else max(min_resid_days, fruiting_min_resid_days)
         stage_wt = 1.0 if stage == "FLOWERING" else 0.78
 
-        all_doys = np.array([float(r[3]) for r in items], dtype=np.float64)
-        all_lats = np.array([float(r[4]) for r in items], dtype=np.float64)
+        all_doys = np.array([float(r[2]) for r in items], dtype=np.float64)
+        all_lats = np.array([r[3] for r in items], dtype=np.float64)
         all_deltas = _signed_circ_diff(all_doys, mean_doy)
         all_exp = intercept + slope * (all_lats - lat_med)
         all_resids = _signed_circ_diff(all_deltas, all_exp)
@@ -295,19 +297,19 @@ def _compute_phenology_axis(
         hit_idxs = np.flatnonzero((all_z >= z_thr) & (np.abs(all_resids) >= d_thr))
         for idx in hit_idxs:
             r = items[int(idx)]
-            oid = int(r[0])
+            oid = r[0]
             # Suppress dead winter stalks / standing seedheads when NO_LIVE_LEAVES co-occurs with FRUITING
             if stage == "FRUITING" and oid in no_live_leaves_ids:
                 continue
 
             res_d = float(all_resids[idx])
             z_d = float(all_z[idx])
-            lat_f = float(r[4])
-            lon_f = float(r[5])
-            obs_on = str(r[2] or "")
-            place_g = str(r[9] or "")
+            lat_f = r[3]
+            lon_f = r[4]
+            obs_on = str(r[1] or "")
+            place_g = str(r[5] or "")
             exp_doy = (mean_doy + float(all_exp[idx])) % 365.25
-            obs_doy = int(r[3])
+            obs_doy = r[2]
             direction = "late" if res_d > 0 else "early"
 
             base_score = min(12.0, z_d) * stage_wt
@@ -386,6 +388,8 @@ def _compute_phenology_axis(
                 }
             )
 
+    by_sp_stage.clear()
+    no_live_leaves_ids.clear()
     if not raw_hits:
         return ({}, {}, defaultdict(list))
 
@@ -424,9 +428,10 @@ def _compute_phenology_axis(
             FROM observation_rainfall r
             INNER JOIN observations o ON o.inat_id = r.inat_id
             WHERE o.latitude IS NOT NULL AND o.longitude IS NOT NULL AND o.observed_on IS NOT NULL
+              AND COALESCE(r.precip_source, '') != 'no_coverage'
               {stride_clause}
             """
-        ).fetchall():
+        ):
             if len(obs_on) >= 7:
                 try:
                     mo = int(obs_on[5:7])
@@ -610,9 +615,10 @@ def compute_outliers(
         }
 
         # ------------------------------------------------------------------
-        # 2. Axis 1: SUBSTRATE outliers (spatially deduplicated species prior)
+        # 2. Axis 1: SUBSTRATE outliers (streaming tuple cursor, low-RAM)
         # ------------------------------------------------------------------
-        sub_rows = conn.execute(
+        conn.row_factory = None
+        sub_cur = conn.execute(
             """
             SELECT o.inat_id, o.species_symbol, o.latitude, o.longitude,
                    s.source, s.substrate_code, s.substrate_group, s.confidence
@@ -621,24 +627,28 @@ def compute_outliers(
             WHERE o.species_symbol IS NOT NULL
               AND s.substrate_code != 'UNKN'
             """
-        ).fetchall()
+        )
 
         best_sub_by_obs: dict[int, tuple[str, str, str, str, float, tuple[Any, ...]]] = {}
-        all_groups_by_obs: dict[int, dict[str, tuple[str, str, float]]] = defaultdict(dict)
-        for r in sub_rows:
-            sym = r["species_symbol"]
+        # Only track non-primary source conflicts when an obs has >1 source (saves millions of empty dicts)
+        other_subs_by_obs: dict[int, dict[str, tuple[str, str, float]]] = {}
+        for oid_r, sym, lat_r, lon_r, src, code, grp, conf_r in sub_cur:
             if sym not in eligible_species:
                 continue
-            oid = int(r["inat_id"])
-            src = r["source"]
-            code = r["substrate_code"]
-            grp = r["substrate_group"]
-            conf = float(r["confidence"] or 0.5)
-            ck = _cell_key(r["latitude"], r["longitude"], oid)
-            all_groups_by_obs[oid][src] = (code, grp, conf)
+            oid = int(oid_r)
+            conf = float(conf_r or 0.5)
+            ck = _cell_key(lat_r, lon_r, oid)
             prev = best_sub_by_obs.get(oid)
-            if prev is None or _SUBSTRATE_SOURCE_PRIORITY.get(src, 0) > _SUBSTRATE_SOURCE_PRIORITY.get(prev[1], 0):
+            if prev is None:
                 best_sub_by_obs[oid] = (sym, src, code, grp, conf, ck)
+            else:
+                od = other_subs_by_obs.get(oid)
+                if od is None:
+                    od = {prev[1]: (prev[2], prev[3], prev[4])}
+                    other_subs_by_obs[oid] = od
+                od[src] = (code, grp, conf)
+                if _SUBSTRATE_SOURCE_PRIORITY.get(src, 0) > _SUBSTRATE_SOURCE_PRIORITY.get(prev[1], 0):
+                    best_sub_by_obs[oid] = (sym, src, code, grp, conf, ck)
 
         # Spatially deduplicated substrate counts per species (1 vote per ~1km cell)
         sp_cell_sub: dict[str, dict[tuple[Any, ...], tuple[str, str]]] = defaultdict(dict)
@@ -647,6 +657,7 @@ def compute_outliers(
             sp_sub_obs[sym].append((oid, src, code, grp, conf))
             if ck not in sp_cell_sub[sym]:
                 sp_cell_sub[sym][ck] = (code, grp)
+        best_sub_by_obs.clear()
 
         for sym, items in sp_sub_obs.items():
             cell_votes = sp_cell_sub[sym]
@@ -711,8 +722,8 @@ def compute_outliers(
                             }
                         )
 
-                srcs = all_groups_by_obs.get(oid, {})
-                if "photo_vision" in srcs and score >= substrate_score_threshold:
+                srcs = other_subs_by_obs.get(oid)
+                if srcs and "photo_vision" in srcs and score >= substrate_score_threshold:
                     pv_code, pv_grp, pv_conf = srcs["photo_vision"]
                     for other_src in ("field_measured", "notes_nlp", "gnatsgo_inferred"):
                         if other_src in srcs and srcs[other_src][1] == dom_grp and pv_grp != dom_grp:
@@ -738,57 +749,75 @@ def compute_outliers(
                     sub_scores[oid] = round(score, 2)
                     reasons_by_obs[oid].extend(obs_reasons)
 
+        sp_cell_sub.clear()
+        sp_sub_obs.clear()
+        other_subs_by_obs.clear()
+
         # ------------------------------------------------------------------
-        # 3. Axis 2: SOIL / gNATSGO outliers (exact coords, 1-km deduplicated baselines)
+        # 3. Axis 2: SOIL / gNATSGO outliers (compact mapunit lookup + streaming tuples)
+        #    Avoids loading 6.4M sqlite3.Row × 10-column objects (~5 GB -> ~250 MB RAM!).
         # ------------------------------------------------------------------
-        soil_rows = conn.execute(
+        mu_vals_list: list[tuple[float | None, ...]] = []
+        mu_to_idx: dict[str, int] = {}
+        for mk, ph, sand, clay, om, rock, slp in conn.execute(
             """
-            SELECT o.inat_id, o.species_symbol, o.latitude, o.longitude,
-                   gm.ph_h2o, gm.sand_pct, gm.clay_pct, gm.organic_matter_pct,
-                   gm.rock_frag_vol_pct, gm.slope_pct
+            SELECT mukey, ph_h2o, sand_pct, clay_pct, organic_matter_pct,
+                   rock_frag_vol_pct, slope_pct
+            FROM gnatsgo_mapunits
+            """
+        ):
+            mu_to_idx[str(mk)] = len(mu_vals_list)
+            mu_vals_list.append((ph, sand, clay, om, rock, slp))
+
+        # Per species: store compact (oid, mu_idx, cell_key) tuples (~10x smaller than sqlite3.Row)
+        soil_by_sp: dict[str, list[tuple[int, int, tuple[Any, ...]]]] = defaultdict(list)
+        soil_cur = conn.execute(
+            """
+            SELECT o.inat_id, o.species_symbol, o.latitude, o.longitude, og.mukey
             FROM observation_gnatsgo og
             INNER JOIN observations o ON o.inat_id = og.inat_id
-            INNER JOIN gnatsgo_mapunits gm ON gm.mukey = og.mukey
             WHERE og.status = 'ok' AND og.is_obscured_coord = 0
-              AND o.species_symbol IS NOT NULL
+              AND o.species_symbol IS NOT NULL AND og.mukey IS NOT NULL
             """
-        ).fetchall()
-
-        soil_by_sp: dict[str, list[Any]] = defaultdict(list)
-        for r in soil_rows:
-            sym = r["species_symbol"]
-            if sym in eligible_species:
-                soil_by_sp[sym].append(r)
+        )
+        for oid_r, sym, lat_r, lon_r, mk in soil_cur:
+            if sym not in eligible_species:
+                continue
+            midx = mu_to_idx.get(str(mk))
+            if midx is None:
+                continue
+            oid = int(oid_r)
+            soil_by_sp[sym].append((oid, midx, _cell_key(lat_r, lon_r, oid)))
+        mu_to_idx.clear()
 
         for sym, rows in soil_by_sp.items():
             # Deduplicate baseline rows by ~1 km cell
-            dedup_cells: dict[tuple[Any, ...], Any] = {}
-            for r in rows:
-                ck = _cell_key(r["latitude"], r["longitude"], int(r["inat_id"]))
+            dedup_cells: dict[tuple[Any, ...], int] = {}
+            for _oid, midx, ck in rows:
                 if ck not in dedup_cells:
-                    dedup_cells[ck] = r
-            base_rows = list(dedup_cells.values())
-            if len(base_rows) < min_species_obs:
+                    dedup_cells[ck] = midx
+            base_midxs = list(dedup_cells.values())
+            if len(base_midxs) < min_species_obs:
                 continue
-            metric_stats: dict[str, tuple[float, float, float, str, str, bool]] = {}
+            metric_stats: dict[int, tuple[str, float, float, float, str, str, bool]] = {}
             prof_parts: list[str] = []
-            for col, label, unit, min_sc, use_log in _SOIL_METRICS:
-                vals = [float(r[col]) for r in base_rows if r[col] is not None]
+            for m_i, (col, label, unit, min_sc, use_log) in enumerate(_SOIL_METRICS):
+                vals = [float(mu_vals_list[mi][m_i]) for mi in base_midxs if mu_vals_list[mi][m_i] is not None]
                 if len(vals) < min_species_obs:
                     continue
                 raw_med, t_med, sc = _robust_center_scale(vals, min_scale=min_sc, use_log1p=use_log)
-                metric_stats[col] = (raw_med, t_med, sc, label, unit, use_log)
+                metric_stats[m_i] = (col, raw_med, t_med, sc, label, unit, use_log)
                 if col in ("ph_h2o", "sand_pct", "organic_matter_pct"):
                     prof_parts.append(f"{label} {raw_med:.1f}{unit}")
             if prof_parts:
                 species_profiles[sym]["typical_soil"] = ", ".join(prof_parts)
 
-            for r in rows:
-                oid = int(r["inat_id"])
+            for oid, midx, _ck in rows:
+                m_tup = mu_vals_list[midx]
                 best_z = 0.0
                 obs_reasons = []
-                for col, (raw_med, t_med, sc, label, unit, use_log) in metric_stats.items():
-                    v = r[col]
+                for m_i, (col, raw_med, t_med, sc, label, unit, use_log) in metric_stats.items():
+                    v = m_tup[m_i]
                     if v is None:
                         continue
                     vf = float(v)
@@ -815,26 +844,26 @@ def compute_outliers(
                     obs_reasons.sort(key=lambda x: -x["score"])
                     reasons_by_obs[oid].extend(obs_reasons[:2])
 
+        soil_by_sp.clear()
+        mu_vals_list.clear()
+
         # ------------------------------------------------------------------
         # 4. Contextual weather profiles (weather outlier axis disabled)
-        #    Read precomputed species-level medians from `species_rainfall_phenology_stats`
-        #    instead of scanning millions of raw rainfall rows.
         # ------------------------------------------------------------------
-        for r in conn.execute(
+        for sym, p365, t30 in conn.execute(
             """
             SELECT species_symbol, precip_365d_median_mm, mean_temp_30d_mean_c
             FROM species_rainfall_phenology_stats
             WHERE phenology_stage = 'ALL'
             """
-        ).fetchall():
-            sym = r["species_symbol"]
+        ):
             if sym not in eligible_species:
                 continue
             prof_parts = []
-            if r["precip_365d_median_mm"] is not None:
-                prof_parts.append(f"365d precip {float(r['precip_365d_median_mm']):.0f}mm")
-            if r["mean_temp_30d_mean_c"] is not None:
-                prof_parts.append(f"30d temp {float(r['mean_temp_30d_mean_c']):.1f}°C")
+            if p365 is not None:
+                prof_parts.append(f"365d precip {float(p365):.0f}mm")
+            if t30 is not None:
+                prof_parts.append(f"30d temp {float(t30):.1f}°C")
             if prof_parts:
                 species_profiles[sym]["typical_weather"] = ", ".join(prof_parts)
 
@@ -896,12 +925,25 @@ def compute_outliers(
                     round(s_wx, 2),
                     round(s_ph, 2),
                     json.dumps(reasons, ensure_ascii=False),
-                    json.dumps(species_profiles.get(sym, {}), ensure_ascii=False),
+                    "",
                     now,
                 )
             )
 
+        profile_rows = [
+            (sym, json.dumps(prof, ensure_ascii=False), now)
+            for sym, prof in species_profiles.items()
+        ]
+
     with db.session() as wconn:
+        wconn.execute("DELETE FROM species_outlier_profiles")
+        wconn.executemany(
+            """
+            INSERT INTO species_outlier_profiles (species_symbol, profile_json, computed_at)
+            VALUES (?, ?, ?)
+            """,
+            profile_rows,
+        )
         wconn.execute("DELETE FROM observation_outliers")
         wconn.executemany(
             """

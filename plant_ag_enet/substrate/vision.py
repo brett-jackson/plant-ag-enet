@@ -30,7 +30,7 @@ import requests
 logger = logging.getLogger(__name__)
 
 from plant_ag_enet.config import USER_AGENT
-from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.db.schema import PENDING_PHOTO, Database, clear_pending_bits, utc_now_iso
 from plant_ag_enet.substrate.notes import NotesSubstrateExtractor
 from plant_ag_enet.taxonomy import (
     SubstrateCode,
@@ -652,6 +652,7 @@ def classify_photos_batch(
                     utc_now_iso(),
                 ),
             )
+            clear_pending_bits(conn, [int(row["inat_id"])], PENDING_PHOTO)
         succeeded += 1
         if delay_s > 0:
             time.sleep(delay_s)

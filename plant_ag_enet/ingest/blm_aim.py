@@ -172,7 +172,7 @@ def reclassify_aim_field_substrates(db: Database) -> dict[str, int]:
     with db.session() as conn:
         rows = conn.execute(
             """
-            SELECT id, substrate_code, secondary_code, evidence_text
+            SELECT inat_id, photo_id, substrate_code, secondary_code, evidence_text
             FROM observation_substrates
             WHERE source = 'field_measured' AND evidence_text IS NOT NULL
             """
@@ -199,14 +199,16 @@ def reclassify_aim_field_substrates(db: Database) -> dict[str, int]:
             pri, sec, conf, _ = inf
             sec_val = sec.value if sec else None
             if pri.value != r["substrate_code"] or sec_val != r["secondary_code"]:
-                updates.append((pri.value, pri.group.value, sec_val, conf, now, int(r["id"])))
+                updates.append(
+                    (pri.value, pri.group.value, sec_val, conf, now, int(r["inat_id"]), int(r["photo_id"]))
+                )
         if updates:
             conn.executemany(
                 """
                 UPDATE observation_substrates
                 SET substrate_code = ?, substrate_group = ?, secondary_code = ?,
                     confidence = ?, classified_at = ?
-                WHERE id = ?
+                WHERE inat_id = ? AND source = 'field_measured' AND photo_id = ?
                 """,
                 updates,
             )

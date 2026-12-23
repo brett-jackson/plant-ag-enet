@@ -17,7 +17,7 @@ from plant_ag_enet.config import (
     SDA_MIN_INTERVAL_S,
     USER_AGENT,
 )
-from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.db.schema import PENDING_SOIL, Database, clear_pending_bits, utc_now_iso
 from plant_ag_enet.enrich.gnatsgo_cog import (
     GnatsgoCogSampler,
     is_coarse_or_placeholder_mapunit,
@@ -394,6 +394,11 @@ class GnatsgoEnricher:
     ) -> GnatsgoEnrichResult:
         """Enrich up to `limit` unenriched observations with gNATSGO soil records (batched SQL)."""
         obscured_filter = "" if include_obscured else "AND o.obscured = 0"
+        pending_filter = (
+            "AND o.pending_mask IS NOT NULL AND (o.pending_mask & 1) != 0"
+            if not include_obscured
+            else ""
+        )
         with self.db.read_session() as conn:
             rows = conn.execute(
                 f"""
@@ -402,10 +407,11 @@ class GnatsgoEnricher:
                 WHERE o.latitude IS NOT NULL
                   AND o.longitude IS NOT NULL
                   {obscured_filter}
+                  {pending_filter}
                   AND NOT EXISTS (
                       SELECT 1 FROM observation_gnatsgo g WHERE g.inat_id = o.inat_id
                   )
-                ORDER BY o.ingested_at DESC, o.inat_id DESC
+                ORDER BY o.inat_id DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -653,6 +659,7 @@ class GnatsgoEnricher:
                     """,
                     obs_gnatsgo_rows,
                 )
+                clear_pending_bits(conn, [int(r[0]) for r in obs_gnatsgo_rows], PENDING_SOIL)
             if sub_rows:
                 conn.executemany(
                     """

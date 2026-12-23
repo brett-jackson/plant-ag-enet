@@ -28,7 +28,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from plant_ag_enet.config import USER_AGENT
-from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.db.schema import PENDING_PHOTO, Database, clear_pending_bits, utc_now_iso
 from plant_ag_enet.substrate.vision import (
     BasePhotoSubstrateClassifier,
     SubstrateClassification,
@@ -557,19 +557,35 @@ def classify_photos_cnn_batch(
         )
     """
     with db.read_session() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT p.photo_id, p.inat_id,
-                   COALESCE(p.url_medium, p.url_large, p.url_square) AS photo_url
-            FROM observation_photos p
-            WHERE COALESCE(p.url_medium, p.url_large, p.url_square) IS NOT NULL
-            {idx_filter}
-            {reclass_filter}
-            ORDER BY p.inat_id ASC, p.photo_index ASC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        if not reclassify and first_photo_only:
+            rows = conn.execute(
+                f"""
+                SELECT p.photo_id, p.inat_id,
+                       COALESCE(p.url_medium, p.url_large, p.url_square) AS photo_url
+                FROM observations o
+                INNER JOIN observation_photos p ON p.inat_id = o.inat_id AND p.photo_index = 0
+                WHERE o.pending_mask IS NOT NULL AND (o.pending_mask & 8) != 0
+                  AND COALESCE(p.url_medium, p.url_large, p.url_square) IS NOT NULL
+                  {reclass_filter}
+                ORDER BY o.inat_id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT p.photo_id, p.inat_id,
+                       COALESCE(p.url_medium, p.url_large, p.url_square) AS photo_url
+                FROM observation_photos p
+                WHERE COALESCE(p.url_medium, p.url_large, p.url_square) IS NOT NULL
+                {idx_filter}
+                {reclass_filter}
+                ORDER BY p.inat_id ASC, p.photo_index ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
 
     attempted = len(rows)
     if not rows:
@@ -658,5 +674,6 @@ def classify_photos_cnn_batch(
                         """,
                         db_rows,
                     )
+                    clear_pending_bits(conn, [int(r[0]) for r in db_rows], PENDING_PHOTO)
 
     return (attempted, succeeded)

@@ -22,7 +22,7 @@ from plant_ag_enet.config import (
     USER_AGENT,
     WEATHER_GRID_DECIMALS,
 )
-from plant_ag_enet.db.schema import Database, utc_now_iso
+from plant_ag_enet.db.schema import PENDING_RAIN, Database, clear_pending_bits, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +435,7 @@ class RainfallEnricher:
                             },
                         )
                         enriched += 1
+                    clear_pending_bits(conn, [int(oid) for oid, _ in cluster], PENDING_RAIN)
 
         return RainfallEnrichResult(
             processed=processed,
